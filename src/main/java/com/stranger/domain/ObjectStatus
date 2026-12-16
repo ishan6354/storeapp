@@ -1,0 +1,10 @@
+package com.stranger.storix.domain;
+
+public enum ObjectStatus {
+
+    UPLOADING,
+    ACTIVE,
+    FAILED,
+    DELETING
+
+}
