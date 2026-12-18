@@ -4,10 +4,7 @@ import com.stranger.application.domain.StoredObject;
 import com.stranger.application.domain.UploadPart;
 import com.stranger.application.domain.UploadSession;
 import com.stranger.application.domain.UploadStatus;
-import com.stranger.application.exception.InvalidUploadException;
-import com.stranger.application.exception.ObjectStateConflictException;
-import com.stranger.application.exception.UploadSessionExpiredException;
-import com.stranger.application.exception.UploadSessionNotFoundException;
+import com.stranger.application.exception.*;
 import com.stranger.application.repository.StoredObjectRepository;
 import com.stranger.application.repository.UploadPartRepository;
 import com.stranger.application.repository.UploadSessionRepository;
@@ -112,6 +109,111 @@ public class UploadSessionService {
 
         // Persist and return the session.
         return sessionRepository.saveAndFlush(session);
+    }
+
+    @Transactional
+    public UploadSession getActiveSessionForPartUpload(UUID uploadId) {
+
+        // Acquire a shared lock that remains held until the calling
+        // UploadPartService transaction completes.
+        UploadSession session = sessionRepository.findForPartUpload(uploadId)
+                .orElseThrow(
+                        () -> new UploadSessionNotFoundException(uploadId)
+                );
+
+        if (session.getStatus() != UploadStatus.IN_PROGRESS) {
+            throw new ObjectStateConflictException(
+                    "Upload session is not accepting new parts."
+            );
+        }
+
+        if (!session.getExpiresAt().isAfter(Instant.now())) {
+            throw new UploadSessionExpiredException(uploadId);
+        }
+
+        return session;
+    }
+
+    @Transactional
+    public UploadSession beginCompletion(UUID uploadId) {
+
+        // Acquire an exclusive lock on the upload session.
+        UploadSession session = sessionRepository.findForCompletion(uploadId)
+                .orElseThrow(
+                        () -> new UploadSessionNotFoundException(uploadId)
+                );
+
+        // Only sessions currently accepting uploads can be completed.
+        if (session.getStatus() != UploadStatus.IN_PROGRESS) {
+            throw new ObjectStateConflictException(
+                    "Upload session cannot be completed in its current state."
+            );
+        }
+
+        // Reject expired sessions.
+        if (!session.getExpiresAt().isAfter(Instant.now())) {
+            throw new UploadSessionExpiredException(uploadId);
+        }
+
+        // Prevent additional parts from being uploaded.
+        session.markCompleting();
+
+        return sessionRepository.saveAndFlush(session);
+    }
+
+    @Transactional
+    public StoredObject finishCompletion(
+            UUID uploadId,
+            String checksum
+    ) {
+
+        // Retrieve the session under an exclusive lock.
+        UploadSession session = sessionRepository.findForCompletion(uploadId)
+                .orElseThrow(
+                        () -> new UploadSessionNotFoundException(uploadId)
+                );
+
+        if (session.getStatus() != UploadStatus.COMPLETING) {
+            throw new ObjectStateConflictException(
+                    "Upload session is not being completed."
+            );
+        }
+
+        // Retrieve the object associated with this upload.
+        StoredObject object = objectRepository
+                .findById(session.getObjectId())
+                .orElseThrow(
+                        () -> new ObjectNotFoundException(session.getObjectId())
+                );
+
+        // Store the final checksum and make the object available.
+        object.markActive(checksum);
+
+        // Mark the upload session as successfully completed.
+        session.markCompleted();
+
+        // Both database updates belong to the same transaction.
+        objectRepository.saveAndFlush(object);
+        sessionRepository.saveAndFlush(session);
+
+        return object;
+    }
+
+    @Transactional
+    public void resetCompletion(UUID uploadId) {
+
+        UploadSession session = sessionRepository.findForCompletion(uploadId)
+                .orElseThrow(
+                        () -> new UploadSessionNotFoundException(uploadId)
+                );
+
+        // Only reset sessions that are still being completed.
+        if (session.getStatus() == UploadStatus.COMPLETING) {
+
+            session.markInProgress();
+
+            sessionRepository.saveAndFlush(session);
+        }
     }
 
 

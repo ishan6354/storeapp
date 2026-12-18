@@ -13,6 +13,7 @@ import com.stranger.application.repository.UploadPartRepository;
 import com.stranger.application.storage.PartStorageService;
 import com.stranger.application.storage.StoredPart;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.io.IOException;
@@ -48,6 +49,7 @@ public class UploadPartService {
     }
 
 
+    @Transactional
     public UploadPart uploadPart(
             UUID uploadId,
             int partNumber,
@@ -63,7 +65,8 @@ public class UploadPartService {
         }
 
         // 2. Retrieve and validate the upload session.
-        UploadSession session = sessionService.getActiveSession(uploadId);
+        UploadSession session =
+                sessionService.getActiveSessionForPartUpload(uploadId);
 
         // 3. Validate the part number.
         if (partNumber < 1 || partNumber > session.getTotalParts()) {

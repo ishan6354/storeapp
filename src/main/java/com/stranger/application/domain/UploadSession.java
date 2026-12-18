@@ -92,6 +92,11 @@ public class UploadSession {
         this.status = UploadStatus.ABORTED;
     }
 
+    // Return to IN_PROGRESS if completion fails and can be retried.
+    public void markInProgress() {
+        this.status = UploadStatus.IN_PROGRESS;
+    }
+
 
     // Mark the session as expired.
     public void markExpired() {
