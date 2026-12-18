@@ -1,12 +1,15 @@
 package com.stranger.application.api;
 
+import com.stranger.application.api.dto.response.ObjectPageResponse;
 import com.stranger.application.api.dto.response.ObjectResponse;
 
 import com.stranger.application.domain.StoredObject;
 import com.stranger.application.service.ObjectDownload;
 import com.stranger.application.service.ObjectService;
+import lombok.RequiredArgsConstructor;
 import org.springframework.core.io.Resource;
 
+import org.springframework.data.domain.Page;
 import org.springframework.http.*;
 
 import org.springframework.web.bind.annotation.*;
@@ -18,14 +21,10 @@ import java.util.UUID;
 
 @RestController
 @RequestMapping("/api/objects")
+@RequiredArgsConstructor
 public class ObjectController {
 
     private final ObjectService objectService;
-
-    public ObjectController(ObjectService objectService) {
-        this.objectService = objectService;
-    }
-
 
     @PostMapping(consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     public ResponseEntity<ObjectResponse> upload(
@@ -77,6 +76,33 @@ public class ObjectController {
         StoredObject object = objectService.getMetadata(objectId);
 
         return ResponseEntity.ok(ObjectResponse.from(object));
+    }
+
+    @DeleteMapping("/{objectId}")
+    public ResponseEntity<Void> delete(
+            @PathVariable UUID objectId
+    ) throws IOException {
+
+        objectService.delete(objectId);
+
+        return ResponseEntity.noContent().build();
+    }
+
+    @GetMapping
+    public ResponseEntity<ObjectPageResponse> listObjects(
+
+            @RequestParam(defaultValue = "0") int page,
+
+            @RequestParam(defaultValue = "20") int size
+
+    ) {
+
+        Page<StoredObject> objects =
+                objectService.listActiveObjects(page, size);
+
+        return ResponseEntity.ok(
+                ObjectPageResponse.from(objects)
+        );
     }
 
 

@@ -3,6 +3,8 @@ package com.stranger.application.api;
 import com.stranger.application.api.dto.response.ApiErrorResponse;
 import com.stranger.application.exception.InvalidRequestException;
 import com.stranger.application.exception.InvalidUploadException;
+import com.stranger.application.exception.ObjectIntegrityException;
+import com.stranger.application.exception.ObjectStateConflictException;
 import jakarta.servlet.http.HttpServletRequest;
 
 import org.hibernate.ObjectNotFoundException;
@@ -66,6 +68,35 @@ public class GlobalExceptionHandler {
         return buildResponse(
                 HttpStatus.BAD_REQUEST,
                 exception.getMessage(),
+                request
+        );
+    }
+
+
+    @ExceptionHandler(ObjectStateConflictException.class)
+    public ResponseEntity<ApiErrorResponse> handleStateConflict(
+            ObjectStateConflictException exception,
+            HttpServletRequest request
+    ) {
+
+        return buildResponse(
+                HttpStatus.CONFLICT,
+                exception.getMessage(),
+                request
+        );
+    }
+
+    @ExceptionHandler(ObjectIntegrityException.class)
+    public ResponseEntity<ApiErrorResponse> handleIntegrityFailure(
+            ObjectIntegrityException exception,
+            HttpServletRequest request
+    ) {
+
+        log.error("Object integrity verification failed", exception);
+
+        return buildResponse(
+                HttpStatus.INTERNAL_SERVER_ERROR,
+                "Stored object failed integrity verification.",
                 request
         );
     }

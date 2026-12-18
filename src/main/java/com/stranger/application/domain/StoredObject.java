@@ -74,7 +74,19 @@ public class StoredObject {
     }
 
 
-    public void markActive() {
+    public void markDeleting() {
+        this.status = ObjectStatus.DELETING;
+    }
+
+    public void markActive(String checksumSha256) {
+
+        if (checksumSha256 == null || checksumSha256.length() != 64) {
+            throw new IllegalArgumentException(
+                    "Invalid SHA-256 checksum"
+            );
+        }
+
+        this.checksumSha256 = checksumSha256;
         this.status = ObjectStatus.ACTIVE;
     }
 

@@ -11,6 +11,7 @@ public record ObjectResponse(
         String originalFilename,
         String contentType,
         long sizeBytes,
+        String checksumSha256,
         ObjectStatus status,
         Instant createdAt
 ) {
@@ -22,6 +23,7 @@ public record ObjectResponse(
                 object.getOriginalFilename(),
                 object.getContentType(),
                 object.getSizeBytes(),
+                object.getChecksumSha256(),
                 object.getStatus(),
                 object.getCreatedAt()
         );

@@ -1,15 +1,24 @@
 package com.stranger.application.service;
 import com.stranger.application.domain.ObjectStatus;
-import com.stranger.application.exception.InvalidUploadException;
-import com.stranger.application.exception.ObjectNotFoundException;
+import com.stranger.application.exception.*;
 import com.stranger.application.repository.StoredObjectRepository;
 import com.stranger.application.domain.StoredObject;
+
 import lombok.RequiredArgsConstructor;
 import org.springframework.core.io.Resource;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Service;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+
+import java.nio.file.Path;
+import java.security.MessageDigest;
 import java.util.UUID;
 
 @Service
@@ -35,36 +44,42 @@ public class ObjectService {
 
         String filename = sanitizeFilename(file.getOriginalFilename());
 
-        StoredObject object = new StoredObject(
-                filename,
-                file.getContentType(),
-                file.getSize()
+        StoredObject savedObject = objectRepository.save(
+                new StoredObject(
+                        filename,
+                        file.getContentType(),
+                        file.getSize()
+                )
         );
 
-        // 1. Register the object in PostgreSQL.
-        StoredObject savedObject = objectRepository.saveAndFlush(object);
-
         try {
+            // Save the file and calculate its SHA-256 checksum.
+            String checksum;
 
-            // 2. Save actual file contents on disk.
-            storageService.store(savedObject.getId(), file);
+            try (InputStream input = file.getInputStream()) {
 
-            // 3. Mark the object as available.
-            savedObject.markActive();
+                checksum = storageService.store(
+                        savedObject.getId(),
+                        input
+                );
+            }
+
+            // 3. Save checksum and mark object as ACTIVE.
+            savedObject.markActive(checksum);
 
             // 4. Update PostgreSQL.
             return objectRepository.saveAndFlush(savedObject);
 
         } catch (IOException | RuntimeException exception) {
 
-            // Clean up any partially written file.
+            // Clean up partially written or completed file.
             try {
                 storageService.delete(savedObject.getId());
             } catch (IOException cleanupException) {
                 exception.addSuppressed(cleanupException);
             }
 
-            // Mark the object as failed.
+            // Mark the object as FAILED.
             try {
                 savedObject.markFailed();
                 objectRepository.saveAndFlush(savedObject);
@@ -76,20 +91,29 @@ public class ObjectService {
         }
     }
 
-
     public ObjectDownload download(UUID objectId) throws IOException {
 
-        // 1. Retrieve metadata of an ACTIVE object.
         StoredObject object = objectRepository
                 .findByIdAndStatus(objectId, ObjectStatus.ACTIVE)
                 .orElseThrow(() -> new ObjectNotFoundException(objectId));
 
-        // 2. Retrieve actual file from disk.
-        Resource resource = storageService.load(objectId);
+        String expectedChecksum = object.getChecksumSha256();
 
-        return new ObjectDownload(object, resource);
+        String actualChecksum = storageService.calculateChecksum(objectId);
+
+        if (expectedChecksum == null ||
+                !MessageDigest.isEqual(
+                        expectedChecksum.getBytes(StandardCharsets.US_ASCII),
+                        actualChecksum.getBytes(StandardCharsets.US_ASCII)
+                )) {
+
+            throw new ObjectIntegrityException(objectId);
+        }
+
+        Resource objectPath = storageService.load(objectId);
+
+        return new ObjectDownload(object, objectPath);
     }
-
 
     private String sanitizeFilename(String filename) {
 
@@ -105,5 +129,60 @@ public class ObjectService {
         );
 
         return sanitized.isBlank() ? "unnamed" : sanitized;
+    }
+
+    public Page<StoredObject> listActiveObjects(int page, int size) {
+
+        if (page < 0) {
+            throw new InvalidRequestException(
+                    "Page number cannot be negative."
+            );
+        }
+
+        if (size < 1 || size > 100) {
+            throw new InvalidRequestException(
+                    "Page size must be between 1 and 100."
+            );
+        }
+
+        Pageable pageable = PageRequest.of(
+                page,
+                size,
+                Sort.by(Sort.Direction.DESC, "createdAt")
+        );
+
+        return objectRepository.findAllByStatus(
+                ObjectStatus.ACTIVE,
+                pageable
+        );
+    }
+
+    public void delete(UUID objectId) throws IOException {
+
+        // 1. Retrieve object metadata.
+        StoredObject object = objectRepository
+                .findById(objectId)
+                .orElseThrow(() -> new ObjectNotFoundException(objectId));
+
+        // 2. Prevent deletion during an active upload.
+        if (object.getStatus() == ObjectStatus.UPLOADING) {
+            throw new ObjectStateConflictException(
+                    "Cannot delete an object while its upload is in progress."
+            );
+        }
+
+        // 3. Mark the object as DELETING.
+        if (object.getStatus() != ObjectStatus.DELETING) {
+
+            object.markDeleting();
+
+            objectRepository.saveAndFlush(object);
+        }
+
+        // 4. Delete the physical file.
+        storageService.delete(objectId);
+
+        // 5. Remove the metadata record.
+        objectRepository.deleteById(objectId);
     }
 }
