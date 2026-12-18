@@ -1,9 +1,13 @@
+package com.stranger.application.api;
+
+import com.stranger.application.api.dto.response.ObjectResponse;
+
+import com.stranger.application.domain.StoredObject;
+import com.stranger.application.service.ObjectDownload;
+import com.stranger.application.service.ObjectService;
 import org.springframework.core.io.Resource;
 
-import org.springframework.http.HttpHeaders;
-import org.springframework.http.MediaType;
-import org.springframework.http.ContentDisposition;
-import org.springframework.http.ResponseEntity;
+import org.springframework.http.*;
 
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
@@ -64,6 +68,17 @@ public class ObjectController {
                 .header("X-Content-Type-Options", "nosniff")
                 .body(download.resource());
     }
+
+    @GetMapping("/{objectId}/metadata")
+    public ResponseEntity<ObjectResponse> getMetadata(
+            @PathVariable UUID objectId
+    ) {
+
+        StoredObject object = objectService.getMetadata(objectId);
+
+        return ResponseEntity.ok(ObjectResponse.from(object));
+    }
+
 
 
     private MediaType resolveContentType(String contentType) {

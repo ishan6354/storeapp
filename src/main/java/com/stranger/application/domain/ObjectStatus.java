@@ -1,4 +1,4 @@
-package com.stranger.storix.domain;
+package com.stranger.application.domain;
 
 public enum ObjectStatus {
 

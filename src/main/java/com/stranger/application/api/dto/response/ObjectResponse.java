@@ -1,3 +1,8 @@
+package com.stranger.application.api.dto.response;
+
+import com.stranger.application.domain.ObjectStatus;
+import com.stranger.application.domain.StoredObject;
+
 import java.time.Instant;
 import java.util.UUID;
 

@@ -1,3 +1,5 @@
+package com.stranger.application.api.dto.response;
+
 import java.time.Instant;
 
 public record ApiErrorResponse(

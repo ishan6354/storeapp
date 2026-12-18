@@ -1,13 +1,18 @@
+package com.stranger.application.api;
+
+import com.stranger.application.api.dto.response.ApiErrorResponse;
+import com.stranger.application.exception.InvalidRequestException;
+import com.stranger.application.exception.InvalidUploadException;
 import jakarta.servlet.http.HttpServletRequest;
 
+import org.hibernate.ObjectNotFoundException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import org.springframework.core.io.support.ResourceRegion;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 
-import org.springframework.web.bind.MissingServletRequestPartException;
+import org.springframework.web.multipart.support.MissingServletRequestPartException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 
@@ -41,6 +46,20 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(InvalidUploadException.class)
     public ResponseEntity<ApiErrorResponse> handleInvalidUpload(
             InvalidUploadException exception,
+            HttpServletRequest request
+    ) {
+
+        return buildResponse(
+                HttpStatus.BAD_REQUEST,
+                exception.getMessage(),
+                request
+        );
+    }
+
+
+    @ExceptionHandler(InvalidRequestException.class)
+    public ResponseEntity<ApiErrorResponse> handleInvalidRequest(
+            InvalidRequestException exception,
             HttpServletRequest request
     ) {
 

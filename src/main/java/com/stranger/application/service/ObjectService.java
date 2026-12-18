@@ -1,5 +1,10 @@
-package com.stranger.service;
-import com.stranger.domain.StoredObject;
+package com.stranger.application.service;
+import com.stranger.application.domain.ObjectStatus;
+import com.stranger.application.exception.InvalidUploadException;
+import com.stranger.application.exception.ObjectNotFoundException;
+import com.stranger.application.repository.StoredObjectRepository;
+import com.stranger.application.domain.StoredObject;
+import lombok.RequiredArgsConstructor;
 import org.springframework.core.io.Resource;
 import org.springframework.stereotype.Service;
 import org.springframework.web.multipart.MultipartFile;
@@ -8,17 +13,17 @@ import java.io.IOException;
 import java.util.UUID;
 
 @Service
+@RequiredArgsConstructor
 public class ObjectService {
 
     private final StoredObjectRepository objectRepository;
     private final LocalObjectStorageService storageService;
 
-    public ObjectService(
-            StoredObjectRepository objectRepository,
-            LocalObjectStorageService storageService
-    ) {
-        this.objectRepository = objectRepository;
-        this.storageService = storageService;
+    public StoredObject getMetadata(UUID objectId) {
+
+        return objectRepository
+                .findByIdAndStatus(objectId, ObjectStatus.ACTIVE)
+                .orElseThrow(() -> new ObjectNotFoundException(objectId));
     }
 
 
