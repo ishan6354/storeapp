@@ -1,10 +1,7 @@
 package com.stranger.application.api;
 
 import com.stranger.application.api.dto.response.ApiErrorResponse;
-import com.stranger.application.exception.InvalidRequestException;
-import com.stranger.application.exception.InvalidUploadException;
-import com.stranger.application.exception.ObjectIntegrityException;
-import com.stranger.application.exception.ObjectStateConflictException;
+import com.stranger.application.exception.*;
 import jakarta.servlet.http.HttpServletRequest;
 
 import org.hibernate.ObjectNotFoundException;
@@ -111,6 +108,33 @@ public class GlobalExceptionHandler {
         return buildResponse(
                 HttpStatus.BAD_REQUEST,
                 "Required file part is missing.",
+                request
+        );
+    }
+
+    @ExceptionHandler(UploadSessionNotFoundException.class)
+    public ResponseEntity<ApiErrorResponse> handleUploadSessionNotFound(
+            UploadSessionNotFoundException exception,
+            HttpServletRequest request
+    ) {
+
+        return buildResponse(
+                HttpStatus.NOT_FOUND,
+                exception.getMessage(),
+                request
+        );
+    }
+
+
+    @ExceptionHandler(UploadSessionExpiredException.class)
+    public ResponseEntity<ApiErrorResponse> handleUploadSessionExpired(
+            UploadSessionExpiredException exception,
+            HttpServletRequest request
+    ) {
+
+        return buildResponse(
+                HttpStatus.GONE,
+                exception.getMessage(),
                 request
         );
     }

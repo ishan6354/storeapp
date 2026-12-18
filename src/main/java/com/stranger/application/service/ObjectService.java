@@ -4,6 +4,7 @@ import com.stranger.application.exception.*;
 import com.stranger.application.repository.StoredObjectRepository;
 import com.stranger.application.domain.StoredObject;
 
+import com.stranger.application.storage.LocalObjectStorageService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.core.io.Resource;
 import org.springframework.data.domain.Page;
@@ -17,7 +18,6 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 
-import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.UUID;
 

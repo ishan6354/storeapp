@@ -5,6 +5,11 @@ server:
 storeapp:
   storage:
     root: ./data/objects
+    upload-root: ./data/uploads
+
+  upload:
+    chunk-size: 10485760
+    session-ttl-hours: 24
 
 
 spring:

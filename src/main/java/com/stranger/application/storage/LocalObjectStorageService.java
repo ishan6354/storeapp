@@ -1,4 +1,4 @@
-package com.stranger.application.service;
+package com.stranger.application.storage;
 
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.FileSystemResource;
