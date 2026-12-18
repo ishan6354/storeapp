@@ -173,6 +173,28 @@ public class PartStorageService {
                 .normalize();
     }
 
+    public StoredPart calculatePartMetadata(InputStream input)
+            throws IOException {
+
+        // Create a new SHA-256 digest for the incoming data.
+        MessageDigest digest = createSha256Digest();
+
+        // Calculate both the size and checksum without writing the
+        // incoming retry to disk.
+        try (DigestInputStream digestInput =
+                     new DigestInputStream(input, digest)) {
+
+            long sizeBytes = digestInput.transferTo(
+                    OutputStream.nullOutputStream()
+            );
+
+            String checksum = HexFormat.of()
+                    .formatHex(digest.digest());
+
+            return new StoredPart(sizeBytes, checksum);
+        }
+    }
+
 
     // Create a SHA-256 digest instance.
     private MessageDigest createSha256Digest() {
