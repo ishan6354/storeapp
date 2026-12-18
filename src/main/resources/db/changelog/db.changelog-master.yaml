@@ -2,3 +2,7 @@ databaseChangeLog:
   - include:
       file: changes/001-create-objects.sql
       relativeToChangelogFile: true
+
+  - include:
+      file: changes/002-create-upload-tables.sql
+      relativeToChangelogFile: true
