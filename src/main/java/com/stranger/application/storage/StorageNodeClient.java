@@ -1,0 +1,184 @@
+package com.stranger.application.storage;
+
+import com.stranger.application.api.dto.response.StoredChunkResponse;
+import com.stranger.application.config.StorageNodeProperties;
+import org.springframework.core.io.Resource;
+import org.springframework.http.ContentDisposition;
+import org.springframework.http.HttpEntity;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
+import org.springframework.http.client.JdkClientHttpRequestFactory;
+import org.springframework.stereotype.Service;
+import org.springframework.util.LinkedMultiValueMap;
+import org.springframework.util.MultiValueMap;
+import org.springframework.web.client.RestClient;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.time.Duration;
+import java.util.UUID;
+
+@Service
+public class StorageNodeClient {
+
+    private final RestClient restClient;
+
+    public StorageNodeClient(RestClient.Builder builder) {
+
+        // Configure the underlying Java HTTP client.
+        // Connection attempts will time out after five seconds.
+        HttpClient httpClient = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(5))
+                .build();
+
+        // Configure the timeout for receiving data from a node.
+        JdkClientHttpRequestFactory requestFactory =
+                new JdkClientHttpRequestFactory(httpClient);
+
+        requestFactory.setReadTimeout(Duration.ofMinutes(2));
+
+        // Build one reusable RestClient using Spring Boot's
+        // preconfigured builder and our custom HTTP request factory.
+        this.restClient = builder
+                .requestFactory(requestFactory)
+                .build();
+    }
+
+    public StoredChunkResponse storeChunk(
+            StorageNodeProperties.Node node,
+            UUID objectId,
+            int chunkNumber,
+            Resource chunk
+    ) {
+
+        // Construct the storage-node endpoint.
+        URI uri = getChunkUri(node, objectId, chunkNumber);
+
+        // Configure the headers for the multipart file.
+        HttpHeaders fileHeaders = new HttpHeaders();
+
+        fileHeaders.setContentType(MediaType.APPLICATION_OCTET_STREAM);
+
+        // Use the resource filename, or generate one if unavailable.
+        String filename = chunk.getFilename();
+
+        if (filename == null) {
+            filename = "chunk-" + chunkNumber + ".bin";
+        }
+
+        fileHeaders.setContentDisposition(
+                ContentDisposition.formData()
+                        .name("file")
+                        .filename(filename)
+                        .build()
+        );
+
+        // Wrap the actual chunk as a multipart file section.
+        HttpEntity<Resource> filePart = new HttpEntity<>(
+                chunk,
+                fileHeaders
+        );
+
+        MultiValueMap<String, Object> multipartBody =
+                new LinkedMultiValueMap<>();
+
+        multipartBody.add("file", filePart);
+
+        // Send the multipart request to the storage node.
+        StoredChunkResponse response = restClient.put()
+                .uri(uri)
+                .contentType(MediaType.MULTIPART_FORM_DATA)
+                .body(multipartBody)
+                .retrieve()
+                .body(StoredChunkResponse.class);
+
+        // Ensure the node actually returned its chunk metadata.
+        if (response == null) {
+            throw new IllegalStateException(
+                    "Storage node returned an empty response."
+            );
+        }
+
+        return response;
+    }
+
+    public void copyChunkTo(
+            StorageNodeProperties.Node node,
+            UUID objectId,
+            int chunkNumber,
+            OutputStream destination
+    ) throws IOException {
+
+        // Construct the GET endpoint.
+        URI uri = getChunkUri(node, objectId, chunkNumber);
+
+        // Execute the GET request and process the response as a stream.
+        restClient.get()
+                .uri(uri)
+                .exchange((request, response) -> {
+
+                    // RestClient.exchange does not apply the usual
+                    // retrieve() status handlers, so check the status here.
+                    if (!response.getStatusCode().is2xxSuccessful()) {
+                        throw new IOException(
+                                "Storage node returned HTTP status "
+                                        + response.getStatusCode().value()
+                        );
+                    }
+
+                    InputStream input = response.getBody();
+
+                    if (input == null) {
+                        throw new IOException(
+                                "Storage node returned an empty chunk."
+                        );
+                    }
+
+                    try (input) {
+
+                        // Stream the chunk directly into the destination.
+                        // The complete chunk is never loaded into memory.
+                        input.transferTo(destination);
+                    }
+
+                    return null;
+                });
+    }
+
+    public void deleteChunk(
+            StorageNodeProperties.Node node,
+            UUID objectId,
+            int chunkNumber
+    ) {
+
+        // Construct the DELETE endpoint.
+        URI uri = getChunkUri(node, objectId, chunkNumber);
+
+        // Request deletion from the storage node.
+        restClient.delete()
+                .uri(uri)
+                .retrieve()
+                .toBodilessEntity();
+    }
+
+    private URI getChunkUri(
+            StorageNodeProperties.Node node,
+            UUID objectId,
+            int chunkNumber
+    ) {
+
+        // Remove trailing slashes from the configured node URL.
+        String baseUrl = node.baseUrl().replaceAll("/+$", "");
+
+        return URI.create(
+                baseUrl
+                        + "/internal/v1/objects/"
+                        + objectId
+                        + "/chunks/"
+                        + chunkNumber
+        );
+    }
+}

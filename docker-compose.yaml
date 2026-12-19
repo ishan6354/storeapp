@@ -1,5 +1,4 @@
 services:
-
   postgres:
     image: postgres:16-alpine
     container_name: postgres
@@ -37,9 +36,56 @@ services:
       timeout: 3s
       retries: 5
 
+  storage-node-1:
+    build:
+      context: ./storage-node
+    container_name: storeapp-storage-node-1
+    environment:
+      NODE_ID: storage-node-1
+      STORAGE_ROOT: /storage
+      SERVER_PORT: 8080
+    ports:
+      - "8081:8080"
+    volumes:
+      - storage_node_1_data:/storage
+    networks:
+      - storeapp-network
+
+  storage-node-2:
+    build:
+      context: ./storage-node
+    container_name: storeapp-storage-node-2
+    environment:
+      NODE_ID: storage-node-2
+      STORAGE_ROOT: /storage
+      SERVER_PORT: 8080
+    ports:
+      - "8082:8080"
+    volumes:
+      - storage_node_2_data:/storage
+    networks:
+      - storeapp-network
+
+  storage-node-3:
+    build:
+      context: ./storage-node
+    container_name: storeapp-storage-node-3
+    environment:
+      NODE_ID: storage-node-3
+      STORAGE_ROOT: /storage
+      SERVER_PORT: 8080
+    ports:
+      - "8083:8080"
+    volumes:
+      - storage_node_3_data:/storage
+    networks:
+      - storeapp-network
 
 volumes:
   postgres_data:
+  storage_node_1_data:
+  storage_node_2_data:
+  storage_node_3_data:
 
 
 networks:

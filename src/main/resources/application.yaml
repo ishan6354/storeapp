@@ -7,6 +7,16 @@ storeapp:
     root: ./data/objects
     upload-root: ./data/uploads
 
+  nodes:
+    - id: storage-node-1
+      base-url: http://localhost:8081
+
+    - id: storage-node-2
+      base-url: http://localhost:8082
+
+    - id: storage-node-3
+      base-url: http://localhost:8083
+
   upload:
     chunk-size: 10485760
     session-ttl-hours: 24

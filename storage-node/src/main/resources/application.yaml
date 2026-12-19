@@ -1,3 +1,16 @@
 spring:
   application:
     name: storage-node
+
+server:
+  # Every storage-node container will use port 8080 internally.
+  port: ${SERVER_PORT:8080}
+
+storeapp:
+  node:
+    # Unique identity for this storage-node instance.
+    id: ${NODE_ID:storage-node-local}
+
+  storage:
+    # Filesystem directory where this node stores chunks.
+    root: ${STORAGE_ROOT:./data}
