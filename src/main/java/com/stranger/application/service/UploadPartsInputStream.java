@@ -32,16 +32,20 @@ public class UploadPartsInputStream extends InputStream {
 
     private boolean closed = false;
 
+    private final Runnable afterPartVerified;
+
 
     public UploadPartsInputStream(
             UUID uploadId,
             List<UploadPart> parts,
-            PartStorageService partStorageService
+            PartStorageService partStorageService,
+            Runnable afterPartVerified
     ) {
 
         this.uploadId = uploadId;
         this.parts = parts;
         this.partStorageService = partStorageService;
+        this.afterPartVerified = afterPartVerified;
     }
 
 
@@ -160,6 +164,11 @@ public class UploadPartsInputStream extends InputStream {
         }
 
         currentPart = null;
+
+
+// Notify the completion service that another chunk was
+// successfully processed, allowing it to renew the lease.
+        afterPartVerified.run();
     }
 
 

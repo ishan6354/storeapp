@@ -17,9 +17,16 @@ CREATE TABLE upload_sessions
     expires_at  TIMESTAMPTZ NOT NULL,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    completion_lease_until TIMESTAMP WITH TIME ZONE
 
-    CHECK (expires_at > created_at)
 );
+CREATE INDEX idx_upload_sessions_expires_at
+    ON upload_sessions(expires_at)
+    WHERE status IN ('IN_PROGRESS', 'COMPLETING');
+
+CREATE INDEX idx_upload_sessions_completion_lease
+    ON upload_sessions(completion_lease_until)
+    WHERE status = 'COMPLETING';
 
 CREATE TABLE upload_parts
 (
@@ -37,3 +44,4 @@ CREATE TABLE upload_parts
 
     PRIMARY KEY (upload_id, part_number)
 );
+

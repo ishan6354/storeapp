@@ -89,7 +89,10 @@ public class UploadCompletionService {
             try (InputStream input = new UploadPartsInputStream(
                     uploadId,
                     parts,
-                    partStorageService
+                    partStorageService,
+
+                    // Renew the completion lease after each verified part.
+                    () -> sessionService.renewCompletionLease(uploadId)
             )) {
 
                 // 6. Write the reconstructed object and calculate

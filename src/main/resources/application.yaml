@@ -11,7 +11,8 @@ storeapp:
     chunk-size: 10485760
     session-ttl-hours: 24
     reconciliation-interval-ms: 300000
-
+    completion-lease-minutes: 30
+    completion-recovery-interval-ms: 60000
     cleanup-interval-ms: 60000
     aborted-retention-days: 7
     completed-session-retention-days: 30

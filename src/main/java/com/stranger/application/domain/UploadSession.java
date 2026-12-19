@@ -40,6 +40,9 @@ public class UploadSession {
     @Column(name = "updated_at", nullable = false)
     private Instant updatedAt;
 
+    @Column(name = "completion_lease_until")
+    private Instant completionLeaseUntil;
+
     public UploadSession(
             UUID objectId,
             long chunkSize,
@@ -75,34 +78,45 @@ public class UploadSession {
     }
 
 
-    // Change the session state when finalization begins.
-    public void markCompleting() {
+    // Change the session state when finalization begins
+    public void markCompleting(Instant leaseUntil) {
         this.status = UploadStatus.COMPLETING;
+        this.completionLeaseUntil = leaseUntil;
+    }
+    public void renewCompletionLease(Instant leaseUntil) {
+
+        if (this.status != UploadStatus.COMPLETING) {
+            throw new IllegalStateException(
+                    "Cannot renew a lease for a session not being completed."
+            );
+        }
+
+        this.completionLeaseUntil = leaseUntil;
+    }
+
+    public void markCompleted() {
+        this.status = UploadStatus.COMPLETED;
+        this.completionLeaseUntil = null;
     }
 
 
-    // Mark the session as successfully completed.
-    public void markCompleted() {
-        this.status = UploadStatus.COMPLETED;
+    // Reset completion so it can be retried.
+    public void markInProgress() {
+        this.status = UploadStatus.IN_PROGRESS;
+        this.completionLeaseUntil = null;
     }
 
 
     // Mark the session as cancelled.
     public void markAborted() {
         this.status = UploadStatus.ABORTED;
-    }
-
-    // Return to IN_PROGRESS if completion fails and can be retried.
-    public void markInProgress() {
-        this.status = UploadStatus.IN_PROGRESS;
+        this.completionLeaseUntil = null;
     }
 
 
     // Mark the session as expired.
     public void markExpired() {
         this.status = UploadStatus.EXPIRED;
+        this.completionLeaseUntil = null;
     }
-
-
-
 }

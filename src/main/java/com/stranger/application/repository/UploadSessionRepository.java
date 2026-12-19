@@ -35,6 +35,12 @@ public interface UploadSessionRepository
             List<UploadStatus> statuses,
             Instant cutoff
     );
+
+    List<UploadSession> findAllByStatusAndCompletionLeaseUntilBefore(
+            UploadStatus status,
+            Instant currentTime
+    );
+
     List<UploadSession> findAllByStatusIn(
             List<UploadStatus> statuses
     );

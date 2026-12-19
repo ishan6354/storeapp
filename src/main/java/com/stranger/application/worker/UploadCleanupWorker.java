@@ -6,6 +6,7 @@ import com.stranger.application.domain.UploadStatus;
 import com.stranger.application.repository.StoredObjectRepository;
 import com.stranger.application.repository.UploadPartRepository;
 import com.stranger.application.repository.UploadSessionRepository;
+import com.stranger.application.service.UploadRecoveryService;
 import com.stranger.application.service.UploadSessionService;
 import com.stranger.application.storage.PartStorageService;
 import org.slf4j.Logger;
@@ -38,6 +39,8 @@ public class UploadCleanupWorker {
     private final long abortedRetentionDays;
     private final long completedRetentionDays;
 
+    private final UploadRecoveryService uploadRecoveryService;
+
 
     public UploadCleanupWorker(
             UploadSessionRepository sessionRepository,
@@ -45,6 +48,7 @@ public class UploadCleanupWorker {
             StoredObjectRepository objectRepository,
             UploadSessionService sessionService,
             PartStorageService partStorageService,
+            UploadRecoveryService uploadRecoveryService,
 
             @Value("${stoeapp.upload.aborted-retention-days:7}")
             long abortedRetentionDays,
@@ -62,6 +66,7 @@ public class UploadCleanupWorker {
 
         this.abortedRetentionDays = abortedRetentionDays;
         this.completedRetentionDays = completedRetentionDays;
+        this.uploadRecoveryService = uploadRecoveryService;
     }
 
 
@@ -304,4 +309,49 @@ public class UploadCleanupWorker {
             }
         }
     }
+    @Scheduled(fixedDelayString =
+            "${storeapp.upload.completion-recovery-interval-ms:60000}")
+    public void recoverInterruptedCompletions() {
+
+        Instant now = Instant.now();
+
+        // Find completion sessions whose leases have expired.
+        List<UploadSession> candidates =
+                sessionRepository.findAllByStatusAndCompletionLeaseUntilBefore(
+                        UploadStatus.COMPLETING,
+                        now
+                );
+
+        for (UploadSession session : candidates) {
+
+            try {
+
+                // Recheck the lease under an exclusive database lock.
+                boolean recovered =
+                        uploadRecoveryService.recoverExpiredCompletion(
+                                session.getId(),
+                                now
+                        );
+
+                if (recovered) {
+
+                    log.info(
+                            "Recovered interrupted upload completion: {}",
+                            session.getId()
+                    );
+                }
+
+            } catch (Exception exception) {
+
+                // Continue processing other sessions if one recovery fails.
+                log.error(
+                        "Failed to recover completion for upload: {}",
+                        session.getId(),
+                        exception
+                );
+            }
+        }
+    }
+
+
 }

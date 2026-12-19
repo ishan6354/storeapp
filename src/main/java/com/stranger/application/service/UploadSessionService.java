@@ -28,6 +28,7 @@ public class UploadSessionService {
     private final long chunkSize;
     private final long sessionTtlHours;
     private final PartStorageService partStorageService;
+    private final long completionLeaseMinutes;
 
     public UploadSessionService(
             StoredObjectRepository objectRepository,
@@ -39,7 +40,10 @@ public class UploadSessionService {
             long chunkSize,
 
             @Value("${storeapp.upload.session-ttl-hours:24}")
-            long sessionTtlHours
+            long sessionTtlHours,
+
+            @Value("${storeapp.upload.completion-lease-minutes:30}")
+            long completionLeaseMinutes
     ) {
 
         this.objectRepository = objectRepository;
@@ -49,6 +53,7 @@ public class UploadSessionService {
         this.chunkSize = chunkSize;
         this.sessionTtlHours = sessionTtlHours;
         this.partStorageService = partStorageService;
+        this.completionLeaseMinutes = completionLeaseMinutes;
 
     }
 
@@ -159,10 +164,38 @@ public class UploadSessionService {
             throw new UploadSessionExpiredException(uploadId);
         }
 
-        // Prevent additional parts from being uploaded.
-        session.markCompleting();
+        // Give this completion operation an initial 30-minute lease.
+        Instant leaseUntil = Instant.now()
+                .plus(Duration.ofMinutes(completionLeaseMinutes));
+
+        session.markCompleting(leaseUntil);
 
         return sessionRepository.saveAndFlush(session);
+    }
+
+    @Transactional
+    public void renewCompletionLease(UUID uploadId) {
+
+        // Acquire an exclusive lock before extending the lease.
+        UploadSession session = sessionRepository
+                .findForCompletion(uploadId)
+                .orElseThrow(
+                        () -> new UploadSessionNotFoundException(uploadId)
+                );
+
+        if (session.getStatus() != UploadStatus.COMPLETING) {
+            throw new ObjectStateConflictException(
+                    "Upload session is no longer being completed."
+            );
+        }
+
+        // Extend the lease from the current time.
+        Instant newLease = Instant.now()
+                .plus(Duration.ofMinutes(completionLeaseMinutes));
+
+        session.renewCompletionLease(newLease);
+
+        sessionRepository.saveAndFlush(session);
     }
 
     @Transactional
