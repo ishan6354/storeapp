@@ -340,7 +340,59 @@ public class UploadSessionService {
         objectRepository.saveAndFlush(object);
         sessionRepository.saveAndFlush(session);
 
+        // Publish the completion event inside the transaction.
+// The listener will deliver it only after the transaction commits.
+        applicationEventPublisher.publishEvent(
+                new UploadProgressApplicationEvent(
+                        uploadId,
+                        UploadProgressEventType.UPLOAD_COMPLETED,
+                        null,
+                        session.getTotalParts(),
+                        session.getTotalParts(),
+                        null,
+                        null,
+                        "Object successfully uploaded and replicated."
+                )
+        );
+
         return object;
+    }
+
+    @Transactional
+    public void resetCompletionAndPublishFailure(
+            UUID uploadId,
+            String message
+    ) {
+
+        // Acquire an exclusive lock on the upload session.
+        UploadSession session = sessionRepository.findForCompletion(uploadId)
+                .orElseThrow(() ->
+                        new UploadSessionNotFoundException(uploadId)
+                );
+
+        // Only reset a session that is still undergoing completion.
+        if (session.getStatus() != UploadStatus.COMPLETING) {
+            return;
+        }
+
+        // Return the session to IN_PROGRESS so completion can be retried.
+        session.markInProgress();
+
+        sessionRepository.saveAndFlush(session);
+
+        // Notify the client that completion needs to be retried.
+        applicationEventPublisher.publishEvent(
+                new UploadProgressApplicationEvent(
+                        uploadId,
+                        UploadProgressEventType.UPLOAD_RETRY_REQUIRED,
+                        null,
+                        null,
+                        session.getTotalParts(),
+                        null,
+                        null,
+                        message
+                )
+        );
     }
 
     @Transactional

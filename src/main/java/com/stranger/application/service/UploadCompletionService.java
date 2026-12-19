@@ -141,23 +141,23 @@ public class UploadCompletionService {
                     true
             );
 
-        } catch (IOException | RuntimeException exception) {
+        }
+        catch (IOException | RuntimeException exception) {
 
-            // Important:
-            // Do NOT delete successful distributed replicas.
-            // Do NOT delete temporary upload chunks.
-            //
-            // A retry can reuse existing replicas because storage-node
-            // writes are idempotent.
+            // Do not delete successful replicas or temporary upload chunks.
+            // They can be reused when the client retries completion.
 
-            // Return the session to IN_PROGRESS so completion can be retried.
             try {
 
-                sessionService.resetCompletion(uploadId);
+                // Reset the session and publish a retryable failure notification.
+                sessionService.resetCompletionAndPublishFailure(
+                        uploadId,
+                        "Upload completion could not finish. Please retry."
+                );
 
             } catch (RuntimeException resetException) {
 
-                // Preserve the original failure if resetting also fails.
+                // Preserve the original completion failure.
                 exception.addSuppressed(resetException);
             }
 

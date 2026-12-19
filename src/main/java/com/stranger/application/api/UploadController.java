@@ -4,10 +4,12 @@ import com.stranger.application.api.dto.request.InitializeUploadRequest;
 import com.stranger.application.api.dto.response.ObjectResponse;
 import com.stranger.application.api.dto.response.UploadPartResponse;
 import com.stranger.application.api.dto.response.UploadSessionResponse;
+import com.stranger.application.api.dto.response.UploadStatusResponse;
 import com.stranger.application.domain.StoredObject;
 import com.stranger.application.domain.UploadPart;
 import com.stranger.application.domain.UploadSession;
 import com.stranger.application.service.*;
+import lombok.RequiredArgsConstructor;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 
@@ -21,26 +23,14 @@ import java.util.UUID;
 
 @RestController
 @RequestMapping("/api/uploads")
+@RequiredArgsConstructor
 public class UploadController {
 
     private final UploadSessionService sessionService;
     private final UploadPartService partService;
     private final UploadCompletionService completionService;
     private final UploadAbortService abortService;
-
-
-    public UploadController(
-            UploadSessionService sessionService,
-            UploadPartService partService,
-            UploadCompletionService completionService,
-            UploadAbortService abortService
-    ) {
-
-        this.sessionService = sessionService;
-        this.partService = partService;
-        this.completionService = completionService;
-        this.abortService = abortService;
-    }
+    private final UploadStatusService uploadStatusService;
 
 
     // Initialize a new multipart upload session.
@@ -164,5 +154,15 @@ public class UploadController {
         abortService.abort(uploadId);
 
         return ResponseEntity.noContent().build();
+    }
+    // Retrieve detailed upload and distributed-storage progress.
+    @GetMapping("/{uploadId}/status")
+    public ResponseEntity<UploadStatusResponse> getUploadProgressStatus(
+            @PathVariable UUID uploadId
+    ) {
+        UploadStatusResponse response =
+                uploadStatusService.getStatus(uploadId);
+
+        return ResponseEntity.ok(response);
     }
 }
