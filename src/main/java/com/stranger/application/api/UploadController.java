@@ -7,10 +7,7 @@ import com.stranger.application.api.dto.response.UploadSessionResponse;
 import com.stranger.application.domain.StoredObject;
 import com.stranger.application.domain.UploadPart;
 import com.stranger.application.domain.UploadSession;
-import com.stranger.application.service.UploadAbortService;
-import com.stranger.application.service.UploadCompletionService;
-import com.stranger.application.service.UploadPartService;
-import com.stranger.application.service.UploadSessionService;
+import com.stranger.application.service.*;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 
@@ -128,25 +125,36 @@ public class UploadController {
 
         return ResponseEntity.ok(response);
     }
-
-
     @PostMapping("/{uploadId}/complete")
     public ResponseEntity<ObjectResponse> completeUpload(
             @PathVariable UUID uploadId
     ) throws IOException {
 
-        // Complete the multipart upload.
-        StoredObject object = completionService.complete(uploadId);
+        // Complete the upload or retrieve its previously completed object.
+        UploadCompletionResult result =
+                completionService.complete(uploadId);
 
-        // Convert the completed object into an API response.
-        ObjectResponse response = ObjectResponse.from(object);
+        // Convert the stored object into the API response.
+        ObjectResponse response = ObjectResponse.from(result.object());
 
-        // Return the location of the newly available object.
+        // Construct the canonical location of the completed object.
+        URI location = URI.create(
+                "/api/objects/" + result.object().getId()
+        );
+
+        // Return 201 for a new completion and 200 for an idempotent retry.
+        if (result.newlyCompleted()) {
+
+            return ResponseEntity
+                    .created(location)
+                    .body(response);
+        }
+
         return ResponseEntity
-                .created(URI.create("/api/objects/" + object.getId()))
+                .ok()
+                .location(location)
                 .body(response);
     }
-
     @DeleteMapping("/{uploadId}")
     public ResponseEntity<Void> abortUpload(
             @PathVariable UUID uploadId

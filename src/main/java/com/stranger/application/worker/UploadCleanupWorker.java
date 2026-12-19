@@ -6,6 +6,7 @@ import com.stranger.application.domain.UploadStatus;
 import com.stranger.application.repository.StoredObjectRepository;
 import com.stranger.application.repository.UploadPartRepository;
 import com.stranger.application.repository.UploadSessionRepository;
+import com.stranger.application.service.UploadCleanupService;
 import com.stranger.application.service.UploadRecoveryService;
 import com.stranger.application.service.UploadSessionService;
 import com.stranger.application.storage.PartStorageService;
@@ -40,6 +41,7 @@ public class UploadCleanupWorker {
     private final long completedRetentionDays;
 
     private final UploadRecoveryService uploadRecoveryService;
+    private final UploadCleanupService uploadCleanupService;
 
 
     public UploadCleanupWorker(
@@ -49,6 +51,7 @@ public class UploadCleanupWorker {
             UploadSessionService sessionService,
             PartStorageService partStorageService,
             UploadRecoveryService uploadRecoveryService,
+            UploadCleanupService uploadCleanupService,
 
             @Value("${stoeapp.upload.aborted-retention-days:7}")
             long abortedRetentionDays,
@@ -67,6 +70,7 @@ public class UploadCleanupWorker {
         this.abortedRetentionDays = abortedRetentionDays;
         this.completedRetentionDays = completedRetentionDays;
         this.uploadRecoveryService = uploadRecoveryService;
+        this.uploadCleanupService = uploadCleanupService;
     }
 
 
@@ -135,11 +139,9 @@ public class UploadCleanupWorker {
         }
     }
 
-
     private void cleanupTerminalSessions() {
 
-        // Completed sessions also need temporary-file cleanup because
-        // their earlier cleanup operation may have failed.
+        // Find sessions whose temporary data may still exist.
         List<UploadSession> terminalSessions =
                 sessionRepository.findAllByStatusIn(
                         List.of(
@@ -151,10 +153,24 @@ public class UploadCleanupWorker {
 
         for (UploadSession session : terminalSessions) {
 
-            cleanupTemporaryData(session);
+            try {
+
+                // The cleanup service acquires the database lock
+                // and rechecks the session status before deleting.
+                uploadCleanupService.cleanupTerminalSession(
+                        session.getId()
+                );
+
+            } catch (Exception exception) {
+
+                log.error(
+                        "Failed to clean upload session: {}",
+                        session.getId(),
+                        exception
+                );
+            }
         }
     }
-
 
     private boolean cleanupTemporaryData(UploadSession session) {
 
@@ -191,12 +207,10 @@ public class UploadCleanupWorker {
 
     private void purgeOldAbortedSessions(Instant now) {
 
-        // Calculate the retention cutoff.
         Instant cutoff = now.minus(
                 Duration.ofDays(abortedRetentionDays)
         );
 
-        // Find aborted and expired sessions older than the cutoff.
         List<UploadSession> oldSessions =
                 sessionRepository.findAllByStatusInAndUpdatedAtBefore(
                         List.of(
@@ -208,38 +222,28 @@ public class UploadCleanupWorker {
 
         for (UploadSession session : oldSessions) {
 
-            // Never remove metadata unless physical cleanup succeeds.
-            if (!cleanupTemporaryData(session)) {
-                continue;
-            }
-
             try {
 
-                // Delete the failed object.
-                // The upload_session and upload_parts records are
-                // removed through their foreign-key cascade rules.
-                objectRepository.deleteById(session.getObjectId());
-
-                log.info(
-                        "Expired object metadata removed: {}",
-                        session.getObjectId()
+                // The cleanup service rechecks the status and retention
+                // period while holding an exclusive database lock.
+                uploadCleanupService.purgeAbortedSession(
+                        session.getId(),
+                        cutoff
                 );
 
-            } catch (RuntimeException exception) {
+            } catch (Exception exception) {
 
                 log.error(
-                        "Failed to purge expired object: {}",
-                        session.getObjectId(),
+                        "Failed to purge upload session: {}",
+                        session.getId(),
                         exception
                 );
             }
         }
     }
 
-
     private void purgeOldCompletedSessions(Instant now) {
 
-        // Calculate the retention cutoff for completed upload history.
         Instant cutoff = now.minus(
                 Duration.ofDays(completedRetentionDays)
         );
@@ -252,32 +256,24 @@ public class UploadCleanupWorker {
 
         for (UploadSession session : oldSessions) {
 
-            // Keep the actual object, but remove temporary upload data.
-            if (!cleanupTemporaryData(session)) {
-                continue;
-            }
-
             try {
 
-                // Delete only the upload history.
-                // The completed object remains untouched.
-                sessionRepository.deleteById(session.getId());
-
-                log.info(
-                        "Completed upload history removed: {}",
-                        session.getId()
+                uploadCleanupService.purgeCompletedSession(
+                        session.getId(),
+                        cutoff
                 );
 
-            } catch (RuntimeException exception) {
+            } catch (Exception exception) {
 
                 log.error(
-                        "Failed to remove completed upload history: {}",
+                        "Failed to purge completed upload history: {}",
                         session.getId(),
                         exception
                 );
             }
         }
     }
+
 
     @Scheduled(fixedDelayString =
             "${storapp.upload.reconciliation-interval-ms:300000}")

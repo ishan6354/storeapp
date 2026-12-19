@@ -13,10 +13,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.io.IOException;
 import java.time.Instant;
 import java.time.Duration;
-import java.util.HashSet;
-import java.util.List;
-import java.util.Set;
-import java.util.UUID;
+import java.util.*;
 
 @Service
 public class UploadSessionService {
@@ -143,17 +140,49 @@ public class UploadSessionService {
         return session;
     }
 
+
     @Transactional
-    public UploadSession beginCompletion(UUID uploadId) {
+    public CompletionStartResult beginOrGetCompletion(UUID uploadId) {
 
         // Acquire an exclusive lock on the upload session.
-        UploadSession session = sessionRepository.findForCompletion(uploadId)
+        // This serializes concurrent completion and abort requests.
+        UploadSession session = sessionRepository
+                .findForCompletion(uploadId)
                 .orElseThrow(
                         () -> new UploadSessionNotFoundException(uploadId)
                 );
 
-        // Only sessions currently accepting uploads can be completed.
+        // If completion already succeeded, return the existing object.
+        if (session.getStatus() == UploadStatus.COMPLETED) {
+
+            StoredObject completedObject = objectRepository
+                    .findByIdAndStatus(
+                            session.getObjectId(),
+                            ObjectStatus.ACTIVE
+                    )
+                    .orElseThrow(
+                            () -> new IllegalStateException(
+                                    "Completed upload has no ACTIVE object."
+                            )
+                    );
+
+            return new CompletionStartResult(
+                    session,
+                    Optional.of(completedObject)
+            );
+        }
+
+        // Don't start another reconstruction while one is already running.
+        if (session.getStatus() == UploadStatus.COMPLETING) {
+
+            throw new ObjectStateConflictException(
+                    "Upload completion is already in progress."
+            );
+        }
+
+        // Only IN_PROGRESS sessions can begin completion.
         if (session.getStatus() != UploadStatus.IN_PROGRESS) {
+
             throw new ObjectStateConflictException(
                     "Upload session cannot be completed in its current state."
             );
@@ -161,16 +190,24 @@ public class UploadSessionService {
 
         // Reject expired sessions.
         if (!session.getExpiresAt().isAfter(Instant.now())) {
+
             throw new UploadSessionExpiredException(uploadId);
         }
 
-        // Give this completion operation an initial 30-minute lease.
+        // Assign a lease to this completion operation.
         Instant leaseUntil = Instant.now()
                 .plus(Duration.ofMinutes(completionLeaseMinutes));
 
         session.markCompleting(leaseUntil);
 
-        return sessionRepository.saveAndFlush(session);
+        // Persist the state transition before reconstruction begins.
+        sessionRepository.saveAndFlush(session);
+
+        // This request successfully acquired completion ownership.
+        return new CompletionStartResult(
+                session,
+                Optional.empty()
+        );
     }
 
     @Transactional

@@ -51,14 +51,26 @@ public class UploadCompletionService {
     }
 
 
-    public StoredObject complete(UUID uploadId) throws IOException {
+    public UploadCompletionResult complete(UUID uploadId) throws IOException {
+        // 1. Attempt to acquire completion ownership.
+        // If the upload was already completed, retrieve its existing object.
+        CompletionStartResult startResult =
+                sessionService.beginOrGetCompletion(uploadId);
 
-        // 1. Lock the session and change its status to COMPLETING.
-        UploadSession session = sessionService.beginCompletion(uploadId);
+        if (startResult.alreadyCompleted()) {
+
+            return new UploadCompletionResult(
+                    startResult.completedObject().orElseThrow(),
+                    false
+            );
+        }
+
+        UploadSession session = startResult.session();
 
         UUID objectId = session.getObjectId();
 
         boolean objectStored = false;
+
 
         try {
 
@@ -122,7 +134,10 @@ public class UploadCompletionService {
                 );
             }
 
-            return completedObject;
+            return new UploadCompletionResult(
+                    completedObject,
+                    true
+            );
 
         } catch (IOException | RuntimeException exception) {
 
