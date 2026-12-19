@@ -19,18 +19,71 @@ import java.security.DigestInputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 
-import java.util.Comparator;
-import java.util.HexFormat;
-import java.util.UUID;
+import java.util.*;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 @Service
 public class PartStorageService {
 
     private final Path uploadRootDirectory;
+    // Recognizes files created using our part-storage naming convention.
+    private static final Pattern PART_FILENAME_PATTERN =
+            Pattern.compile("^part-(\\d+)\\.chunk$");
+
+    public Set<Integer> listStoredPartNumbers(UUID uploadId)
+            throws IOException {
+
+        // Locate the directory belonging to this upload.
+        Path sessionDirectory = getSessionDirectory(uploadId);
+
+        // An upload without a directory has no physically stored parts.
+        if (!Files.isDirectory(
+                sessionDirectory,
+                LinkOption.NOFOLLOW_LINKS
+        )) {
+            return Set.of();
+        }
+
+        Set<Integer> partNumbers = new HashSet<>();
+
+        // Inspect the directory without loading chunk contents into memory.
+        try (Stream<Path> paths = Files.list(sessionDirectory)) {
+
+            paths.filter(path -> Files.isRegularFile(
+                            path,
+                            LinkOption.NOFOLLOW_LINKS
+                    ))
+                    .forEach(path -> {
+
+                        // Extract the part number from the filename.
+                        String filename = path.getFileName().toString();
+
+                        Matcher matcher =
+                                PART_FILENAME_PATTERN.matcher(filename);
+
+                        if (matcher.matches()) {
+
+                            try {
+                                partNumbers.add(
+                                        Integer.parseInt(matcher.group(1))
+                                );
+
+                            } catch (NumberFormatException ignored) {
+                                // Ignore filenames that cannot represent
+                                // a valid integer part number.
+                            }
+                        }
+                    });
+        }
+
+        return Set.copyOf(partNumbers);
+    }
 
 
     public PartStorageService(
-            @Value("${storix.storage.upload-root:./data/uploads}")
+            @Value("${storeapp.storage.upload-root:./data/uploads}")
             String uploadRootDirectory
     ) throws IOException {
 

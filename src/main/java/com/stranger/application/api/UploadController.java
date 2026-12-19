@@ -7,6 +7,7 @@ import com.stranger.application.api.dto.response.UploadSessionResponse;
 import com.stranger.application.domain.StoredObject;
 import com.stranger.application.domain.UploadPart;
 import com.stranger.application.domain.UploadSession;
+import com.stranger.application.service.UploadAbortService;
 import com.stranger.application.service.UploadCompletionService;
 import com.stranger.application.service.UploadPartService;
 import com.stranger.application.service.UploadSessionService;
@@ -28,16 +29,20 @@ public class UploadController {
     private final UploadSessionService sessionService;
     private final UploadPartService partService;
     private final UploadCompletionService completionService;
+    private final UploadAbortService abortService;
+
 
     public UploadController(
             UploadSessionService sessionService,
             UploadPartService partService,
-            UploadCompletionService completionService
+            UploadCompletionService completionService,
+            UploadAbortService abortService
     ) {
 
         this.sessionService = sessionService;
         this.partService = partService;
         this.completionService = completionService;
+        this.abortService = abortService;
     }
 
 
@@ -140,5 +145,16 @@ public class UploadController {
         return ResponseEntity
                 .created(URI.create("/api/objects/" + object.getId()))
                 .body(response);
+    }
+
+    @DeleteMapping("/{uploadId}")
+    public ResponseEntity<Void> abortUpload(
+            @PathVariable UUID uploadId
+    ) throws IOException {
+
+        // Abort the session and remove its temporary chunks.
+        abortService.abort(uploadId);
+
+        return ResponseEntity.noContent().build();
     }
 }

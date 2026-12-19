@@ -1,20 +1,21 @@
 package com.stranger.application.service;
 
-import com.stranger.application.domain.StoredObject;
-import com.stranger.application.domain.UploadPart;
-import com.stranger.application.domain.UploadSession;
-import com.stranger.application.domain.UploadStatus;
+import com.stranger.application.domain.*;
 import com.stranger.application.exception.*;
 import com.stranger.application.repository.StoredObjectRepository;
 import com.stranger.application.repository.UploadPartRepository;
 import com.stranger.application.repository.UploadSessionRepository;
+import com.stranger.application.storage.PartStorageService;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.io.IOException;
 import java.time.Instant;
 import java.time.Duration;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 @Service
@@ -26,12 +27,13 @@ public class UploadSessionService {
 
     private final long chunkSize;
     private final long sessionTtlHours;
-
+    private final PartStorageService partStorageService;
 
     public UploadSessionService(
             StoredObjectRepository objectRepository,
             UploadSessionRepository sessionRepository,
             UploadPartRepository partRepository,
+            PartStorageService partStorageService,
 
             @Value("${storeapp.upload.chunk-size:10485760}")
             long chunkSize,
@@ -46,6 +48,8 @@ public class UploadSessionService {
 
         this.chunkSize = chunkSize;
         this.sessionTtlHours = sessionTtlHours;
+        this.partStorageService = partStorageService;
+
     }
 
 
@@ -269,6 +273,111 @@ public class UploadSessionService {
         return partRepository.countById_UploadId(uploadId);
     }
 
+    @Transactional
+    public void prepareAbort(UUID uploadId) {
+
+        // Acquire an exclusive lock so no part upload or completion
+        // operation can modify this session simultaneously.
+        UploadSession session = sessionRepository
+                .findForCompletion(uploadId)
+                .orElseThrow(
+                        () -> new UploadSessionNotFoundException(uploadId)
+                );
+
+        UploadStatus currentStatus = session.getStatus();
+
+        // A completed upload cannot be aborted.
+        // The user must delete the completed object instead.
+        if (currentStatus == UploadStatus.COMPLETED) {
+            throw new ObjectStateConflictException(
+                    "Completed uploads cannot be aborted. Delete the object instead."
+            );
+        }
+
+        // Completion must finish or recover before an abort can proceed.
+        if (currentStatus == UploadStatus.COMPLETING) {
+            throw new ObjectStateConflictException(
+                    "Cannot abort an upload while completion is in progress."
+            );
+        }
+
+        // Retrieve the object associated with this upload.
+        StoredObject object = objectRepository
+                .findById(session.getObjectId())
+                .orElseThrow(
+                        () -> new ObjectNotFoundException(session.getObjectId())
+                );
+
+        // An already aborted or expired session can still require cleanup.
+        // Therefore, we don't return early for these states.
+
+        // Only incomplete objects should be marked as FAILED.
+        if (object.getStatus() == ObjectStatus.UPLOADING) {
+
+            object.markFailed();
+
+            objectRepository.saveAndFlush(object);
+
+        } else if (object.getStatus() != ObjectStatus.FAILED) {
+
+            throw new ObjectStateConflictException(
+                    "Object cannot be aborted in its current state."
+            );
+        }
+
+        // Mark the session as ABORTED unless it has already expired.
+        if (currentStatus != UploadStatus.ABORTED
+                && currentStatus != UploadStatus.EXPIRED) {
+
+            session.markAborted();
+
+            sessionRepository.saveAndFlush(session);
+        }
+    }
+
+    @Transactional
+    public boolean expireIfDue(UUID uploadId, Instant currentTime) {
+
+        // Acquire an exclusive lock and retrieve the latest session state.
+        UploadSession session = sessionRepository
+                .findForCompletion(uploadId)
+                .orElseThrow(
+                        () -> new UploadSessionNotFoundException(uploadId)
+                );
+
+        // Another operation may have changed the session since it was queried.
+        if (session.getStatus() != UploadStatus.IN_PROGRESS) {
+            return false;
+        }
+
+        // Recheck expiration after acquiring the lock.
+        if (session.getExpiresAt().isAfter(currentTime)) {
+            return false;
+        }
+
+        // Retrieve the associated object.
+        StoredObject object = objectRepository
+                .findById(session.getObjectId())
+                .orElseThrow(
+                        () -> new ObjectNotFoundException(session.getObjectId())
+                );
+
+        // Mark the incomplete object as failed.
+        if (object.getStatus() == ObjectStatus.UPLOADING) {
+
+            object.markFailed();
+
+            objectRepository.saveAndFlush(object);
+        }
+
+        // Mark the upload session as expired.
+        session.markExpired();
+
+        sessionRepository.saveAndFlush(session);
+
+        return true;
+    }
+
 
     // Remove directory information from the client-provided filename.
     private String sanitizeFilename(String filename) {
@@ -292,5 +401,66 @@ public class UploadSessionService {
         }
 
         return sanitized;
+    }
+
+    @Transactional
+    public void reconcileParts(UUID uploadId) throws IOException {
+
+        // Acquire an exclusive lock so no chunk upload or completion
+        // operation can modify this session during reconciliation.
+        UploadSession session = sessionRepository
+                .findForCompletion(uploadId)
+                .orElseThrow(
+                        () -> new UploadSessionNotFoundException(uploadId)
+                );
+
+        // Only incomplete uploads require part reconciliation.
+        if (session.getStatus() != UploadStatus.IN_PROGRESS) {
+            return;
+        }
+
+        // Let the expiration worker handle sessions that have expired.
+        if (!session.getExpiresAt().isAfter(Instant.now())) {
+            return;
+        }
+
+        // Retrieve all part metadata currently recorded in PostgreSQL.
+        List<UploadPart> recordedParts =
+                partRepository.findAllById_UploadIdOrderById_PartNumberAsc(
+                        uploadId
+                );
+
+        // Retrieve the part numbers physically present on disk.
+        Set<Integer> storedPartNumbers =
+                partStorageService.listStoredPartNumbers(uploadId);
+
+        // Build a set of part numbers known to PostgreSQL.
+        Set<Integer> recordedPartNumbers = new HashSet<>();
+
+        for (UploadPart part : recordedParts) {
+            recordedPartNumbers.add(part.getPartNumber());
+        }
+
+        // Identify and remove physical chunks without database records.
+        for (Integer partNumber : storedPartNumbers) {
+
+            if (partNumber < 1 || partNumber > session.getTotalParts()
+                    || !recordedPartNumbers.contains(partNumber)) {
+
+                partStorageService.deletePart(uploadId, partNumber);
+            }
+        }
+
+        // Identify and remove database records whose physical files
+        // no longer exist.
+        for (UploadPart part : recordedParts) {
+
+            if (!storedPartNumbers.contains(part.getPartNumber())) {
+
+                UploadPartId partId = part.getId();
+
+                partRepository.deleteById(partId);
+            }
+        }
     }
 }

@@ -31,6 +31,16 @@ public interface UploadSessionRepository
             Instant currentTime
     );
 
+    List<UploadSession> findAllByStatusInAndUpdatedAtBefore(
+            List<UploadStatus> statuses,
+            Instant cutoff
+    );
+    List<UploadSession> findAllByStatusIn(
+            List<UploadStatus> statuses
+    );
+
+    List<UploadSession> findAllByStatus(UploadStatus status);
+
     // Allows multiple part uploads to read-lock the same session concurrently.
     @Lock(LockModeType.PESSIMISTIC_READ)
     @Query("SELECT s FROM UploadSession s WHERE s.id = :uploadId")
