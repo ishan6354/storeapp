@@ -9,6 +9,7 @@ import com.stranger.application.exception.InvalidUploadException;
 import com.stranger.application.exception.ObjectNotFoundException;
 import com.stranger.application.exception.ObjectStateConflictException;
 import com.stranger.application.repository.StoredObjectRepository;
+import com.stranger.application.repository.UploadPartLockRepository;
 import com.stranger.application.repository.UploadPartRepository;
 import com.stranger.application.storage.PartStorageService;
 import com.stranger.application.storage.StoredPart;
@@ -33,19 +34,22 @@ public class UploadPartService {
     private final UploadPartRepository partRepository;
     private final StoredObjectRepository objectRepository;
     private final PartStorageService partStorageService;
+    private final UploadPartLockRepository partLockRepository;
 
 
     public UploadPartService(
             UploadSessionService sessionService,
             UploadPartRepository partRepository,
             StoredObjectRepository objectRepository,
-            PartStorageService partStorageService
+            PartStorageService partStorageService,
+            UploadPartLockRepository partLockRepository
     ) {
 
         this.sessionService = sessionService;
         this.partRepository = partRepository;
         this.objectRepository = objectRepository;
         this.partStorageService = partStorageService;
+        this.partLockRepository = partLockRepository;
     }
 
 
@@ -103,6 +107,7 @@ public class UploadPartService {
 
         UploadPartId partId = new UploadPartId(uploadId, partNumber);
 
+        partLockRepository.lockPart(uploadId, partNumber);
         // 7. Check whether this part has already been uploaded.
         Optional<UploadPart> existingPart = partRepository.findById(partId);
 
@@ -116,7 +121,7 @@ public class UploadPartService {
                     normalizedChecksum
             );
         }
-
+        partStorageService.deletePart(uploadId, partNumber);
         // 8. Store the part physically and calculate its checksum.
         StoredPart storedPart;
 
