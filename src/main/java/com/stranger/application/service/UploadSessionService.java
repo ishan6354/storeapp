@@ -273,6 +273,52 @@ public class UploadSessionService {
         return object;
     }
 
+
+    @Transactional
+    public StoredObject finishDistributedCompletion(
+            UUID uploadId,
+            String checksum
+    ) {
+
+        // Acquire an exclusive lock on the upload session.
+        UploadSession session = sessionRepository.findForCompletion(uploadId)
+                .orElseThrow(() ->
+                        new UploadSessionNotFoundException(uploadId)
+                );
+
+        // Ensure the session is still being completed.
+        if (session.getStatus() != UploadStatus.COMPLETING) {
+            throw new ObjectStateConflictException(
+                    "Upload session is not in COMPLETING state."
+            );
+        }
+
+        // Retrieve the associated object.
+        StoredObject object = objectRepository.findById(session.getObjectId())
+                .orElseThrow(() ->
+                        new ObjectNotFoundException(session.getObjectId())
+                );
+
+        // Ensure the object hasn't already transitioned to another state.
+        if (object.getStatus() != ObjectStatus.UPLOADING) {
+            throw new ObjectStateConflictException(
+                    "Object is not in UPLOADING state."
+            );
+        }
+
+        // Mark the object ACTIVE and identify its storage mode as DISTRIBUTED.
+        object.markDistributedActive(checksum);
+
+        // Mark the upload session as completed.
+        session.markCompleted();
+
+        // Persist both changes within the same transaction.
+        objectRepository.saveAndFlush(object);
+        sessionRepository.saveAndFlush(session);
+
+        return object;
+    }
+
     @Transactional
     public void resetCompletion(UUID uploadId) {
 

@@ -117,9 +117,14 @@ public class DistributedChunkStorageService {
         // Attempt to store the chunk on every selected node.
         for (StorageNodeProperties.Node node : selectedNodes) {
 
+
+            sessionService.renewCompletionLease(uploadId);
+
             try {
 
-                // Send the same chunk to the selected storage node.
+
+
+                // Send the chunk to the selected storage node.
                 StoredChunkResponse response = storageNodeClient.storeChunk(
                         node,
                         objectId,

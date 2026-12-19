@@ -1,5 +1,6 @@
 package com.stranger.application.service;
 import com.stranger.application.domain.ObjectStatus;
+import com.stranger.application.domain.StorageMode;
 import com.stranger.application.exception.*;
 import com.stranger.application.repository.StoredObjectRepository;
 import com.stranger.application.domain.StoredObject;
@@ -27,6 +28,7 @@ public class ObjectService {
 
     private final StoredObjectRepository objectRepository;
     private final LocalObjectStorageService storageService;
+    private final DistributedObjectDownloadService distributedDownloadService;
 
     public StoredObject getMetadata(UUID objectId) {
 
@@ -96,6 +98,14 @@ public class ObjectService {
         StoredObject object = objectRepository
                 .findByIdAndStatus(objectId, ObjectStatus.ACTIVE)
                 .orElseThrow(() -> new ObjectNotFoundException(objectId));
+
+        if (object.getStorageMode() == StorageMode.DISTRIBUTED) {
+
+            Resource resource = distributedDownloadService.download(object);
+
+            return new ObjectDownload(object, resource);
+        }
+
 
         String expectedChecksum = object.getChecksumSha256();
 

@@ -1,27 +1,39 @@
-package com.stranger.application.service;
+
+        package com.stranger.application.service;
 
 import com.stranger.application.domain.ObjectStatus;
 import com.stranger.application.domain.StoredObject;
 import com.stranger.application.domain.UploadPart;
 import com.stranger.application.domain.UploadSession;
+
 import com.stranger.application.exception.ObjectNotFoundException;
 import com.stranger.application.exception.ObjectStateConflictException;
+
 import com.stranger.application.repository.StoredObjectRepository;
 import com.stranger.application.repository.UploadPartRepository;
-import com.stranger.application.storage.LocalObjectStorageService;
+
 import com.stranger.application.storage.PartStorageService;
+
+import lombok.RequiredArgsConstructor;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
-import java.io.InputStream;
+import java.io.OutputStream;
 
+import java.security.DigestInputStream;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+
+import java.util.HexFormat;
 import java.util.List;
 import java.util.UUID;
 
 @Service
+@RequiredArgsConstructor
 public class UploadCompletionService {
 
     private static final Logger log =
@@ -32,28 +44,15 @@ public class UploadCompletionService {
     private final UploadPartRepository partRepository;
 
     private final PartStorageService partStorageService;
-    private final LocalObjectStorageService objectStorageService;
 
-
-    public UploadCompletionService(
-            UploadSessionService sessionService,
-            StoredObjectRepository objectRepository,
-            UploadPartRepository partRepository,
-            PartStorageService partStorageService,
-            LocalObjectStorageService objectStorageService
-    ) {
-
-        this.sessionService = sessionService;
-        this.objectRepository = objectRepository;
-        this.partRepository = partRepository;
-        this.partStorageService = partStorageService;
-        this.objectStorageService = objectStorageService;
-    }
+    // Handles distribution of uploaded parts across storage nodes.
+    private final DistributedChunkStorageService distributedChunkStorageService;
 
 
     public UploadCompletionResult complete(UUID uploadId) throws IOException {
+
         // 1. Attempt to acquire completion ownership.
-        // If the upload was already completed, retrieve its existing object.
+        // If the upload was already completed, return its existing object.
         CompletionStartResult startResult =
                 sessionService.beginOrGetCompletion(uploadId);
 
@@ -68,9 +67,6 @@ public class UploadCompletionService {
         UploadSession session = startResult.session();
 
         UUID objectId = session.getObjectId();
-
-        boolean objectStored = false;
-
 
         try {
 
@@ -92,33 +88,39 @@ public class UploadCompletionService {
                             uploadId
                     );
 
-            // 4. Verify that all parts are present and correctly sized.
+            // 4. Verify that all expected parts are present
+            // and have the correct sizes.
             validateParts(session, object, parts);
 
-            String checksum;
+            // 5. Calculate the checksum of the complete original object.
+            // This also reads and verifies every individual temporary part.
+            String checksum = calculateObjectChecksum(uploadId, parts);
 
-            // 5. Present all temporary parts as one continuous stream.
-            try (InputStream input = new UploadPartsInputStream(
-                    uploadId,
-                    parts,
-                    partStorageService,
+            // 6. Distribute every uploaded part to its selected storage nodes.
+            for (UploadPart part : parts) {
 
-                    // Renew the completion lease after each verified part.
-                    () -> sessionService.renewCompletionLease(uploadId)
-            )) {
+                // Retrieve the original part number.
+                int partNumber = part.getPartNumber();
 
-                // 6. Write the reconstructed object and calculate
-                // its final SHA-256 checksum in the same operation.
-                checksum = objectStorageService.store(objectId, input);
+                // Store this part on the required number of storage nodes.
+                distributedChunkStorageService.distributeUploadedPart(
+                        uploadId,
+                        partNumber
+                );
             }
 
-            objectStored = true;
+            // At this point, every part must have its required
+            // number of confirmed replicas.
 
-            // 7. Update object metadata and upload status atomically.
+            // 7. Mark the object ACTIVE and the upload session COMPLETED.
+            // Both database updates happen in one transaction.
             StoredObject completedObject =
-                    sessionService.finishCompletion(uploadId, checksum);
+                    sessionService.finishDistributedCompletion(
+                            uploadId,
+                            checksum
+                    );
 
-            // 8. Remove temporary chunks after successful finalization.
+            // 8. Remove temporary chunks only after successful finalization.
             try {
 
                 partStorageService.deleteUpload(uploadId);
@@ -126,7 +128,7 @@ public class UploadCompletionService {
             } catch (IOException cleanupException) {
 
                 // The object is already completed.
-                // Temporary files can be removed by a cleanup worker later.
+                // The cleanup worker can remove these files later.
                 log.warn(
                         "Unable to remove temporary parts for upload {}",
                         uploadId,
@@ -141,27 +143,73 @@ public class UploadCompletionService {
 
         } catch (IOException | RuntimeException exception) {
 
-            // Remove the reconstructed object if finalization failed.
-            if (objectStored) {
-
-                try {
-                    objectStorageService.delete(objectId);
-
-                } catch (IOException cleanupException) {
-                    exception.addSuppressed(cleanupException);
-                }
-            }
+            // Important:
+            // Do NOT delete successful distributed replicas.
+            // Do NOT delete temporary upload chunks.
+            //
+            // A retry can reuse existing replicas because storage-node
+            // writes are idempotent.
 
             // Return the session to IN_PROGRESS so completion can be retried.
             try {
+
                 sessionService.resetCompletion(uploadId);
 
             } catch (RuntimeException resetException) {
+
+                // Preserve the original failure if resetting also fails.
                 exception.addSuppressed(resetException);
             }
 
             throw exception;
         }
+    }
+
+
+    private String calculateObjectChecksum(
+            UUID uploadId,
+            List<UploadPart> parts
+    ) throws IOException {
+
+        // Create SHA-256 for the complete object.
+        MessageDigest digest;
+
+        try {
+
+            digest = MessageDigest.getInstance("SHA-256");
+
+        } catch (NoSuchAlgorithmException exception) {
+
+            throw new IllegalStateException(
+                    "SHA-256 algorithm is unavailable.",
+                    exception
+            );
+        }
+
+        // Reuse our existing sequential stream.
+        // It verifies each part's size and checksum while reading.
+        try (
+                DigestInputStream input = new DigestInputStream(
+                        new UploadPartsInputStream(
+                                uploadId,
+                                parts,
+                                partStorageService,
+
+                                // Renew the completion lease after each
+                                // successfully verified part.
+                                () -> sessionService.renewCompletionLease(uploadId)
+                        ),
+                        digest
+                )
+        ) {
+
+            // Read all parts in order and discard the actual bytes.
+            // DigestInputStream calculates the complete object's checksum.
+            input.transferTo(OutputStream.nullOutputStream());
+        }
+
+        // Return the checksum of the complete original file.
+        return HexFormat.of().formatHex(digest.digest());
     }
 
 
