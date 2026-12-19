@@ -63,5 +63,9 @@ public class ObjectChunkReplica {
     public void markFailed() {
         this.status = ChunkReplicaStatus.FAILED;
     }
+    // Mark the replica as pending when a new storage attempt begins.
+    public void markPending() {
+        this.status = ChunkReplicaStatus.PENDING;
+    }
 
 }

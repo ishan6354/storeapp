@@ -8,4 +8,13 @@ public class ObjectIntegrityException extends RuntimeException {
 
         super("Integrity verification failed for object: " + objectId);
     }
+
+    public ObjectIntegrityException(UUID objectId, String reason) {
+        super(
+                "Integrity verification failed for object: "
+                        + objectId
+                        + ". Reason: "
+                        + reason
+        );
+    }
 }

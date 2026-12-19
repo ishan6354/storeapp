@@ -40,7 +40,9 @@ public class StoredObject {
     @Column(name = "updated_at", nullable = false)
     private Instant updatedAt;
 
-
+    @Enumerated(EnumType.STRING)
+    @Column(name = "storage_mode", nullable = false, length = 20)
+    private StorageMode storageMode = StorageMode.LOCAL;
   
 
     public StoredObject(
@@ -93,6 +95,16 @@ public class StoredObject {
 
     public void markFailed() {
         this.status = ObjectStatus.FAILED;
+    }
+
+    // Mark the object as permanently stored across independent storage nodes.
+    public void markDistributedActive(String checksum) {
+
+        // Reuse the existing method that sets the checksum and ACTIVE status.
+        markActive(checksum);
+
+        // Record that the object's contents are stored on distributed nodes.
+        this.storageMode = StorageMode.DISTRIBUTED;
     }
 
 }

@@ -138,6 +138,43 @@ public class GlobalExceptionHandler {
                 request
         );
     }
+    @ExceptionHandler(InsufficientReplicasException.class)
+    public ResponseEntity<ApiErrorResponse> handleInsufficientReplicas(
+            InsufficientReplicasException exception,
+            HttpServletRequest request
+    ) {
+
+        HttpStatus status = HttpStatus.SERVICE_UNAVAILABLE;
+
+        ApiErrorResponse response = new ApiErrorResponse(
+                Instant.now(),
+                status.value(),
+                status.getReasonPhrase(),
+                exception.getMessage(),
+                request.getRequestURI()
+        );
+
+        return ResponseEntity.status(status).body(response);
+    }
+
+    @ExceptionHandler(ObjectUnavailableException.class)
+    public ResponseEntity<ApiErrorResponse> handleObjectUnavailable(
+            ObjectUnavailableException exception,
+            HttpServletRequest request
+    ) {
+
+        HttpStatus status = HttpStatus.SERVICE_UNAVAILABLE;
+
+        ApiErrorResponse response = new ApiErrorResponse(
+                Instant.now(),
+                status.value(),
+                status.getReasonPhrase(),
+                exception.getMessage(),
+                request.getRequestURI()
+        );
+
+        return ResponseEntity.status(status).body(response);
+    }
 
 
     @ExceptionHandler(MethodArgumentTypeMismatchException.class)
