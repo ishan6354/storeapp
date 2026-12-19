@@ -13,6 +13,10 @@ import com.stranger.application.repository.UploadPartLockRepository;
 import com.stranger.application.repository.UploadPartRepository;
 import com.stranger.application.storage.PartStorageService;
 import com.stranger.application.storage.StoredPart;
+import com.stranger.application.websocket.dto.UploadProgressEventType;
+import com.stranger.application.websocket.event.UploadProgressApplicationEvent;
+import lombok.RequiredArgsConstructor;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.multipart.MultipartFile;
@@ -28,6 +32,7 @@ import java.util.Optional;
 import java.util.UUID;
 
 @Service
+@RequiredArgsConstructor
 public class UploadPartService {
 
     private final UploadSessionService sessionService;
@@ -35,23 +40,8 @@ public class UploadPartService {
     private final StoredObjectRepository objectRepository;
     private final PartStorageService partStorageService;
     private final UploadPartLockRepository partLockRepository;
-
-
-    public UploadPartService(
-            UploadSessionService sessionService,
-            UploadPartRepository partRepository,
-            StoredObjectRepository objectRepository,
-            PartStorageService partStorageService,
-            UploadPartLockRepository partLockRepository
-    ) {
-
-        this.sessionService = sessionService;
-        this.partRepository = partRepository;
-        this.objectRepository = objectRepository;
-        this.partStorageService = partStorageService;
-        this.partLockRepository = partLockRepository;
-    }
-
+    // Allows this service to publish internal Spring application events.
+    private final ApplicationEventPublisher applicationEventPublisher;
 
     @Transactional
     public UploadPart uploadPart(
@@ -172,7 +162,29 @@ public class UploadPartService {
         try {
 
             // Persist metadata only after the chunk is safely written.
-            return partRepository.saveAndFlush(part);
+            // Save the uploaded part's metadata in PostgreSQL.
+            UploadPart savedPart = partRepository.saveAndFlush(part);
+
+// Calculate the number of parts currently recorded for this upload.
+            long completedParts = partRepository.countById_UploadId(uploadId);
+
+// Publish an internal event.
+// The WebSocket listener will send it only after this transaction commits.
+            applicationEventPublisher.publishEvent(
+                    new UploadProgressApplicationEvent(
+                            uploadId,
+                            UploadProgressEventType.PART_RECEIVED,
+                            partNumber,
+                            Math.toIntExact(completedParts),
+                            session.getTotalParts(),
+                            null,
+                            null,
+                            "Upload part received successfully."
+                    )
+            );
+
+// Return the persisted part.
+            return savedPart;
 
         } catch (RuntimeException exception) {
 

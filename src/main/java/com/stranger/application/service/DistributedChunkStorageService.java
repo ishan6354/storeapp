@@ -11,6 +11,8 @@ import com.stranger.application.exception.ObjectIntegrityException;
 import com.stranger.application.repository.UploadPartRepository;
 import com.stranger.application.storage.PartStorageService;
 import com.stranger.application.storage.StorageNodeClient;
+import lombok.RequiredArgsConstructor;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.core.io.Resource;
 import org.springframework.stereotype.Service;
 
@@ -22,6 +24,7 @@ import java.util.List;
 import java.util.UUID;
 
 @Service
+@RequiredArgsConstructor
 public class DistributedChunkStorageService {
 
     private final UploadSessionService sessionService;
@@ -33,24 +36,8 @@ public class DistributedChunkStorageService {
     private final DistributedChunkMetadataService metadataService;
 
     private final StorageNodeProperties nodeProperties;
-
-    public DistributedChunkStorageService(
-            UploadSessionService sessionService,
-            UploadPartRepository uploadPartRepository,
-            PartStorageService partStorageService,
-            ChunkPlacementService placementService,
-            StorageNodeClient storageNodeClient,
-            DistributedChunkMetadataService metadataService,
-            StorageNodeProperties nodeProperties
-    ) {
-        this.sessionService = sessionService;
-        this.uploadPartRepository = uploadPartRepository;
-        this.partStorageService = partStorageService;
-        this.placementService = placementService;
-        this.storageNodeClient = storageNodeClient;
-        this.metadataService = metadataService;
-        this.nodeProperties = nodeProperties;
-    }
+    // Publishes internal events that will eventually reach WebSocket subscribers.
+    private final ApplicationEventPublisher applicationEventPublisher;
 
     public void distributeUploadedPart(
             UUID uploadId,
@@ -144,10 +131,12 @@ public class DistributedChunkStorageService {
 
                 // Record the replica as AVAILABLE only after verification.
                 metadataService.markReplicaAvailable(
+                        uploadId,
                         objectId,
                         partNumber,
                         node.id()
                 );
+
 
                 successfulReplicas++;
 

@@ -14,5 +14,7 @@ public enum UploadProgressEventType {
 
     UPLOAD_COMPLETED,
 
-    UPLOAD_FAILED
+    UPLOAD_FAILED,
+
+    UPLOAD_RETRY_REQUIRED
 }

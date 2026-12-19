@@ -1,13 +1,14 @@
 package com.stranger.application.service;
 
 import com.stranger.application.config.StorageNodeProperties;
-import com.stranger.application.domain.ObjectChunk;
-import com.stranger.application.domain.ObjectChunkId;
-import com.stranger.application.domain.ObjectChunkReplica;
-import com.stranger.application.domain.ObjectChunkReplicaId;
+import com.stranger.application.domain.*;
 import com.stranger.application.exception.ObjectIntegrityException;
 import com.stranger.application.repository.ObjectChunkReplicaRepository;
 import com.stranger.application.repository.ObjectChunkRepository;
+import com.stranger.application.websocket.dto.UploadProgressEventType;
+import com.stranger.application.websocket.event.UploadProgressApplicationEvent;
+import lombok.RequiredArgsConstructor;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -15,18 +16,13 @@ import java.util.List;
 import java.util.UUID;
 
 @Service
+@RequiredArgsConstructor
 public class DistributedChunkMetadataService {
 
     private final ObjectChunkRepository chunkRepository;
     private final ObjectChunkReplicaRepository replicaRepository;
-
-    public DistributedChunkMetadataService(
-            ObjectChunkRepository chunkRepository,
-            ObjectChunkReplicaRepository replicaRepository
-    ) {
-        this.chunkRepository = chunkRepository;
-        this.replicaRepository = replicaRepository;
-    }
+    private final ApplicationEventPublisher applicationEventPublisher;
+    private final StorageNodeProperties nodeProperties;
 
     @Transactional
     public void prepareChunk(
@@ -89,8 +85,10 @@ public class DistributedChunkMetadataService {
                             node.id()
                     ));
 
-            // Mark the replica as pending before attempting storage.
-            replica.markPending();
+            // Only new or previously failed replicas need a new storage attempt.
+            if (replica.getStatus() != ChunkReplicaStatus.AVAILABLE) {
+                replica.markPending();
+            }
 
             replicaRepository.save(replica);
         }
@@ -101,27 +99,92 @@ public class DistributedChunkMetadataService {
 
     @Transactional
     public void markReplicaAvailable(
+            UUID uploadId,
             UUID objectId,
             int chunkNumber,
             String nodeId
     ) {
 
+        // Identify the physical replica using its composite primary key.
         ObjectChunkReplicaId replicaId = new ObjectChunkReplicaId(
                 objectId,
                 chunkNumber,
                 nodeId
         );
 
-        // Retrieve the replica record that was created during preparation.
+        // Retrieve the replica record created during preparation.
         ObjectChunkReplica replica = replicaRepository.findById(replicaId)
                 .orElseThrow(() -> new IllegalStateException(
                         "Replica metadata was not found."
                 ));
 
-        // The storage node confirmed successful storage.
+        // Avoid publishing duplicate events for an already available replica.
+        boolean newlyAvailable =
+                replica.getStatus() != ChunkReplicaStatus.AVAILABLE;
+
+        // Count available replicas before changing this replica's status.
+        long availableBefore = replicaRepository
+                .findAllById_ObjectIdAndId_ChunkNumber(objectId, chunkNumber)
+                .stream()
+                .filter(existing ->
+                        existing.getStatus() == ChunkReplicaStatus.AVAILABLE
+                )
+                .count();
+
+        // Mark this physical copy as successfully stored.
         replica.markAvailable();
 
-        replicaRepository.save(replica);
+        // Persist the status change before calculating the new replica count.
+        replicaRepository.saveAndFlush(replica);
+
+        // Retrieve the updated number of available replicas.
+        long availableAfter = replicaRepository
+                .findAllById_ObjectIdAndId_ChunkNumber(objectId, chunkNumber)
+                .stream()
+                .filter(existing ->
+                        existing.getStatus() == ChunkReplicaStatus.AVAILABLE
+                )
+                .count();
+
+        int successfulReplicas = Math.toIntExact(availableAfter);
+
+        int requiredReplicas = nodeProperties.replicationFactor();
+
+        // Publish only when a replica has newly become available.
+        if (newlyAvailable) {
+
+            applicationEventPublisher.publishEvent(
+                    new UploadProgressApplicationEvent(
+                            uploadId,
+                            UploadProgressEventType.REPLICA_STORED,
+                            chunkNumber,
+                            null,
+                            null,
+                            successfulReplicas,
+                            requiredReplicas,
+                            "Chunk replica stored on " + nodeId
+                    )
+            );
+        }
+
+        // Detect the transition from insufficient replicas to the
+        // required replication factor.
+        if (availableBefore < requiredReplicas
+                && availableAfter >= requiredReplicas) {
+
+            applicationEventPublisher.publishEvent(
+                    new UploadProgressApplicationEvent(
+                            uploadId,
+                            UploadProgressEventType.CHUNK_DISTRIBUTED,
+                            chunkNumber,
+                            null,
+                            null,
+                            successfulReplicas,
+                            requiredReplicas,
+                            "Chunk successfully distributed across storage nodes."
+                    )
+            );
+        }
     }
 
     @Transactional
