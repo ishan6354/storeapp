@@ -6,7 +6,10 @@ import com.stranger.application.repository.StoredObjectRepository;
 import com.stranger.application.repository.UploadPartRepository;
 import com.stranger.application.repository.UploadSessionRepository;
 import com.stranger.application.storage.PartStorageService;
+import com.stranger.application.websocket.dto.UploadProgressEventType;
+import com.stranger.application.websocket.event.UploadProgressApplicationEvent;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -26,12 +29,14 @@ public class UploadSessionService {
     private final long sessionTtlHours;
     private final PartStorageService partStorageService;
     private final long completionLeaseMinutes;
+    private final ApplicationEventPublisher applicationEventPublisher;
 
     public UploadSessionService(
             StoredObjectRepository objectRepository,
             UploadSessionRepository sessionRepository,
             UploadPartRepository partRepository,
             PartStorageService partStorageService,
+            ApplicationEventPublisher applicationEventPublisher,
 
             @Value("${storeapp.upload.chunk-size:10485760}")
             long chunkSize,
@@ -51,6 +56,7 @@ public class UploadSessionService {
         this.sessionTtlHours = sessionTtlHours;
         this.partStorageService = partStorageService;
         this.completionLeaseMinutes = completionLeaseMinutes;
+        this.applicationEventPublisher = applicationEventPublisher;
 
     }
 
@@ -113,8 +119,26 @@ public class UploadSessionService {
                 expiresAt
         );
 
-        // Persist and return the session.
-        return sessionRepository.saveAndFlush(session);
+        // Save the upload session and retrieve the persisted entity.
+        UploadSession savedSession = sessionRepository.saveAndFlush(session);
+
+// Publish the initialization event.
+// The WebSocket listener will deliver it only after the transaction commits.
+        applicationEventPublisher.publishEvent(
+                new UploadProgressApplicationEvent(
+                        savedSession.getId(),
+                        UploadProgressEventType.UPLOAD_INITIALIZED,
+                        null,
+                        0,
+                        savedSession.getTotalParts(),
+                        null,
+                        null,
+                        "Upload session initialized successfully."
+                )
+        );
+
+// Return the saved upload session.
+        return savedSession;
     }
 
     @Transactional
