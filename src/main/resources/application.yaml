@@ -3,6 +3,8 @@ server:
 
 
 storeapp:
+
+  replication-factor: 2
   storage:
     root: ./data/objects
     upload-root: ./data/uploads
