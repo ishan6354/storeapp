@@ -125,6 +125,25 @@ public class GlobalExceptionHandler {
         );
     }
 
+    @ExceptionHandler(InsufficientHealthyNodesException.class)
+    public ResponseEntity<ApiErrorResponse> handleInsufficientHealthyNodes(
+            InsufficientHealthyNodesException exception,
+            HttpServletRequest request
+    ) {
+
+        HttpStatus status = HttpStatus.SERVICE_UNAVAILABLE;
+
+        ApiErrorResponse response = new ApiErrorResponse(
+                Instant.now(),
+                status.value(),
+                status.getReasonPhrase(),
+                exception.getMessage(),
+                request.getRequestURI()
+        );
+
+        return ResponseEntity.status(status).body(response);
+    }
+
 
     @ExceptionHandler(UploadSessionExpiredException.class)
     public ResponseEntity<ApiErrorResponse> handleUploadSessionExpired(

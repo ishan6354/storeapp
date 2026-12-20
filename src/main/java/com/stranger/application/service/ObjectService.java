@@ -5,6 +5,7 @@ import com.stranger.application.exception.*;
 import com.stranger.application.repository.StoredObjectRepository;
 import com.stranger.application.domain.StoredObject;
 
+import com.stranger.application.service.records.ObjectDownload;
 import com.stranger.application.storage.LocalObjectStorageService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.core.io.Resource;

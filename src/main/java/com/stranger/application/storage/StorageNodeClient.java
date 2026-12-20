@@ -1,5 +1,6 @@
 package com.stranger.application.storage;
 
+import com.stranger.application.api.dto.response.StorageNodeHealthResponse;
 import com.stranger.application.api.dto.response.StoredChunkResponse;
 import com.stranger.application.config.StorageNodeProperties;
 import org.springframework.core.io.Resource;
@@ -45,6 +46,22 @@ public class StorageNodeClient {
         this.restClient = builder
                 .requestFactory(requestFactory)
                 .build();
+    }
+
+    public StorageNodeHealthResponse checkHealth(
+            StorageNodeProperties.Node node
+    ) {
+
+        // Construct the health endpoint for the selected storage node.
+        String baseUrl = node.baseUrl().replaceAll("/+$", "");
+
+        String healthUrl = baseUrl + "/internal/v1/health";
+
+        // Send an HTTP GET request and deserialize the JSON response.
+        return restClient.get()
+                .uri(healthUrl)
+                .retrieve()
+                .body(StorageNodeHealthResponse.class);
     }
 
     public StoredChunkResponse storeChunk(

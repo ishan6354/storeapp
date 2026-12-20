@@ -4,7 +4,7 @@ import com.stranger.application.api.dto.response.ObjectPageResponse;
 import com.stranger.application.api.dto.response.ObjectResponse;
 
 import com.stranger.application.domain.StoredObject;
-import com.stranger.application.service.ObjectDownload;
+import com.stranger.application.service.records.ObjectDownload;
 import com.stranger.application.service.ObjectService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.core.io.Resource;

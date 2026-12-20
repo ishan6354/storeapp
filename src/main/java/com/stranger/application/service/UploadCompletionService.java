@@ -12,6 +12,8 @@ import com.stranger.application.exception.ObjectStateConflictException;
 import com.stranger.application.repository.StoredObjectRepository;
 import com.stranger.application.repository.UploadPartRepository;
 
+import com.stranger.application.service.records.CompletionStartResult;
+import com.stranger.application.service.records.UploadCompletionResult;
 import com.stranger.application.storage.PartStorageService;
 
 import lombok.RequiredArgsConstructor;

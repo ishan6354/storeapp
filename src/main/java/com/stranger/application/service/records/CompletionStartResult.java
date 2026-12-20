@@ -1,4 +1,4 @@
-package com.stranger.application.service;
+package com.stranger.application.service.records;
 
 
 

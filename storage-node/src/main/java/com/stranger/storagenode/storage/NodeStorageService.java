@@ -141,6 +141,89 @@ public class NodeStorageService {
         }
     }
 
+
+    public StorageReadiness checkReadiness(long minimumFreeSpaceBytes) {
+
+        long usableSpaceBytes = 0;
+
+        Path probeFile = null;
+
+        try {
+
+            // Verify that the configured storage directory exists.
+            if (!Files.isDirectory(rootDirectory)) {
+
+                return new StorageReadiness(
+                        false,
+                        false,
+                        0,
+                        "Storage directory does not exist."
+                );
+            }
+
+            // Obtain information about the filesystem containing our storage root.
+            FileStore fileStore = Files.getFileStore(rootDirectory);
+
+            // Calculate how much disk space is currently available.
+            usableSpaceBytes = fileStore.getUsableSpace();
+
+            // Create a small temporary file inside the actual storage directory.
+            // This verifies that the node can perform filesystem writes.
+            probeFile = Files.createTempFile(
+                    rootDirectory,
+                    ".storix-health-",
+                    ".tmp"
+            );
+
+            // Remove the temporary probe file immediately.
+            Files.delete(probeFile);
+
+            probeFile = null;
+
+            // Check whether the filesystem has enough remaining capacity.
+            boolean sufficientSpace =
+                    usableSpaceBytes >= minimumFreeSpaceBytes;
+
+            if (!sufficientSpace) {
+
+                return new StorageReadiness(
+                        true,
+                        false,
+                        usableSpaceBytes,
+                        "Insufficient free disk space."
+                );
+            }
+
+            // Both filesystem writing and available capacity are satisfactory.
+            return new StorageReadiness(
+                    true,
+                    true,
+                    usableSpaceBytes,
+                    "Storage filesystem is ready."
+            );
+
+        } catch (IOException exception) {
+
+            // If the health check created a temporary file but failed to
+            // remove it, make another attempt to clean it up.
+            if (probeFile != null) {
+
+                try {
+                    Files.deleteIfExists(probeFile);
+                } catch (IOException cleanupException) {
+                    exception.addSuppressed(cleanupException);
+                }
+            }
+
+            return new StorageReadiness(
+                    false,
+                    false,
+                    usableSpaceBytes,
+                    "Storage filesystem check failed: " + exception.getMessage()
+            );
+        }
+    }
+
     private StoredChunk calculateMetadata(Path filePath) throws IOException {
 
         // Create a fresh SHA-256 digest for the existing file.

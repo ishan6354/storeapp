@@ -5,6 +5,7 @@ import com.stranger.application.exception.*;
 import com.stranger.application.repository.StoredObjectRepository;
 import com.stranger.application.repository.UploadPartRepository;
 import com.stranger.application.repository.UploadSessionRepository;
+import com.stranger.application.service.records.CompletionStartResult;
 import com.stranger.application.storage.PartStorageService;
 import com.stranger.application.websocket.dto.UploadProgressEventType;
 import com.stranger.application.websocket.event.UploadProgressApplicationEvent;

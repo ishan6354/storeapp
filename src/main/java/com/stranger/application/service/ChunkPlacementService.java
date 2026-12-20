@@ -1,6 +1,9 @@
 package com.stranger.application.service;
 
 import com.stranger.application.config.StorageNodeProperties;
+import com.stranger.application.exception.InsufficientHealthyNodesException;
+
+import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 
 import java.math.BigInteger;
@@ -12,15 +15,11 @@ import java.util.List;
 import java.util.UUID;
 
 @Service
+@RequiredArgsConstructor
 public class ChunkPlacementService {
 
     private final StorageNodeProperties nodeProperties;
-
-    public ChunkPlacementService(
-            StorageNodeProperties nodeProperties
-    ) {
-        this.nodeProperties = nodeProperties;
-    }
+    private final StorageNodeHealthMonitor healthMonitor;
 
     public List<StorageNodeProperties.Node> selectNodesForChunk(
             UUID objectId,
@@ -40,17 +39,33 @@ public class ChunkPlacementService {
             );
         }
 
-        // Calculate a placement score for every configured node.
-        List<NodeScore> scoredNodes = nodeProperties.nodes()
-                .stream()
+        // Retrieve only the nodes whose latest health checks succeeded.
+        List<StorageNodeProperties.Node> availableNodes =
+                healthMonitor.getAvailableNodes();
+
+        int requiredReplicas = nodeProperties.replicationFactor();
+
+        // Ensure we have enough distinct healthy nodes for replication.
+        if (availableNodes.size() < requiredReplicas) {
+            throw new InsufficientHealthyNodesException(
+                    requiredReplicas,
+                    availableNodes.size()
+            );
+        }
+
+        // Calculate a deterministic placement score for every healthy node.
+        List<NodeScore> scoredNodes = availableNodes.stream()
                 .map(node -> new NodeScore(
                         node,
-                        calculateScore(objectId, chunkNumber, node.id())
+                        calculateScore(
+                                objectId,
+                                chunkNumber,
+                                node.id()
+                        )
                 ))
                 .toList();
 
-        // Sort nodes by their scores in descending order.
-        // The highest-scoring nodes are selected first.
+        // Rank nodes by their scores, highest first.
         List<NodeScore> rankedNodes = scoredNodes.stream()
                 .sorted(
                         Comparator.comparing(NodeScore::score)
@@ -61,9 +76,9 @@ public class ChunkPlacementService {
                 )
                 .toList();
 
-        // Select as many distinct nodes as the replication factor requires.
+        // Select the required number of distinct storage nodes.
         return rankedNodes.stream()
-                .limit(nodeProperties.replicationFactor())
+                .limit(requiredReplicas)
                 .map(NodeScore::node)
                 .toList();
     }
@@ -75,10 +90,10 @@ public class ChunkPlacementService {
     ) {
 
         try {
-            // SHA-256 produces a deterministic score for the same inputs.
+            // SHA-256 provides a deterministic placement score.
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
 
-            // Combine object identity, chunk identity and node identity.
+            // Combine object ID, chunk number and node ID.
             String key = objectId
                     + ":" + chunkNumber
                     + ":" + nodeId;
@@ -87,12 +102,11 @@ public class ChunkPlacementService {
                     key.getBytes(StandardCharsets.UTF_8)
             );
 
-            // Interpret the hash as a positive integer for comparison.
+            // Interpret the hash as a positive integer for ranking.
             return new BigInteger(1, hash);
 
         } catch (NoSuchAlgorithmException exception) {
 
-            // SHA-256 is available in standard Java runtimes.
             throw new IllegalStateException(
                     "SHA-256 algorithm is unavailable.",
                     exception
@@ -100,7 +114,7 @@ public class ChunkPlacementService {
         }
     }
 
-    // Holds a storage node and its calculated placement score.
+    // Stores a node alongside its placement score.
     private record NodeScore(
             StorageNodeProperties.Node node,
             BigInteger score
