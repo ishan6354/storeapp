@@ -473,7 +473,16 @@ public class DistributedChunkMetadataService {
             return Optional.empty();
         }
 
-        // Lock the replica before attempting to claim cleanup.
+        Instant now = Instant.now();
+
+        // Validate the requested cleanup lease expiration.
+        if (leaseUntil == null || !leaseUntil.isAfter(now)) {
+            throw new IllegalArgumentException(
+                    "Cleanup lease expiration must be in the future."
+            );
+        }
+
+        // Lock the replica before attempting cleanup.
         ObjectChunkReplica replica = replicaRepository
                 .findForRepairUpdate(objectId, chunkNumber, nodeId)
                 .orElse(null);
@@ -482,11 +491,10 @@ public class DistributedChunkMetadataService {
             return Optional.empty();
         }
 
+        // Only confirmed corrupted replicas can be cleaned.
         if (replica.getStatus() != ChunkReplicaStatus.CORRUPT) {
             return Optional.empty();
         }
-
-        Instant now = Instant.now();
 
         // Do not take over another coordinator's active cleanup.
         if (replica.getCleanupLeaseUntil() != null
@@ -494,9 +502,10 @@ public class DistributedChunkMetadataService {
             return Optional.empty();
         }
 
-        // Generate a unique cleanup ownership token.
+        // Generate a unique ownership token.
         UUID leaseToken = UUID.randomUUID();
 
+        // Claim the cleanup operation.
         replica.claimCorruptCleanup(leaseToken, leaseUntil);
 
         replicaRepository.saveAndFlush(replica);
@@ -765,7 +774,7 @@ public class DistributedChunkMetadataService {
                 .findForDeletion(objectId)
                 .orElse(null);
 
-        // Only active objects can undergo replica verification.
+        // Only ACTIVE objects can undergo replica verification.
         if (object == null || object.getStatus() != ObjectStatus.ACTIVE) {
             return Optional.empty();
         }
@@ -779,6 +788,7 @@ public class DistributedChunkMetadataService {
             return Optional.empty();
         }
 
+        // Only AVAILABLE replicas can undergo verification.
         if (replica.getStatus() != ChunkReplicaStatus.AVAILABLE) {
             return Optional.empty();
         }
@@ -791,6 +801,13 @@ public class DistributedChunkMetadataService {
             return Optional.empty();
         }
 
+        // Validate the configured lease duration.
+        if (verificationLeaseMinutes <= 0) {
+            throw new IllegalStateException(
+                    "Verification lease duration must be positive."
+            );
+        }
+
         // Generate a unique verification ownership token.
         UUID leaseToken = UUID.randomUUID();
 
@@ -800,6 +817,7 @@ public class DistributedChunkMetadataService {
                 now.plusSeconds(verificationLeaseMinutes * 60)
         );
 
+        // Persist the claim before network communication begins.
         replicaRepository.saveAndFlush(replica);
 
         return Optional.of(leaseToken);

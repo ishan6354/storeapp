@@ -4,6 +4,7 @@ import com.stranger.application.domain.ObjectStatus;
 import com.stranger.application.domain.StoredObject;
 import com.stranger.application.exception.ObjectNotFoundException;
 import com.stranger.application.exception.ObjectStateConflictException;
+import com.stranger.application.repository.ObjectChunkReplicaRepository;
 import com.stranger.application.repository.StoredObjectRepository;
 import lombok.RequiredArgsConstructor;
 import org.slf4j.Logger;
@@ -25,6 +26,8 @@ public class ObjectDeletionCoordinatorService {
 
     private static final Logger log =
             LoggerFactory.getLogger(ObjectDeletionCoordinatorService.class);
+
+    private final ObjectChunkReplicaRepository replicaRepository;
 
     // Maximum time a coordinator can own an object deletion.
     @Value("${storeapp.deletion.lease-minutes:30}")
@@ -55,36 +58,34 @@ public class ObjectDeletionCoordinatorService {
 
         Instant now = Instant.now();
 
-        // Do not take over an active deletion operation.
+        // Another coordinator may already own deletion.
         if (object.getDeletionLeaseUntil() != null
                 && object.getDeletionLeaseUntil().isAfter(now)) {
-
             return Optional.empty();
         }
 
-        // Mark the object DELETING before checking replica operations.
-        // All new replica-operation claims must acquire this same parent lock.
+        // Stop new replica operations from claiming this object.
         if (object.getStatus() != ObjectStatus.DELETING) {
             object.markDeleting();
         }
 
-        // Persist the status change while retaining the database lock.
+        // Persist the status while retaining the parent-object lock.
         objectRepository.saveAndFlush(object);
 
-        // Check whether existing repair, verification or cleanup operations
-        // still hold active leases for this object.
+        // Check whether previously claimed replica operations are still active.
         boolean activeOperations =
                 replicaRepository.existsActiveReplicaOperationsForObject(objectId);
 
         if (activeOperations) {
 
             log.info(
-                    "Deletion deferred for object {}. Active replica operations remain.",
+                    "Deletion deferred for object {}. "
+                            + "Active replica operations remain.",
                     objectId
             );
 
             // Leave the object DELETING without acquiring a deletion lease.
-            // The recovery worker can retry after the active operations finish.
+            // Automatic recovery can retry after the operations finish.
             return Optional.empty();
         }
 

@@ -39,6 +39,7 @@ public interface StoredObjectRepository
             @Param("objectId") UUID objectId
     );
 
+
     @Query(value = """
         SELECT o.id
         FROM objects o
