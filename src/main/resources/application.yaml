@@ -5,9 +5,12 @@ server:
 storeapp:
 
   replica-cleanup:
+    batch-size: 50
+    interval-ms: 60000
     lease-minutes: 10
 
   replication-factor: 2
+
   storage:
     root: ./data/objects
     upload-root: ./data/uploads

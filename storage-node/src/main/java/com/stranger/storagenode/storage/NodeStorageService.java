@@ -15,6 +15,7 @@ import java.nio.file.*;
 import java.security.DigestInputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.UUID;
 
@@ -285,6 +286,41 @@ public class NodeStorageService {
         // Delete the chunk if it exists.
         // Returns false instead of throwing an exception if already absent.
         Files.deleteIfExists(chunkPath);
+    }
+
+    public void deleteObject(UUID objectId) throws IOException {
+
+        // Resolve the directory containing all chunks belonging to this object.
+        Path objectDirectory = rootDirectory
+                .resolve(objectId.toString())
+                .normalize();
+
+        // Ensure the resolved directory remains inside our storage root.
+        if (!objectDirectory.startsWith(rootDirectory)
+                || objectDirectory.equals(rootDirectory)) {
+
+            throw new IllegalArgumentException(
+                    "Invalid object storage directory."
+            );
+        }
+
+        // Make deletion idempotent: an already deleted object is a success.
+        if (!Files.exists(objectDirectory, LinkOption.NOFOLLOW_LINKS)) {
+            return;
+        }
+
+        // Walk through the entire object directory.
+        // Reverse ordering ensures files are deleted before their parent directories.
+        try (var paths = Files.walk(objectDirectory)) {
+
+            for (Path path : paths
+                    .sorted(Comparator.reverseOrder())
+                    .toList()) {
+
+                // Delete each file and directory.
+                Files.deleteIfExists(path);
+            }
+        }
     }
 
     private Path getChunkPath(UUID objectId, int chunkNumber) {

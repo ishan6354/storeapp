@@ -45,6 +45,17 @@ public class StorageNodeController {
         return ResponseEntity.ok(storedChunk);
     }
 
+    // Delete all physical data belonging to an object on this node.
+    @DeleteMapping("/{objectId}")
+    public ResponseEntity<Void> deleteObject(
+            @PathVariable UUID objectId
+    ) throws IOException {
+
+        storageService.deleteObject(objectId);
+
+        return ResponseEntity.noContent().build();
+    }
+
     // Retrieve a previously stored chunk.
     @GetMapping("/{objectId}/chunks/{chunkNumber}")
     public ResponseEntity<Resource> loadChunk(

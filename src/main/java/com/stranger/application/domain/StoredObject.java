@@ -43,6 +43,12 @@ public class StoredObject {
     @Enumerated(EnumType.STRING)
     @Column(name = "storage_mode", nullable = false, length = 20)
     private StorageMode storageMode = StorageMode.LOCAL;
+
+    @Column(name = "deletion_lease_token")
+    private UUID deletionLeaseToken;
+
+    @Column(name = "deletion_lease_until")
+    private Instant deletionLeaseUntil;
   
 
     public StoredObject(
@@ -105,6 +111,55 @@ public class StoredObject {
 
         // Record that the object's contents are stored on distributed nodes.
         this.storageMode = StorageMode.DISTRIBUTED;
+    }
+
+    // Claim an object for distributed deletion.
+    public void claimDeletion(
+            UUID leaseToken,
+            Instant leaseUntil
+    ) {
+
+        if (this.status != ObjectStatus.DELETING) {
+            throw new IllegalStateException(
+                    "Only DELETING objects can receive a deletion lease."
+            );
+        }
+
+        this.deletionLeaseToken = leaseToken;
+        this.deletionLeaseUntil = leaseUntil;
+    }
+
+
+    // Check whether this coordinator still owns the deletion lease.
+    public boolean ownsDeletionLease(
+            UUID leaseToken,
+            Instant now
+    ) {
+
+        return deletionLeaseToken != null
+                && deletionLeaseToken.equals(leaseToken)
+                && deletionLeaseUntil != null
+                && deletionLeaseUntil.isAfter(now);
+    }
+
+
+    // Extend the current deletion lease.
+    public void renewDeletionLease(Instant leaseUntil) {
+
+        if (deletionLeaseToken == null || deletionLeaseUntil == null) {
+            throw new IllegalStateException(
+                    "Cannot renew a deletion lease that is not active."
+            );
+        }
+
+        this.deletionLeaseUntil = leaseUntil;
+    }
+
+
+    // Release the deletion lease.
+    public void releaseDeletionLease() {
+        this.deletionLeaseToken = null;
+        this.deletionLeaseUntil = null;
     }
 
 }

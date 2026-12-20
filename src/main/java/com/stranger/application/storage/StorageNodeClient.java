@@ -182,6 +182,28 @@ public class StorageNodeClient {
                 .toBodilessEntity();
     }
 
+
+    public void deleteObject(
+            StorageNodeProperties.Node node,
+            UUID objectId
+    ) {
+
+        // Remove trailing slashes from the configured node URL.
+        String baseUrl = node.baseUrl().replaceAll("/+$", "");
+
+        // Construct the object-wide deletion endpoint.
+        URI uri = URI.create(
+                baseUrl + "/internal/v1/objects/" + objectId
+        );
+
+        // Request deletion of all physical data belonging to this object.
+        // An unsuccessful HTTP response will propagate as an exception.
+        restClient.delete()
+                .uri(uri)
+                .retrieve()
+                .toBodilessEntity();
+    }
+
     private URI getChunkUri(
             StorageNodeProperties.Node node,
             UUID objectId,

@@ -37,6 +37,8 @@ public class ObjectService {
 
     private final ChunkAvailabilityService chunkAvailabilityService;
 
+    private final DistributedObjectDeletionService distributedObjectDeletionService;
+
     public StoredObject getMetadata(UUID objectId) {
 
         return objectRepository
@@ -190,9 +192,10 @@ public class ObjectService {
         );
     }
 
+
     public void delete(UUID objectId) throws IOException {
 
-        // 1. Retrieve object metadata.
+        // 1. Retrieve the object metadata.
         StoredObject object = objectRepository
                 .findById(objectId)
                 .orElseThrow(() -> new ObjectNotFoundException(objectId));
@@ -205,6 +208,7 @@ public class ObjectService {
         }
 
         // 3. Mark the object as DELETING.
+        // If a previous deletion attempt failed, leave it DELETING and retry.
         if (object.getStatus() != ObjectStatus.DELETING) {
 
             object.markDeleting();
@@ -212,13 +216,32 @@ public class ObjectService {
             objectRepository.saveAndFlush(object);
         }
 
-        // 4. Delete the physical file.
-        storageService.delete(objectId);
+        // 4. Evict cached metadata immediately.
+        // A DELETING object must not continue appearing as ACTIVE in Redis.
+        metadataCacheService.evict(objectId);
 
-        // 5. Remove the metadata record.
+        // 5. Delete physical data according to the object's storage mode.
+        if (object.getStorageMode() == StorageMode.LOCAL) {
+
+            // Preserve the existing local-storage deletion behaviour.
+            storageService.delete(objectId);
+
+        } else if (object.getStorageMode() == StorageMode.DISTRIBUTED) {
+
+            // Delete all physical chunks from every configured storage node.
+            distributedObjectDeletionService.deleteObjectFromAllNodes(objectId);
+
+        } else {
+
+            throw new IllegalStateException(
+                    "Unsupported storage mode: " + object.getStorageMode()
+            );
+        }
+
+        // 6. Remove the object metadata only after physical deletion succeeds.
         objectRepository.deleteById(objectId);
 
-        // Remove potentially outdated metadata from Redis.
+        // 7. Evict Redis again to remove any potentially repopulated entry.
         metadataCacheService.evict(objectId);
     }
     public ObjectMetadataCacheEntry getCachedMetadata(UUID objectId) {

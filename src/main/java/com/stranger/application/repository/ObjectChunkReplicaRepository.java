@@ -105,6 +105,13 @@ public interface ObjectChunkReplicaRepository
         WHERE status = 'CORRUPT'
           AND node_id IN (:healthyNodeIds)
 
+          -- Skip replicas currently owned by another cleanup operation.
+          -- Expired leases are eligible for another attempt.
+          AND (
+              cleanup_lease_until IS NULL
+              OR cleanup_lease_until <= CURRENT_TIMESTAMP
+          )
+
         ORDER BY
             updated_at ASC,
             object_id,
@@ -117,4 +124,6 @@ public interface ObjectChunkReplicaRepository
             @Param("healthyNodeIds") List<String> healthyNodeIds,
             @Param("batchSize") int batchSize
     );
+
+
 }
