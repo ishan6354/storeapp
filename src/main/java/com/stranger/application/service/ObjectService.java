@@ -23,6 +23,7 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 
 import java.security.MessageDigest;
+import java.util.Optional;
 import java.util.UUID;
 
 @Service
@@ -38,6 +39,10 @@ public class ObjectService {
     private final ChunkAvailabilityService chunkAvailabilityService;
 
     private final DistributedObjectDeletionService distributedObjectDeletionService;
+
+    private final ObjectDeletionCoordinatorService deletionCoordinatorService;
+
+    private final DeletionLeaseHeartbeatService deletionHeartbeatService;
 
     public StoredObject getMetadata(UUID objectId) {
 
@@ -192,57 +197,84 @@ public class ObjectService {
         );
     }
 
-
     public void delete(UUID objectId) throws IOException {
 
-        // 1. Retrieve the object metadata.
+        // 1. Retrieve the object to determine its storage mode.
         StoredObject object = objectRepository
                 .findById(objectId)
                 .orElseThrow(() -> new ObjectNotFoundException(objectId));
 
-        // 2. Prevent deletion during an active upload.
-        if (object.getStatus() == ObjectStatus.UPLOADING) {
+        // 2. Acquire exclusive ownership of the deletion operation.
+        Optional<UUID> leaseTokenResult =
+                deletionCoordinatorService.beginDeletion(objectId);
+
+        // Another coordinator may already be deleting this object.
+        if (leaseTokenResult.isEmpty()) {
             throw new ObjectStateConflictException(
-                    "Cannot delete an object while its upload is in progress."
+                    "Another deletion operation is already active for this object."
             );
         }
 
-        // 3. Mark the object as DELETING.
-        // If a previous deletion attempt failed, leave it DELETING and retry.
-        if (object.getStatus() != ObjectStatus.DELETING) {
+        UUID leaseToken = leaseTokenResult.get();
 
-            object.markDeleting();
+        try {
 
-            objectRepository.saveAndFlush(object);
-        }
+            // 3. Start the heartbeat to keep the deletion lease alive.
+            try (DeletionLeaseHeartbeatService.Lease heartbeat =
+                         deletionHeartbeatService.start(objectId, leaseToken)) {
 
-        // 4. Evict cached metadata immediately.
-        // A DELETING object must not continue appearing as ACTIVE in Redis.
-        metadataCacheService.evict(objectId);
+                // 4. Remove cached metadata immediately.
+                // A DELETING object must not remain visible through Redis.
+                metadataCacheService.evict(objectId);
 
-        // 5. Delete physical data according to the object's storage mode.
-        if (object.getStorageMode() == StorageMode.LOCAL) {
+                // 5. Delete physical data according to the storage mode.
+                if (object.getStorageMode() == StorageMode.LOCAL) {
 
-            // Preserve the existing local-storage deletion behaviour.
-            storageService.delete(objectId);
+                    // Preserve the existing local-storage deletion behaviour.
+                    storageService.delete(objectId);
 
-        } else if (object.getStorageMode() == StorageMode.DISTRIBUTED) {
+                } else if (object.getStorageMode() == StorageMode.DISTRIBUTED) {
 
-            // Delete all physical chunks from every configured storage node.
-            distributedObjectDeletionService.deleteObjectFromAllNodes(objectId);
+                    // Delete the object from every configured storage node.
+                    distributedObjectDeletionService
+                            .deleteObjectFromAllNodes(objectId);
 
-        } else {
+                } else {
 
-            throw new IllegalStateException(
-                    "Unsupported storage mode: " + object.getStorageMode()
+                    throw new IllegalStateException(
+                            "Unsupported storage mode: " + object.getStorageMode()
+                    );
+                }
+
+                // 6. Verify that the heartbeat has not lost ownership.
+                heartbeat.assertOwned();
+
+                // 7. Remove PostgreSQL metadata only if we still own the lease.
+                // The coordinator also independently checks the token in PostgreSQL.
+                boolean completed = deletionCoordinatorService.completeDeletion(
+                        objectId,
+                        leaseToken
+                );
+
+                if (!completed) {
+                    throw new ObjectStateConflictException(
+                            "Deletion could not be completed because ownership was lost."
+                    );
+                }
+
+                // 8. Evict cached metadata after successful deletion.
+                metadataCacheService.evict(objectId);
+            }
+
+        } finally {
+
+            // 9. Release the lease after success or failure.
+            // If the object was already deleted, this safely returns false.
+            deletionCoordinatorService.releaseDeletion(
+                    objectId,
+                    leaseToken
             );
         }
-
-        // 6. Remove the object metadata only after physical deletion succeeds.
-        objectRepository.deleteById(objectId);
-
-        // 7. Evict Redis again to remove any potentially repopulated entry.
-        metadataCacheService.evict(objectId);
     }
     public ObjectMetadataCacheEntry getCachedMetadata(UUID objectId) {
 

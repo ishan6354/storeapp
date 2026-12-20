@@ -4,6 +4,13 @@ server:
 
 storeapp:
 
+
+  deletion:
+    lease-minutes: 30
+    renewal-interval-seconds: 60
+    recovery-batch-size: 50
+    recovery-interval-ms: 60000
+
   replica-cleanup:
     batch-size: 50
     interval-ms: 60000

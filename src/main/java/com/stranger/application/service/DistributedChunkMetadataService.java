@@ -6,6 +6,7 @@ import com.stranger.application.exception.ObjectIntegrityException;
 import com.stranger.application.exception.ObjectStateConflictException;
 import com.stranger.application.repository.ObjectChunkReplicaRepository;
 import com.stranger.application.repository.ObjectChunkRepository;
+import com.stranger.application.repository.StoredObjectRepository;
 import com.stranger.application.websocket.dto.UploadProgressEventType;
 import com.stranger.application.websocket.event.UploadProgressApplicationEvent;
 import lombok.RequiredArgsConstructor;
@@ -26,6 +27,7 @@ public class DistributedChunkMetadataService {
     private final ObjectChunkReplicaRepository replicaRepository;
     private final ApplicationEventPublisher applicationEventPublisher;
     private final StorageNodeProperties nodeProperties;
+    private final StoredObjectRepository objectRepository;
 
     // Prevent multiple coordinators from repeatedly starting verification
 // for the same replica within a short period.
@@ -265,6 +267,21 @@ public class DistributedChunkMetadataService {
             int requiredReplicas,
             Instant leaseUntil
     ) {
+
+
+        // Lock the parent object before claiming a replica repair.
+// This coordinates repair claims with object deletion.
+        StoredObject object = objectRepository
+                .findForDeletion(objectId)
+                .orElseThrow(() -> new IllegalStateException(
+                        "Object was not found: " + objectId
+                ));
+
+// Only active objects can undergo replica repair.
+// Once deletion begins, no new repair operation should start.
+        if (object.getStatus() != ObjectStatus.ACTIVE) {
+            return Optional.empty();
+        }
 
         // Acquire an exclusive lock on the logical chunk.
         // This prevents competing coordinators from claiming repairs simultaneously.
