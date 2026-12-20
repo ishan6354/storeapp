@@ -41,6 +41,25 @@ public class GlobalExceptionHandler {
         );
     }
 
+    @ExceptionHandler(ObjectDeletedOnStorageNodeException.class)
+    public ResponseEntity<ApiErrorResponse> handleObjectDeletedOnStorageNode(
+            ObjectDeletedOnStorageNodeException exception,
+            HttpServletRequest request
+    ) {
+
+        HttpStatus status = HttpStatus.BAD_GATEWAY;
+
+        return ResponseEntity.status(status).body(
+                new ApiErrorResponse(
+                        Instant.now(),
+                        status.value(),
+                        status.getReasonPhrase(),
+                        exception.getMessage(),
+                        request.getRequestURI()
+                )
+        );
+    }
+
 
     @ExceptionHandler(InvalidUploadException.class)
     public ResponseEntity<ApiErrorResponse> handleInvalidUpload(

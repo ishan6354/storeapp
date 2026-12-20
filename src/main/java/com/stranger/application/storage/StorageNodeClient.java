@@ -4,6 +4,7 @@ import com.stranger.application.api.dto.response.StorageNodeHealthResponse;
 import com.stranger.application.api.dto.response.StoredChunkResponse;
 import com.stranger.application.config.StorageNodeProperties;
 import com.stranger.application.exception.ChunkMissingOnNodeException;
+import com.stranger.application.exception.ObjectDeletedOnStorageNodeException;
 import org.springframework.core.io.Resource;
 import org.springframework.http.ContentDisposition;
 import org.springframework.http.HttpEntity;
@@ -105,12 +106,24 @@ public class StorageNodeClient {
 
         multipartBody.add("file", filePart);
 
-        // Send the multipart request to the storage node.
+
         StoredChunkResponse response = restClient.put()
                 .uri(uri)
                 .contentType(MediaType.MULTIPART_FORM_DATA)
                 .body(multipartBody)
                 .retrieve()
+
+                // Detect attempts to write into an already deleted object.
+                .onStatus(
+                        status -> status.value() == 410,
+                        (request, responseEntity) -> {
+                            throw new ObjectDeletedOnStorageNodeException(
+                                    node.id(),
+                                    objectId
+                            );
+                        }
+                )
+
                 .body(StoredChunkResponse.class);
 
         // Ensure the node actually returned its chunk metadata.
@@ -139,6 +152,14 @@ public class StorageNodeClient {
                 .exchange((request, response) -> {
 
                     int status = response.getStatusCode().value();
+
+                    // The storage node has permanently tombstoned this object.
+                    if (status == 410) {
+                        throw new ObjectDeletedOnStorageNodeException(
+                                node.id(),
+                                objectId
+                        );
+                    }
 
                     // The node responded successfully, but the requested chunk is missing.
                     if (status == 404) {

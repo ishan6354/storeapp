@@ -40,16 +40,44 @@ public interface StoredObjectRepository
     );
 
     @Query(value = """
-        SELECT id
-        FROM objects
-        WHERE status = 'DELETING'
+        SELECT o.id
+        FROM objects o
+
+        WHERE o.status = 'DELETING'
+
+          -- The previous deletion lease must be absent or expired.
           AND (
-              deletion_lease_until IS NULL
-              OR deletion_lease_until <= CURRENT_TIMESTAMP
+              o.deletion_lease_until IS NULL
+              OR o.deletion_lease_until <= CURRENT_TIMESTAMP
           )
+
+          -- No active replica operation should remain.
+          AND NOT EXISTS (
+              SELECT 1
+              FROM object_chunk_replicas r
+              WHERE r.object_id = o.id
+                AND (
+                    (
+                        r.repair_lease_until IS NOT NULL
+                        AND r.repair_lease_until > CURRENT_TIMESTAMP
+                    )
+                    OR
+                    (
+                        r.verification_lease_until IS NOT NULL
+                        AND r.verification_lease_until > CURRENT_TIMESTAMP
+                    )
+                    OR
+                    (
+                        r.cleanup_lease_until IS NOT NULL
+                        AND r.cleanup_lease_until > CURRENT_TIMESTAMP
+                    )
+                )
+          )
+
         ORDER BY
-            updated_at ASC,
-            id ASC
+            o.updated_at ASC,
+            o.id ASC
+
         LIMIT :batchSize
         """, nativeQuery = true)
     List<UUID> findExpiredDeletionCandidates(
