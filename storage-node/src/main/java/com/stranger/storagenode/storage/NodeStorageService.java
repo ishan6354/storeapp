@@ -2,15 +2,14 @@ package com.stranger.storagenode.storage;
 
 import com.stranger.storagenode.exception.ChunkConflictException;
 import com.stranger.storagenode.exception.ChunkNotFoundException;
+import com.stranger.storagenode.exception.ObjectDeletedException;
+
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.core.io.FileSystemResource;
+import org.springframework.core.io.AbstractResource;
 import org.springframework.core.io.Resource;
 import org.springframework.stereotype.Service;
 
-import java.io.FileNotFoundException;
-import java.io.IOException;
-import java.io.InputStream;
-import java.io.OutputStream;
+import java.io.*;
 import java.nio.file.*;
 import java.security.DigestInputStream;
 import java.security.MessageDigest;
@@ -18,11 +17,26 @@ import java.security.NoSuchAlgorithmException;
 import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.StampedLock;
+
+
 
 @Service
 public class NodeStorageService {
 
     private final Path rootDirectory;
+
+    // Stores permanent deletion markers outside individual object directories.
+    private final Path tombstoneDirectory;
+
+    // A fixed number of locks prevents an unlimited number of lock objects.
+    private static final int LOCK_STRIPES = 256;
+
+    // StampedLock supports concurrent readers and exclusive writers.
+    // Its stamps can be released by a different thread.
+    private final StampedLock[] objectLocks = createObjectLocks();
+
 
     public NodeStorageService(
             @Value("${storeapp.storage.root}") String storageRoot
@@ -33,110 +47,150 @@ public class NodeStorageService {
                 .toAbsolutePath()
                 .normalize();
 
-        // Create the directory if it doesn't already exist.
+        // Create the storage root before creating the tombstone directory.
         Files.createDirectories(rootDirectory);
+
+        // Create the directory where permanent deletion markers are stored.
+        this.tombstoneDirectory = rootDirectory
+                .resolve(".tombstones")
+                .normalize();
+
+        // Ensure the tombstone directory remains inside the storage root.
+        if (!tombstoneDirectory.startsWith(rootDirectory)
+                || tombstoneDirectory.equals(rootDirectory)) {
+
+            throw new IllegalStateException(
+                    "Invalid tombstone directory."
+            );
+        }
+
+        Files.createDirectories(tombstoneDirectory);
     }
+
+
     public StoredChunk store(
             UUID objectId,
             int chunkNumber,
             InputStream input
     ) throws IOException {
 
-        validateChunkNumber(chunkNumber);
+        // Acquire exclusive access for this object's storage operation.
+        StampedLock lock = lockFor(objectId);
+        long stamp = lock.writeLock();
 
-        // Create a separate directory for each object.
-        Path objectDirectory = rootDirectory.resolve(objectId.toString());
+        try {
 
-        Files.createDirectories(objectDirectory);
+            // Reject writes for objects that have already been deleted.
+            ensureObjectNotDeleted(objectId);
 
-        Path chunkPath = getChunkPath(objectId, chunkNumber);
+            validateChunkNumber(chunkNumber);
 
-        Path temporaryPath = null;
+            // Resolve the directory belonging to this object.
+            Path objectDirectory = rootDirectory
+                    .resolve(objectId.toString())
+                    .normalize();
 
-        // Create a temporary file first instead of writing directly
-        // to the final chunk location.
-        try (InputStream source = input) {
+            // Ensure the object directory cannot escape the storage root.
+            if (!objectDirectory.startsWith(rootDirectory)
+                    || objectDirectory.equals(rootDirectory)) {
 
-            temporaryPath = Files.createTempFile(
-                    objectDirectory,
-                    ".chunk-" + chunkNumber + "-",
-                    ".tmp"
-            );
-
-            // Calculate SHA-256 while writing the incoming data.
-            MessageDigest digest = createSha256Digest();
-
-            long sizeBytes = 0;
-
-            try (
-                    OutputStream output = Files.newOutputStream(
-                            temporaryPath,
-                            StandardOpenOption.WRITE,
-                            StandardOpenOption.TRUNCATE_EXISTING
-                    )
-            ) {
-
-                DigestInputStream digestInput =
-                        new DigestInputStream(source, digest);
-
-                byte[] buffer = new byte[8192];
-
-                int bytesRead;
-
-                while ((bytesRead = digestInput.read(buffer)) != -1) {
-
-                    output.write(buffer, 0, bytesRead);
-
-                    sizeBytes += bytesRead;
-                }
+                throw new IllegalArgumentException(
+                        "Invalid object storage directory."
+                );
             }
 
-            // Calculate metadata for the incoming chunk.
-            StoredChunk incomingChunk = new StoredChunk(
-                    sizeBytes,
-                    HexFormat.of().formatHex(digest.digest())
-            );
+            Files.createDirectories(objectDirectory);
 
-            try {
+            // Resolve the permanent chunk location.
+            Path chunkPath = getChunkPath(objectId, chunkNumber);
 
-                // Move the completed temporary file to its final location.
-                // Without REPLACE_EXISTING, an existing chunk is preserved.
-                Files.move(temporaryPath, chunkPath);
+            Path temporaryPath = null;
 
-                return incomingChunk;
+            try (InputStream source = input) {
 
-            } catch (FileAlreadyExistsException exception) {
+                // Write incoming bytes to a temporary file first.
+                temporaryPath = Files.createTempFile(
+                        objectDirectory,
+                        ".chunk-" + chunkNumber + "-",
+                        ".tmp"
+                );
 
-                // The chunk already exists. Calculate the metadata of
-                // the existing file before deciding whether this is a retry.
-                StoredChunk existingChunk = calculateMetadata(chunkPath);
+                MessageDigest digest = createSha256Digest();
 
-                boolean sameSize =
-                        incomingChunk.sizeBytes() == existingChunk.sizeBytes();
+                long sizeBytes = 0;
 
-                boolean sameChecksum =
-                        incomingChunk.checksumSha256().equals(
-                                existingChunk.checksumSha256()
-                        );
+                try (OutputStream output = Files.newOutputStream(
+                        temporaryPath,
+                        StandardOpenOption.WRITE,
+                        StandardOpenOption.TRUNCATE_EXISTING
+                )) {
 
-                if (sameSize && sameChecksum) {
+                    // Calculate the checksum while streaming incoming bytes.
+                    DigestInputStream digestInput =
+                            new DigestInputStream(source, digest);
 
-                    // Identical contents: treat this as a successful retry.
-                    return existingChunk;
+                    byte[] buffer = new byte[8192];
+
+                    int bytesRead;
+
+                    while ((bytesRead = digestInput.read(buffer)) != -1) {
+
+                        output.write(buffer, 0, bytesRead);
+
+                        sizeBytes += bytesRead;
+                    }
                 }
 
-                // Different contents: reject the conflicting request.
-                throw new ChunkConflictException(
-                        "A chunk with different contents already exists."
+                StoredChunk incomingChunk = new StoredChunk(
+                        sizeBytes,
+                        HexFormat.of().formatHex(digest.digest())
                 );
+
+                // Check the tombstone again before committing the chunk.
+                ensureObjectNotDeleted(objectId);
+
+                try {
+
+                    // Never overwrite an existing physical chunk.
+                    Files.move(temporaryPath, chunkPath);
+
+                    return incomingChunk;
+
+                } catch (FileAlreadyExistsException exception) {
+
+                    // An identical retry is treated as a successful operation.
+                    StoredChunk existingChunk = calculateMetadata(chunkPath);
+
+                    boolean sameSize =
+                            incomingChunk.sizeBytes()
+                                    == existingChunk.sizeBytes();
+
+                    boolean sameChecksum =
+                            incomingChunk.checksumSha256().equals(
+                                    existingChunk.checksumSha256()
+                            );
+
+                    if (sameSize && sameChecksum) {
+                        return existingChunk;
+                    }
+
+                    throw new ChunkConflictException(
+                            "A chunk with different contents already exists."
+                    );
+                }
+
+            } finally {
+
+                // Remove temporary data regardless of success or failure.
+                if (temporaryPath != null) {
+                    Files.deleteIfExists(temporaryPath);
+                }
             }
 
         } finally {
 
-            // Remove the temporary file whether storage succeeded or failed.
-            if (temporaryPath != null) {
-                Files.deleteIfExists(temporaryPath);
-            }
+            // Always release exclusive access.
+            lock.unlockWrite(stamp);
         }
     }
 
@@ -160,14 +214,13 @@ public class NodeStorageService {
                 );
             }
 
-            // Obtain information about the filesystem containing our storage root.
+            // Obtain information about the filesystem containing our root.
             FileStore fileStore = Files.getFileStore(rootDirectory);
 
-            // Calculate how much disk space is currently available.
+            // Calculate remaining usable disk space.
             usableSpaceBytes = fileStore.getUsableSpace();
 
-            // Create a small temporary file inside the actual storage directory.
-            // This verifies that the node can perform filesystem writes.
+            // Create a temporary file to verify filesystem write access.
             probeFile = Files.createTempFile(
                     rootDirectory,
                     ".storix-health-",
@@ -179,7 +232,7 @@ public class NodeStorageService {
 
             probeFile = null;
 
-            // Check whether the filesystem has enough remaining capacity.
+            // Check whether sufficient disk space remains.
             boolean sufficientSpace =
                     usableSpaceBytes >= minimumFreeSpaceBytes;
 
@@ -193,7 +246,6 @@ public class NodeStorageService {
                 );
             }
 
-            // Both filesystem writing and available capacity are satisfactory.
             return new StorageReadiness(
                     true,
                     true,
@@ -203,12 +255,12 @@ public class NodeStorageService {
 
         } catch (IOException exception) {
 
-            // If the health check created a temporary file but failed to
-            // remove it, make another attempt to clean it up.
+            // Retry cleaning up a temporary probe file if necessary.
             if (probeFile != null) {
 
                 try {
                     Files.deleteIfExists(probeFile);
+
                 } catch (IOException cleanupException) {
                     exception.addSuppressed(cleanupException);
                 }
@@ -218,12 +270,243 @@ public class NodeStorageService {
                     false,
                     false,
                     usableSpaceBytes,
-                    "Storage filesystem check failed: " + exception.getMessage()
+                    "Storage filesystem check failed: "
+                            + exception.getMessage()
             );
         }
     }
 
-    private StoredChunk calculateMetadata(Path filePath) throws IOException {
+
+    public Resource load(
+            UUID objectId,
+            int chunkNumber
+    ) throws IOException {
+
+        validateChunkNumber(chunkNumber);
+
+        Path chunkPath = getChunkPath(objectId, chunkNumber);
+
+        StampedLock lock = lockFor(objectId);
+
+        // Perform an initial check before returning the Resource.
+        long stamp = lock.readLock();
+
+        try {
+
+            ensureObjectNotDeleted(objectId);
+
+            if (!Files.isRegularFile(chunkPath)) {
+                throw new ChunkNotFoundException(objectId, chunkNumber);
+            }
+
+        } finally {
+
+            lock.unlockRead(stamp);
+        }
+
+        // Return a Resource that protects the file throughout HTTP streaming.
+        return new AbstractResource() {
+
+            @Override
+            public String getDescription() {
+
+                return "Chunk " + chunkNumber
+                        + " of object " + objectId;
+            }
+
+
+            @Override
+            public long contentLength() throws IOException {
+
+                // Acquire a read lock while checking the file size.
+                long contentStamp = lock.readLock();
+
+                try {
+
+                    ensureObjectNotDeleted(objectId);
+
+                    if (!Files.isRegularFile(chunkPath)) {
+                        throw new ChunkNotFoundException(
+                                objectId,
+                                chunkNumber
+                        );
+                    }
+
+                    // Read filesystem metadata instead of opening and
+                    // consuming the entire chunk to calculate its length.
+                    return Files.size(chunkPath);
+
+                } finally {
+
+                    lock.unlockRead(contentStamp);
+                }
+            }
+
+
+            @Override
+            public InputStream getInputStream() throws IOException {
+
+                // Acquire a read lock before opening the physical file.
+                long streamStamp = lock.readLock();
+
+                boolean lockTransferred = false;
+
+                try {
+
+                    // Recheck the tombstone because deletion might have
+                    // started after the initial Resource creation.
+                    ensureObjectNotDeleted(objectId);
+
+                    if (!Files.isRegularFile(chunkPath)) {
+                        throw new ChunkNotFoundException(
+                                objectId,
+                                chunkNumber
+                        );
+                    }
+
+                    // Open the physical chunk while holding the read lock.
+                    InputStream input = Files.newInputStream(chunkPath);
+
+                    lockTransferred = true;
+
+                    // Keep the read lock until the HTTP stream is closed.
+                    // StampedLock allows the stamp to be released by another thread.
+                    return new FilterInputStream(input) {
+
+                        // Prevent accidentally releasing the same lock twice.
+                        private final AtomicBoolean closed =
+                                new AtomicBoolean(false);
+
+                        @Override
+                        public void close() throws IOException {
+
+                            if (!closed.compareAndSet(false, true)) {
+                                return;
+                            }
+
+                            try {
+
+                                super.close();
+
+                            } finally {
+
+                                // Release the exact read-lock stamp
+                                // acquired when the stream was opened.
+                                lock.unlockRead(streamStamp);
+                            }
+                        }
+                    };
+
+                } finally {
+
+                    // If opening the stream failed, release the lock here.
+                    if (!lockTransferred) {
+                        lock.unlockRead(streamStamp);
+                    }
+                }
+            }
+        };
+    }
+
+
+    public void delete(
+            UUID objectId,
+            int chunkNumber
+    ) throws IOException {
+
+        // Acquire exclusive access before deleting a physical chunk.
+        StampedLock lock = lockFor(objectId);
+        long stamp = lock.writeLock();
+
+        try {
+
+            validateChunkNumber(chunkNumber);
+
+            // An object-wide deletion already handles all remaining chunks.
+            if (Files.exists(
+                    getTombstonePath(objectId),
+                    LinkOption.NOFOLLOW_LINKS
+            )) {
+                return;
+            }
+
+            Path chunkPath = getChunkPath(objectId, chunkNumber);
+
+            // Deletion is idempotent.
+            Files.deleteIfExists(chunkPath);
+
+        } finally {
+
+            lock.unlockWrite(stamp);
+        }
+    }
+
+
+    public void deleteObject(UUID objectId) throws IOException {
+
+        // Acquire exclusive access for the entire object deletion.
+        StampedLock lock = lockFor(objectId);
+        long stamp = lock.writeLock();
+
+        try {
+
+            // Resolve and validate the object's physical directory.
+            Path objectDirectory = rootDirectory
+                    .resolve(objectId.toString())
+                    .normalize();
+
+            if (!objectDirectory.startsWith(rootDirectory)
+                    || objectDirectory.equals(rootDirectory)) {
+
+                throw new IllegalArgumentException(
+                        "Invalid object storage directory."
+                );
+            }
+
+            // Resolve the permanent deletion marker.
+            Path tombstonePath = getTombstonePath(objectId);
+
+            // Create the tombstone BEFORE removing physical data.
+            // This prevents future writes from recreating the object.
+            try {
+
+                Files.createFile(tombstonePath);
+
+            } catch (FileAlreadyExistsException ignored) {
+
+                // An existing tombstone means deletion was previously initiated.
+                // Continue deleting any remaining physical files.
+            }
+
+            // Deletion is idempotent.
+            if (!Files.exists(
+                    objectDirectory,
+                    LinkOption.NOFOLLOW_LINKS
+            )) {
+                return;
+            }
+
+            // Delete all files and directories belonging to this object.
+            // Reverse ordering deletes children before parent directories.
+            try (var paths = Files.walk(objectDirectory)) {
+
+                for (Path path : paths
+                        .sorted(Comparator.reverseOrder())
+                        .toList()) {
+
+                    Files.deleteIfExists(path);
+                }
+            }
+
+        } finally {
+
+            lock.unlockWrite(stamp);
+        }
+    }
+
+
+    private StoredChunk calculateMetadata(Path filePath)
+            throws IOException {
 
         // Create a fresh SHA-256 digest for the existing file.
         MessageDigest digest = createSha256Digest();
@@ -254,75 +537,6 @@ public class NodeStorageService {
     }
 
 
-    public Resource load(
-            UUID objectId,
-            int chunkNumber
-    ) {
-
-        validateChunkNumber(chunkNumber);
-
-        Path chunkPath = getChunkPath(objectId, chunkNumber);
-
-        // Return HTTP 404 when the requested chunk does not exist.
-        if (!Files.isRegularFile(chunkPath)) {
-            throw new ChunkNotFoundException(objectId, chunkNumber);
-        }
-
-        // Return a Spring Resource so the API can stream the chunk.
-        return new FileSystemResource(chunkPath);
-    }
-
-    public void delete(
-            UUID objectId,
-            int chunkNumber
-    ) throws IOException {
-
-        // Validate the chunk number before resolving its filesystem path.
-        validateChunkNumber(chunkNumber);
-
-        // Resolve the physical location of this chunk.
-        Path chunkPath = getChunkPath(objectId, chunkNumber);
-
-        // Delete the chunk if it exists.
-        // Returns false instead of throwing an exception if already absent.
-        Files.deleteIfExists(chunkPath);
-    }
-
-    public void deleteObject(UUID objectId) throws IOException {
-
-        // Resolve the directory containing all chunks belonging to this object.
-        Path objectDirectory = rootDirectory
-                .resolve(objectId.toString())
-                .normalize();
-
-        // Ensure the resolved directory remains inside our storage root.
-        if (!objectDirectory.startsWith(rootDirectory)
-                || objectDirectory.equals(rootDirectory)) {
-
-            throw new IllegalArgumentException(
-                    "Invalid object storage directory."
-            );
-        }
-
-        // Make deletion idempotent: an already deleted object is a success.
-        if (!Files.exists(objectDirectory, LinkOption.NOFOLLOW_LINKS)) {
-            return;
-        }
-
-        // Walk through the entire object directory.
-        // Reverse ordering ensures files are deleted before their parent directories.
-        try (var paths = Files.walk(objectDirectory)) {
-
-            for (Path path : paths
-                    .sorted(Comparator.reverseOrder())
-                    .toList()) {
-
-                // Delete each file and directory.
-                Files.deleteIfExists(path);
-            }
-        }
-    }
-
     private Path getChunkPath(UUID objectId, int chunkNumber) {
 
         // Construct a deterministic path using the object ID and chunk number.
@@ -332,12 +546,17 @@ public class NodeStorageService {
                 .normalize();
 
         // Ensure the resolved path remains inside our storage directory.
-        if (!chunkPath.startsWith(rootDirectory)) {
-            throw new IllegalArgumentException("Invalid chunk storage path.");
+        if (!chunkPath.startsWith(rootDirectory)
+                || chunkPath.equals(rootDirectory)) {
+
+            throw new IllegalArgumentException(
+                    "Invalid chunk storage path."
+            );
         }
 
         return chunkPath;
     }
+
 
     private void validateChunkNumber(int chunkNumber) {
 
@@ -348,10 +567,13 @@ public class NodeStorageService {
         }
     }
 
+
     private MessageDigest createSha256Digest() {
 
         try {
+
             return MessageDigest.getInstance("SHA-256");
+
         } catch (NoSuchAlgorithmException exception) {
 
             // SHA-256 is supported by standard Java runtimes.
@@ -361,4 +583,66 @@ public class NodeStorageService {
             );
         }
     }
+
+
+    // Find the persistent deletion marker for an object.
+    private Path getTombstonePath(UUID objectId) {
+
+        Path tombstonePath = tombstoneDirectory
+                .resolve(objectId + ".deleted")
+                .normalize();
+
+        if (!tombstonePath.startsWith(tombstoneDirectory)
+                || tombstonePath.equals(tombstoneDirectory)) {
+
+            throw new IllegalArgumentException(
+                    "Invalid tombstone path."
+            );
+        }
+
+        return tombstonePath;
+    }
+
+
+    // Reject operations that attempt to write to a deleted object.
+    private void ensureObjectNotDeleted(UUID objectId) {
+
+        if (Files.exists(
+                getTombstonePath(objectId),
+                LinkOption.NOFOLLOW_LINKS
+        )) {
+            throw new ObjectDeletedException(objectId);
+        }
+    }
+
+
+    // Return the lock associated with an object.
+    // Different objects may occasionally share a lock, which is safe,
+    // although it can cause unnecessary waiting.
+    private StampedLock lockFor(UUID objectId) {
+
+        int index = Math.floorMod(
+                objectId.hashCode(),
+                objectLocks.length
+        );
+
+        return objectLocks[index];
+    }
+
+
+    // Initialize all object locks.
+    private static StampedLock[] createObjectLocks() {
+
+        StampedLock[] locks = new StampedLock[LOCK_STRIPES];
+
+        for (int i = 0; i < LOCK_STRIPES; i++) {
+            locks[i] = new StampedLock();
+        }
+
+        return locks;
+    }
 }
+
+
+
+

@@ -463,6 +463,16 @@ public class DistributedChunkMetadataService {
             Instant leaseUntil
     ) {
 
+        // Lock the parent object before claiming physical cleanup.
+        StoredObject object = objectRepository
+                .findForDeletion(objectId)
+                .orElse(null);
+
+        // Objects undergoing deletion cannot start new cleanup operations.
+        if (object == null || object.getStatus() != ObjectStatus.ACTIVE) {
+            return Optional.empty();
+        }
+
         // Lock the replica before attempting to claim cleanup.
         ObjectChunkReplica replica = replicaRepository
                 .findForRepairUpdate(objectId, chunkNumber, nodeId)
@@ -472,23 +482,21 @@ public class DistributedChunkMetadataService {
             return Optional.empty();
         }
 
-        // Only confirmed corrupted replicas can be cleaned.
         if (replica.getStatus() != ChunkReplicaStatus.CORRUPT) {
             return Optional.empty();
         }
 
         Instant now = Instant.now();
 
-        // Another coordinator may already own an active cleanup operation.
+        // Do not take over another coordinator's active cleanup.
         if (replica.getCleanupLeaseUntil() != null
                 && replica.getCleanupLeaseUntil().isAfter(now)) {
             return Optional.empty();
         }
 
-        // Generate a unique ownership token.
+        // Generate a unique cleanup ownership token.
         UUID leaseToken = UUID.randomUUID();
 
-        // Claim the cleanup operation.
         replica.claimCorruptCleanup(leaseToken, leaseUntil);
 
         replicaRepository.saveAndFlush(replica);
@@ -745,8 +753,6 @@ public class DistributedChunkMetadataService {
 
         return true;
     }
-
-
     @Transactional
     public Optional<UUID> beginReplicaVerification(
             UUID objectId,
@@ -754,7 +760,17 @@ public class DistributedChunkMetadataService {
             String nodeId
     ) {
 
-        // Lock the replica so only one coordinator can claim it at a time.
+        // Lock the parent object before claiming verification.
+        StoredObject object = objectRepository
+                .findForDeletion(objectId)
+                .orElse(null);
+
+        // Only active objects can undergo replica verification.
+        if (object == null || object.getStatus() != ObjectStatus.ACTIVE) {
+            return Optional.empty();
+        }
+
+        // Lock the replica so only one coordinator can claim it.
         ObjectChunkReplica replica = replicaRepository
                 .findForRepairUpdate(objectId, chunkNumber, nodeId)
                 .orElse(null);
@@ -763,29 +779,27 @@ public class DistributedChunkMetadataService {
             return Optional.empty();
         }
 
-        // Only AVAILABLE replicas can undergo verification.
         if (replica.getStatus() != ChunkReplicaStatus.AVAILABLE) {
             return Optional.empty();
         }
 
         Instant now = Instant.now();
 
-        // Do not take over a verification lease that is still active.
+        // Do not take over an active verification lease.
         if (replica.getVerificationLeaseUntil() != null
                 && replica.getVerificationLeaseUntil().isAfter(now)) {
             return Optional.empty();
         }
 
-        // Generate a unique token for this verification operation.
+        // Generate a unique verification ownership token.
         UUID leaseToken = UUID.randomUUID();
 
-        // Assign ownership and establish the lease expiration.
+        // Establish the verification lease.
         replica.claimVerification(
                 leaseToken,
                 now.plusSeconds(verificationLeaseMinutes * 60)
         );
 
-        // Persist the claim before network communication begins.
         replicaRepository.saveAndFlush(replica);
 
         return Optional.of(leaseToken);

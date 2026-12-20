@@ -62,21 +62,40 @@ public class ObjectDeletionCoordinatorService {
             return Optional.empty();
         }
 
-        // Mark the object for deletion if this is the first attempt.
+        // Mark the object DELETING before checking replica operations.
+        // All new replica-operation claims must acquire this same parent lock.
         if (object.getStatus() != ObjectStatus.DELETING) {
             object.markDeleting();
         }
 
-        // Generate a unique token for this deletion operation.
+        // Persist the status change while retaining the database lock.
+        objectRepository.saveAndFlush(object);
+
+        // Check whether existing repair, verification or cleanup operations
+        // still hold active leases for this object.
+        boolean activeOperations =
+                replicaRepository.existsActiveReplicaOperationsForObject(objectId);
+
+        if (activeOperations) {
+
+            log.info(
+                    "Deletion deferred for object {}. Active replica operations remain.",
+                    objectId
+            );
+
+            // Leave the object DELETING without acquiring a deletion lease.
+            // The recovery worker can retry after the active operations finish.
+            return Optional.empty();
+        }
+
+        // No active replica operations remain. Acquire deletion ownership.
         UUID leaseToken = UUID.randomUUID();
 
-        // Assign ownership and establish the lease expiration.
         object.claimDeletion(
                 leaseToken,
                 now.plus(Duration.ofMinutes(deletionLeaseMinutes))
         );
 
-        // Persist the deletion claim before performing network operations.
         objectRepository.saveAndFlush(object);
 
         log.info(

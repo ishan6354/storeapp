@@ -125,5 +125,36 @@ public interface ObjectChunkReplicaRepository
             @Param("batchSize") int batchSize
     );
 
+    @Query(value = """
+        SELECT EXISTS (
+            SELECT 1
+            FROM object_chunk_replicas
+            WHERE object_id = :objectId
+
+              -- An active replica repair must finish first.
+              AND (
+                  (
+                      repair_lease_until IS NOT NULL
+                      AND repair_lease_until > CURRENT_TIMESTAMP
+                  )
+
+                  -- An active verification must finish first.
+                  OR (
+                      verification_lease_until IS NOT NULL
+                      AND verification_lease_until > CURRENT_TIMESTAMP
+                  )
+
+                  -- An active corrupt-file cleanup must finish first.
+                  OR (
+                      cleanup_lease_until IS NOT NULL
+                      AND cleanup_lease_until > CURRENT_TIMESTAMP
+                  )
+              )
+        )
+        """, nativeQuery = true)
+    boolean existsActiveReplicaOperationsForObject(
+            @Param("objectId") UUID objectId
+    );
+
 
 }

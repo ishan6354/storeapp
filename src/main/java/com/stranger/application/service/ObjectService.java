@@ -211,7 +211,7 @@ public class ObjectService {
         // Another coordinator may already be deleting this object.
         if (leaseTokenResult.isEmpty()) {
             throw new ObjectStateConflictException(
-                    "Another deletion operation is already active for this object."
+                    "Deletion is deferred because another deletion or storage operation is active. Please retry later."
             );
         }
 
