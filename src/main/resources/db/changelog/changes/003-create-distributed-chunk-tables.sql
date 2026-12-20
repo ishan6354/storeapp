@@ -48,6 +48,10 @@ CREATE TABLE object_chunk_replicas
 
     verification_lease_until TIMESTAMPTZ,
 
+    cleanup_lease_token UUID,
+
+    cleanup_lease_until TIMESTAMPTZ,
+
     -- A node can have only one replica of a particular chunk.
     PRIMARY KEY (object_id, chunk_number, node_id),
 

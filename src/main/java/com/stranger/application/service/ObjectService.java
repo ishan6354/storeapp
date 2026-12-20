@@ -35,6 +35,8 @@ public class ObjectService {
     // Provides Redis caching for object metadata.
     private final ObjectMetadataCacheService metadataCacheService;
 
+    private final ChunkAvailabilityService chunkAvailabilityService;
+
     public StoredObject getMetadata(UUID objectId) {
 
         return objectRepository
@@ -103,9 +105,25 @@ public class ObjectService {
         StoredObject object = objectRepository
                 .findByIdAndStatus(objectId, ObjectStatus.ACTIVE)
                 .orElseThrow(() -> new ObjectNotFoundException(objectId));
-
         if (object.getStorageMode() == StorageMode.DISTRIBUTED) {
 
+            // Check whether all chunks can currently be reconstructed.
+            ObjectAvailabilityAssessment assessment =
+                    chunkAvailabilityService.assessObject(object.getId());
+
+            // Reject downloads when the object cannot currently be reconstructed.
+            if (assessment.status() == ObjectAvailabilityStatus.CONFIRMED_LOSS
+                    || assessment.status() == ObjectAvailabilityStatus.TEMPORARILY_UNAVAILABLE
+                    || assessment.status() == ObjectAvailabilityStatus.NO_VERIFIED_COPY) {
+
+                throw new ObjectUnavailableException(
+                        object.getId(),
+                        "Object cannot currently be reconstructed. Availability status: "
+                                + assessment.status()
+                );
+            }
+
+            // Download the distributed object.
             Resource resource = distributedDownloadService.download(object);
 
             return new ObjectDownload(object, resource);
@@ -227,5 +245,23 @@ public class ObjectService {
         metadataCacheService.put(cacheEntry);
 
         return cacheEntry;
+    }
+
+    public ObjectAvailabilityAssessment getAvailability(UUID objectId) {
+
+        // Only assess objects that are currently ACTIVE.
+        StoredObject object = objectRepository
+                .findByIdAndStatus(objectId, ObjectStatus.ACTIVE)
+                .orElseThrow(() -> new ObjectNotFoundException(objectId));
+
+        // Availability assessment currently applies to distributed objects.
+        if (object.getStorageMode() != StorageMode.DISTRIBUTED) {
+            throw new ObjectStateConflictException(
+                    "Availability assessment is only supported for distributed objects."
+            );
+        }
+
+        // Assess all chunks belonging to this object.
+        return chunkAvailabilityService.assessObject(objectId);
     }
 }

@@ -122,11 +122,15 @@ public class ReplicaRepairService {
             );
         }
 
-        // 5. Exclude nodes that already have available copies.
-        Set<String> existingReplicaNodeIds =
-                availableReplicas.stream()
-                        .map(replica -> replica.getId().getNodeId())
-                        .collect(Collectors.toSet());
+        // 5. Exclude nodes that may still contain an existing physical chunk.
+// Only MISSING replicas are eligible for reuse because the storage
+// node explicitly confirmed that the chunk does not exist.
+        Set<String> existingReplicaNodeIds = replicas.stream()
+                .filter(replica ->
+                        replica.getStatus() != ChunkReplicaStatus.MISSING
+                )
+                .map(replica -> replica.getId().getNodeId())
+                .collect(Collectors.toSet());
 
         // 6. Select a healthy destination using Rendezvous Hashing.
         StorageNodeProperties.Node targetNode =
@@ -152,6 +156,7 @@ public class ReplicaRepairService {
                         objectId,
                         chunkNumber,
                         targetNode.id(),
+                        healthyNodes.keySet(),
                         nodeProperties.replicationFactor(),
                         leaseUntil
                 );

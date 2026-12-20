@@ -4,16 +4,18 @@ package com.stranger.application.domain;
 // and whether its desired replication factor is satisfied.
 public enum ChunkAvailabilityStatus {
 
-    // The required number of healthy replicas is available.
+    // Enough healthy replicas are available.
     HEALTHY,
 
-    // At least one healthy replica exists, but replication is incomplete.
+    // At least one replica is available, but replication is below target.
     DEGRADED,
 
-    // Replica metadata exists, but all known copies are on unhealthy nodes.
+    // Replica records exist, but their storage nodes are unreachable.
     TEMPORARILY_UNAVAILABLE,
 
-    // No replica is currently recorded as AVAILABLE.
-    // This does not necessarily prove permanent data loss.
-    NO_VERIFIED_COPY
+    // No usable copy is known, but permanent loss has not been established.
+    NO_VERIFIED_COPY,
+
+    // Every recorded replica has been positively confirmed missing or corrupt.
+    CONFIRMED_LOSS
 }

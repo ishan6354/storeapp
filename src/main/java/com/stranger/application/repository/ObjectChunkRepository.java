@@ -115,4 +115,8 @@ public interface ObjectChunkRepository
             @Param("batchSize") int batchSize,
             @Param("healthyNodeIds") List<String> healthyNodeIds
     );
+
+    List<ObjectChunk> findAllById_ObjectIdOrderById_ChunkNumber(
+            UUID objectId
+    );
 }

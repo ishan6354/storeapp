@@ -34,6 +34,8 @@ public class ReplicaVerificationService {
 
     private final DistributedChunkMetadataService metadataService;
 
+    private final VerificationLeaseHeartbeatService heartbeatService;
+
 
     public ReplicaVerificationResult verifyReplica(
             UUID objectId,
@@ -43,7 +45,7 @@ public class ReplicaVerificationService {
             String expectedChecksumSha256
     ) throws IOException {
 
-        // Find the storage node configuration using its ID.
+        // Find the storage node configuration.
         StorageNodeProperties.Node node = nodeProperties.nodes()
                 .stream()
                 .filter(candidate -> candidate.id().equals(nodeId))
@@ -54,105 +56,137 @@ public class ReplicaVerificationService {
                         )
                 );
 
-        // Do not attempt verification if the node is currently unhealthy.
+        // Do not verify replicas on currently unhealthy nodes.
         boolean nodeHealthy = healthMonitor.getAvailableNodes()
                 .stream()
-                .anyMatch(availableNode -> availableNode.id().equals(nodeId));
+                .anyMatch(availableNode ->
+                        availableNode.id().equals(nodeId)
+                );
 
         if (!nodeHealthy) {
             return ReplicaVerificationResult.SKIPPED_UNHEALTHY;
         }
 
-        // Claim this replica for verification and obtain its fresh timestamp.
-        Optional<Instant> verificationTimestamp =
+        // Claim the replica and obtain a unique verification token.
+        Optional<UUID> verificationLease =
                 metadataService.beginReplicaVerification(
                         objectId,
                         chunkNumber,
                         nodeId
                 );
 
-// Another coordinator may have already claimed this replica.
-        if (verificationTimestamp.isEmpty()) {
+        if (verificationLease.isEmpty()) {
             return ReplicaVerificationResult.SKIPPED_ALREADY_CLAIMED;
         }
 
-// Use this timestamp to reject outdated verification results.
-        Instant expectedUpdatedAt = verificationTimestamp.get();
+        UUID leaseToken = verificationLease.get();
 
-        // Create a SHA-256 digest for verifying the downloaded chunk.
-        MessageDigest digest = createSha256Digest();
+        try {
 
-        // Count the bytes received without storing them on disk.
-        CountingOutputStream counter = new CountingOutputStream(
-                OutputStream.nullOutputStream()
-        );
+            // Start periodically renewing the verification lease.
+            try (VerificationLeaseHeartbeatService.Lease lease =
+                         heartbeatService.start(
+                                 objectId,
+                                 chunkNumber,
+                                 nodeId,
+                                 leaseToken
+                         )) {
 
-        try (DigestOutputStream output =
-                     new DigestOutputStream(counter, digest)) {
+                // Create a SHA-256 digest for the downloaded chunk.
+                MessageDigest digest = createSha256Digest();
 
-            // Stream the chunk from the storage node into the digest.
-            storageNodeClient.copyChunkTo(
-                    node,
-                    objectId,
-                    chunkNumber,
-                    output
-            );
+                // Count downloaded bytes without storing the chunk.
+                CountingOutputStream counter = new CountingOutputStream(
+                        OutputStream.nullOutputStream()
+                );
 
-        } catch (ChunkMissingOnNodeException exception) {
+                try (DigestOutputStream output =
+                             new DigestOutputStream(counter, digest)) {
 
-            // The node explicitly confirmed that this chunk is missing.
-            boolean updated = metadataService.markReplicaMissing(
+                    // Stream the chunk directly from the storage node.
+                    storageNodeClient.copyChunkTo(
+                            node,
+                            objectId,
+                            chunkNumber,
+                            output
+                    );
+
+                } catch (ChunkMissingOnNodeException exception) {
+
+                    // Ensure we still own the verification lease.
+                    lease.assertOwned();
+
+                    // Record that the storage node confirmed the chunk is missing.
+                    boolean updated = metadataService.markReplicaMissing(
+                            objectId,
+                            chunkNumber,
+                            nodeId,
+                            leaseToken
+                    );
+
+                    return updated
+                            ? ReplicaVerificationResult.MISSING
+                            : ReplicaVerificationResult.STALE_RESULT;
+                }
+
+                // Calculate the downloaded chunk's checksum.
+                String actualChecksum = HexFormat.of()
+                        .formatHex(digest.digest());
+
+                long actualSize = counter.getCount();
+
+                // Compare the downloaded content against PostgreSQL metadata.
+                boolean sizeMatches = actualSize == expectedSizeBytes;
+
+                boolean checksumMatches = actualChecksum.equalsIgnoreCase(
+                        expectedChecksumSha256
+                );
+
+                if (!sizeMatches || !checksumMatches) {
+
+                    // Ensure we still own the verification lease.
+                    lease.assertOwned();
+
+                    // Record the corrupted replica.
+                    boolean updated = metadataService.markReplicaCorrupt(
+                            objectId,
+                            chunkNumber,
+                            nodeId,
+                            leaseToken
+                    );
+
+                    return updated
+                            ? ReplicaVerificationResult.CORRUPT
+                            : ReplicaVerificationResult.STALE_RESULT;
+                }
+
+                // Ensure we still own the verification lease.
+                lease.assertOwned();
+
+                // Record successful verification.
+                boolean updated = metadataService.markReplicaVerified(
+                        objectId,
+                        chunkNumber,
+                        nodeId,
+                        leaseToken
+                );
+
+                return updated
+                        ? ReplicaVerificationResult.VERIFIED
+                        : ReplicaVerificationResult.STALE_RESULT;
+            }
+
+        } finally {
+
+            // Release the lease after verification finishes or fails.
+            // Token validation prevents releasing another coordinator's lease.
+            metadataService.releaseReplicaVerification(
                     objectId,
                     chunkNumber,
                     nodeId,
-                    expectedUpdatedAt
+                    leaseToken
             );
-
-            return updated
-                    ? ReplicaVerificationResult.MISSING
-                    : ReplicaVerificationResult.STALE_RESULT;
         }
-
-        // Calculate the checksum of the received chunk.
-        String actualChecksum = HexFormat.of()
-                .formatHex(digest.digest());
-
-        long actualSize = counter.getCount();
-
-        // Both size and checksum must match the PostgreSQL metadata.
-        boolean sizeMatches = actualSize == expectedSizeBytes;
-
-        boolean checksumMatches = actualChecksum.equalsIgnoreCase(
-                expectedChecksumSha256
-        );
-
-        if (!sizeMatches || !checksumMatches) {
-
-            // Record corruption only if the replica hasn't changed
-            // since this verification operation started.
-            boolean updated = metadataService.markReplicaCorrupt(
-                    objectId,
-                    chunkNumber,
-                    nodeId,
-                    expectedUpdatedAt
-            );
-
-            return updated
-                    ? ReplicaVerificationResult.CORRUPT
-                    : ReplicaVerificationResult.STALE_RESULT;
-        }
-        // The downloaded chunk passed both integrity checks.
-// Update its verification timestamp so the worker can rotate batches.
-        boolean updated = metadataService.markReplicaVerified(
-                objectId,
-                chunkNumber,
-                nodeId,
-                expectedUpdatedAt
-        );
-
-        return updated
-                ? ReplicaVerificationResult.VERIFIED
-                : ReplicaVerificationResult.STALE_RESULT;
     }
 
 

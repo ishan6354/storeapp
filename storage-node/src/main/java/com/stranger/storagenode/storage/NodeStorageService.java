@@ -270,16 +270,20 @@ public class NodeStorageService {
         // Return a Spring Resource so the API can stream the chunk.
         return new FileSystemResource(chunkPath);
     }
+
     public void delete(
             UUID objectId,
             int chunkNumber
     ) throws IOException {
 
+        // Validate the chunk number before resolving its filesystem path.
         validateChunkNumber(chunkNumber);
 
+        // Resolve the physical location of this chunk.
         Path chunkPath = getChunkPath(objectId, chunkNumber);
 
-        // Safe to call even if the chunk has already been deleted.
+        // Delete the chunk if it exists.
+        // Returns false instead of throwing an exception if already absent.
         Files.deleteIfExists(chunkPath);
     }
 

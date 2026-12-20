@@ -48,6 +48,12 @@ public class ObjectChunkReplica {
     @Column(name = "verification_lease_until")
     private Instant verificationLeaseUntil;
 
+    @Column(name = "cleanup_lease_token")
+    private UUID cleanupLeaseToken;
+
+    @Column(name = "cleanup_lease_until")
+    private Instant cleanupLeaseUntil;
+
 
     public ObjectChunkReplica(
             UUID objectId,
@@ -139,6 +145,7 @@ public class ObjectChunkReplica {
         this.repairLeaseToken = null;
 
         releaseVerificationLease();
+        releaseCorruptCleanup();
     }
 
     // Record that the stored chunk failed integrity verification.
@@ -213,6 +220,42 @@ public class ObjectChunkReplica {
     public void releaseVerificationLease() {
         this.verificationLeaseToken = null;
         this.verificationLeaseUntil = null;
+    }
+
+    // Claim a corrupted replica for physical-file cleanup.
+    public void claimCorruptCleanup(
+            UUID leaseToken,
+            Instant leaseUntil
+    ) {
+
+        if (this.status != ChunkReplicaStatus.CORRUPT) {
+            throw new IllegalStateException(
+                    "Only CORRUPT replicas can undergo cleanup."
+            );
+        }
+
+        this.cleanupLeaseToken = leaseToken;
+        this.cleanupLeaseUntil = leaseUntil;
+    }
+
+
+    // Check whether this operation still owns the cleanup lease.
+    public boolean ownsCorruptCleanup(
+            UUID leaseToken,
+            Instant now
+    ) {
+
+        return cleanupLeaseToken != null
+                && cleanupLeaseToken.equals(leaseToken)
+                && cleanupLeaseUntil != null
+                && cleanupLeaseUntil.isAfter(now);
+    }
+
+
+    // Release the cleanup lease.
+    public void releaseCorruptCleanup() {
+        this.cleanupLeaseToken = null;
+        this.cleanupLeaseUntil = null;
     }
 
 }

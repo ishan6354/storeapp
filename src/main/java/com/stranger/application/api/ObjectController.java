@@ -1,10 +1,12 @@
 package com.stranger.application.api;
 
+import com.stranger.application.api.dto.response.ObjectAvailabilityResponse;
 import com.stranger.application.api.dto.response.ObjectPageResponse;
 import com.stranger.application.api.dto.response.ObjectResponse;
 
 import com.stranger.application.cache.ObjectMetadataCacheEntry;
 import com.stranger.application.domain.StoredObject;
+import com.stranger.application.service.ObjectAvailabilityAssessment;
 import com.stranger.application.service.records.ObjectDownload;
 import com.stranger.application.service.ObjectService;
 import lombok.RequiredArgsConstructor;
@@ -90,6 +92,19 @@ public class ObjectController {
         objectService.delete(objectId);
 
         return ResponseEntity.noContent().build();
+    }
+
+    @GetMapping("/{objectId}/availability")
+    public ResponseEntity<ObjectAvailabilityResponse> getObjectAvailability(
+            @PathVariable UUID objectId
+    ) {
+
+        ObjectAvailabilityAssessment assessment =
+                objectService.getAvailability(objectId);
+
+        return ResponseEntity.ok(
+                ObjectAvailabilityResponse.from(assessment)
+        );
     }
 
     @GetMapping

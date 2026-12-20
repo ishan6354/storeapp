@@ -111,14 +111,13 @@ public class ReplicaRepairWorker {
 
             try {
 
-
                 // Check whether the chunk has a usable source replica before attempting repair.
                 var assessment = availabilityService.assess(
                         chunk.getObjectId(),
                         chunk.getChunkNumber()
                 );
 
-// Another process may have repaired the chunk after the query ran.
+                // Another process may have repaired the chunk after the query ran.
                 if (assessment.status() == ChunkAvailabilityStatus.HEALTHY) {
 
                     log.debug(
@@ -130,7 +129,20 @@ public class ReplicaRepairWorker {
                     continue;
                 }
 
-// Do not attempt repair when no healthy source replica is currently reachable.
+                // Every recorded replica is confirmed missing or corrupt.
+                // There is no usable source from which to reconstruct this chunk.
+                if (assessment.status() == ChunkAvailabilityStatus.CONFIRMED_LOSS) {
+
+                    log.error(
+                            "CONFIRMED DATA LOSS: object {} chunk {} has no usable replicas. Repair skipped.",
+                            chunk.getObjectId(),
+                            chunk.getChunkNumber()
+                    );
+
+                    continue;
+                }
+
+                // Do not attempt repair when no healthy source replica is currently reachable.
                 if (assessment.status() == ChunkAvailabilityStatus.TEMPORARILY_UNAVAILABLE
                         || assessment.status() == ChunkAvailabilityStatus.NO_VERIFIED_COPY) {
 
@@ -144,6 +156,7 @@ public class ReplicaRepairWorker {
                     continue;
                 }
 
+                // Attempt to restore the required replication factor.
                 boolean repaired = repairService.repairChunk(chunk);
 
                 if (repaired) {

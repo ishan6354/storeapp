@@ -73,6 +73,13 @@ public interface ObjectChunkReplicaRepository
         WHERE r.status = 'AVAILABLE'
           AND r.node_id IN (:healthyNodeIds)
 
+          -- Ignore replicas currently owned by another verification process.
+          -- Expired leases remain eligible for a new verification attempt.
+          AND (
+              r.verification_lease_until IS NULL
+              OR r.verification_lease_until <= CURRENT_TIMESTAMP
+          )
+
         ORDER BY
             r.last_verification_attempt_at ASC NULLS FIRST,
             r.updated_at ASC,
@@ -83,6 +90,30 @@ public interface ObjectChunkReplicaRepository
         LIMIT :batchSize
         """, nativeQuery = true)
     List<ReplicaVerificationProjection> findNextReplicasForVerification(
+            @Param("healthyNodeIds") List<String> healthyNodeIds,
+            @Param("batchSize") int batchSize
+    );
+
+    @Query(value = """
+        SELECT
+            object_id AS "objectId",
+            chunk_number AS "chunkNumber",
+            node_id AS "nodeId"
+
+        FROM object_chunk_replicas
+
+        WHERE status = 'CORRUPT'
+          AND node_id IN (:healthyNodeIds)
+
+        ORDER BY
+            updated_at ASC,
+            object_id,
+            chunk_number,
+            node_id
+
+        LIMIT :batchSize
+        """, nativeQuery = true)
+    List<CorruptReplicaProjection> findCorruptReplicasForCleanup(
             @Param("healthyNodeIds") List<String> healthyNodeIds,
             @Param("batchSize") int batchSize
     );
