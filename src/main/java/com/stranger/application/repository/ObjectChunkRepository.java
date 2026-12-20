@@ -4,11 +4,14 @@ package com.stranger.application.repository;
 
 import com.stranger.application.domain.ObjectChunk;
 import com.stranger.application.domain.ObjectChunkId;
+import jakarta.persistence.LockModeType;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 
 public interface ObjectChunkRepository
@@ -57,5 +60,18 @@ public interface ObjectChunkRepository
     List<UnderReplicatedChunkProjection> findUnderReplicatedChunks(
             @Param("requiredReplicas") int requiredReplicas,
             @Param("batchSize") int batchSize
+    );
+
+    // Acquire an exclusive lock on a logical chunk during repair preparation.
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("""
+        SELECT c
+        FROM ObjectChunk c
+        WHERE c.id.objectId = :objectId
+          AND c.id.chunkNumber = :chunkNumber
+        """)
+    Optional<ObjectChunk> findForRepair(
+            @Param("objectId") UUID objectId,
+            @Param("chunkNumber") int chunkNumber
     );
 }

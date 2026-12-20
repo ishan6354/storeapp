@@ -17,8 +17,6 @@ import org.springframework.stereotype.Service;
 
 import java.time.Instant;
 import java.util.List;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentMap;
 
 @Service
 @RequiredArgsConstructor
@@ -28,15 +26,12 @@ public class StorageNodeHealthMonitor {
             LoggerFactory.getLogger(StorageNodeHealthMonitor.class);
 
     private final StorageNodeProperties nodeProperties;
-
     private final StorageNodeClient storageNodeClient;
 
-    // Thread-safe storage because scheduled checks and service calls
-    // may access node health information concurrently.
-    private final ConcurrentMap<String, StorageNodeHealthState> nodeStates =
-            new ConcurrentHashMap<>();
+    // Redis is now our shared node-health registry.
+    private final RedisNodeHealthRegistry healthRegistry;
 
-    // Perform an initial health check after the coordinator starts.
+    // Check all configured storage nodes when the coordinator starts.
     @EventListener(ApplicationReadyEvent.class)
     public void initializeHealthChecks() {
 
@@ -45,7 +40,7 @@ public class StorageNodeHealthMonitor {
         checkAllNodes();
     }
 
-    // Periodically check every configured storage node.
+    // Periodically refresh node-health information in Redis.
     @Scheduled(
             fixedDelayString = "${storeapp.node-monitor.interval-ms:10000}"
     )
@@ -56,7 +51,6 @@ public class StorageNodeHealthMonitor {
 
     private void checkAllNodes() {
 
-        // Check each configured node independently.
         for (StorageNodeProperties.Node node : nodeProperties.nodes()) {
 
             checkNode(node);
@@ -67,124 +61,99 @@ public class StorageNodeHealthMonitor {
 
         Instant checkedAt = Instant.now();
 
+        StorageNodeHealthState state;
+
         try {
 
-            // Ask the storage node whether its application is operational.
+            // Ask the storage node for its latest readiness information.
             StorageNodeHealthResponse response =
                     storageNodeClient.checkHealth(node);
 
-            // Validate the response rather than trusting any HTTP 200 response.
             boolean healthy = response != null
                     && node.id().equals(response.nodeId())
                     && "UP".equalsIgnoreCase(response.status());
 
-            if (!healthy) {
+            String detail = response == null
+                    ? "Empty health response."
+                    : response.detail();
 
-                // Preserve the diagnostic information returned by the node.
-                String detail = response == null
-                        ? "Storage node returned an empty health response."
-                        : response.detail();
-
-                nodeStates.put(
-                        node.id(),
-                        new StorageNodeHealthState(
-                                node.id(),
-                                false,
-                                checkedAt,
-                                detail
-                        )
-                );
-
-                log.warn(
-                        "Storage node {} is not ready: {}",
-                        node.id(),
-                        detail
-                );
-
-                return;
-            }
-
-            // Record the successful health check.
-            nodeStates.put(
+            state = new StorageNodeHealthState(
                     node.id(),
-                    new StorageNodeHealthState(
-                            node.id(),
-                            true,
-                            checkedAt,
-                            "Storage node is operational."
-                    )
-            );
-
-            log.debug(
-                    "Storage node {} is healthy.",
-                    node.id()
+                    healthy,
+                    checkedAt,
+                    healthy ? "Storage node is operational." : detail
             );
 
         } catch (RuntimeException exception) {
 
-            // A network error, timeout or HTTP failure means
-            // the node cannot currently be confirmed as healthy.
-            nodeStates.put(
+            // An unsuccessful health request means the node
+            // cannot currently be confirmed as healthy.
+            state = new StorageNodeHealthState(
                     node.id(),
-                    new StorageNodeHealthState(
-                            node.id(),
-                            false,
-                            checkedAt,
-                            exception.getMessage()
-                    )
-            );
-
-            log.warn(
-                    "Health check failed for storage node {}: {}",
-                    node.id(),
+                    false,
+                    checkedAt,
                     exception.getMessage()
+            );
+        }
+
+        // Store the latest health state in Redis.
+        // If Redis is unavailable, don't silently treat this
+        // node as healthy in the shared registry.
+        try {
+
+            healthRegistry.save(state);
+
+            if (!state.available()) {
+                log.warn(
+                        "Storage node {} is unavailable: {}",
+                        node.id(),
+                        state.detail()
+                );
+            }
+
+        } catch (RuntimeException exception) {
+
+            log.error(
+                    "Unable to update Redis health state for node {}.",
+                    node.id(),
+                    exception
             );
         }
     }
 
-    // Return only nodes whose latest health check succeeded.
+    // Return only nodes that have a recent healthy status in Redis.
     public List<StorageNodeProperties.Node> getAvailableNodes() {
 
         return nodeProperties.nodes()
                 .stream()
-                .filter(node -> {
-
-                    StorageNodeHealthState state =
-                            nodeStates.get(node.id());
-
-                    return state != null && state.available();
-                })
+                .filter(node ->
+                        healthRegistry.find(node.id())
+                                .map(StorageNodeHealthState::available)
+                                .orElse(false)
+                )
                 .toList();
     }
 
-    // Retrieve the latest health state of one node.
     public StorageNodeHealthState getNodeState(String nodeId) {
 
-        return nodeStates.get(nodeId);
+        return healthRegistry.find(nodeId).orElse(null);
     }
 
-    // Retrieve the latest states of all configured nodes.
     public List<StorageNodeHealthState> getAllNodeStates() {
 
         return nodeProperties.nodes()
                 .stream()
-                .map(node -> {
-
-                    StorageNodeHealthState state =
-                            nodeStates.get(node.id());
-
-                    // A node without a successful initial check is UNKNOWN.
-                    if (state == null) {
-                        return new StorageNodeHealthState(
-                                node.id(),
-                                false,
-                                null,
-                                "Health check has not completed yet."
-                        );
-                    }
-
-                    return state;
-                })
+                .map(node ->
+                        healthRegistry.find(node.id())
+                                .orElse(
+                                        new StorageNodeHealthState(
+                                                node.id(),
+                                                false,
+                                                null,
+                                                "Health status is unknown or expired."
+                                        )
+                                )
+                )
                 .toList();
     }
 }

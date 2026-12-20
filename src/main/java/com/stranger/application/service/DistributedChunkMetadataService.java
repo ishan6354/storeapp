@@ -210,4 +210,99 @@ public class DistributedChunkMetadataService {
 
         replicaRepository.save(replica);
     }
+
+    @Transactional
+    public boolean claimReplicaRepair(
+            UUID objectId,
+            int chunkNumber,
+            String targetNodeId,
+            int requiredReplicas
+    ) {
+
+        // Lock the logical chunk to prevent concurrent repair claims.
+        chunkRepository.findForRepair(objectId, chunkNumber)
+                .orElseThrow(() -> new IllegalStateException(
+                        "Logical chunk was not found."
+                ));
+
+        // Retrieve all currently recorded physical copies.
+        List<ObjectChunkReplica> replicas =
+                replicaRepository.findAllById_ObjectIdAndId_ChunkNumber(
+                        objectId,
+                        chunkNumber
+                );
+
+        // Count the copies confirmed as available.
+        long availableReplicas = replicas.stream()
+                .filter(replica ->
+                        replica.getStatus() == ChunkReplicaStatus.AVAILABLE
+                )
+                .count();
+
+        // Another operation may already have restored the required copies.
+        if (availableReplicas >= requiredReplicas) {
+            return false;
+        }
+
+        // Only one repair operation should be active for a chunk.
+        boolean repairInProgress = replicas.stream()
+                .anyMatch(replica ->
+                        replica.getStatus() == ChunkReplicaStatus.PENDING
+                );
+
+        if (repairInProgress) {
+            return false;
+        }
+
+        // Identify the replica record for our selected destination.
+        ObjectChunkReplicaId replicaId = new ObjectChunkReplicaId(
+                objectId,
+                chunkNumber,
+                targetNodeId
+        );
+
+        ObjectChunkReplica replica = replicaRepository.findById(replicaId)
+                .orElseGet(() -> new ObjectChunkReplica(
+                        objectId,
+                        chunkNumber,
+                        targetNodeId
+                ));
+
+        // Do not overwrite an already available copy.
+        if (replica.getStatus() == ChunkReplicaStatus.AVAILABLE) {
+            return false;
+        }
+
+        // Mark the destination as undergoing a repair operation.
+        replica.markPending();
+
+        replicaRepository.saveAndFlush(replica);
+
+        return true;
+    }
+
+    @Transactional
+    public void markRepairReplicaAvailable(
+            UUID objectId,
+            int chunkNumber,
+            String nodeId
+    ) {
+
+        // Identify the destination replica.
+        ObjectChunkReplicaId replicaId = new ObjectChunkReplicaId(
+                objectId,
+                chunkNumber,
+                nodeId
+        );
+
+        ObjectChunkReplica replica = replicaRepository.findById(replicaId)
+                .orElseThrow(() -> new IllegalStateException(
+                        "Repair replica metadata was not found."
+                ));
+
+        // The destination successfully stored and verified the chunk.
+        replica.markAvailable();
+
+        replicaRepository.saveAndFlush(replica);
+    }
 }

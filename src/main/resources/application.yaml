@@ -11,6 +11,7 @@ storeapp:
 
   node-monitor:
     interval-ms: 10000
+    health-ttl-ms: 30000
 
   nodes:
     - id: storage-node-1

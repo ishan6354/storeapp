@@ -10,9 +10,7 @@ import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.util.Comparator;
-import java.util.List;
-import java.util.UUID;
+import java.util.*;
 
 @Service
 @RequiredArgsConstructor
@@ -81,6 +79,47 @@ public class ChunkPlacementService {
                 .limit(requiredReplicas)
                 .map(NodeScore::node)
                 .toList();
+    }
+
+
+    public Optional<StorageNodeProperties.Node> selectRepairTarget(
+            UUID objectId,
+            int chunkNumber,
+            Set<String> existingReplicaNodeIds
+    ) {
+
+        // Retrieve only nodes that are currently healthy.
+        List<StorageNodeProperties.Node> availableNodes =
+                healthMonitor.getAvailableNodes();
+
+        // Exclude nodes that already have an available copy.
+        // We only want to choose a new destination.
+        List<StorageNodeProperties.Node> candidates =
+                availableNodes.stream()
+                        .filter(node ->
+                                !existingReplicaNodeIds.contains(node.id())
+                        )
+                        .toList();
+
+        // If no suitable destination exists, repair must wait.
+        if (candidates.isEmpty()) {
+            return Optional.empty();
+        }
+
+        // Reuse the same Rendezvous Hashing algorithm used for
+        // the original placement of this chunk.
+        return candidates.stream()
+                .map(node -> new NodeScore(
+                        node,
+                        calculateScore(objectId, chunkNumber, node.id())
+                ))
+                .sorted(
+                        Comparator.comparing(NodeScore::score)
+                                .reversed()
+                                .thenComparing(result -> result.node().id())
+                )
+                .map(NodeScore::node)
+                .findFirst();
     }
 
     private BigInteger calculateScore(

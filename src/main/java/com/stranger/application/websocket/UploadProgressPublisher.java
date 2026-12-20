@@ -23,6 +23,29 @@ public class UploadProgressPublisher {
 
     private final SimpMessagingTemplate messagingTemplate;
 
+    // Forward an already-created event to local WebSocket subscribers.
+    public void publish(UploadProgressEvent event) {
+
+        String destination = "/topic/uploads/" + event.uploadId();
+
+        try {
+
+            // Send the event to clients connected to this coordinator.
+            messagingTemplate.convertAndSend(destination, event);
+
+        } catch (RuntimeException exception) {
+
+            // A WebSocket failure must not affect storage operations.
+            log.warn(
+                    "Unable to deliver WebSocket event for upload {}",
+                    event.uploadId(),
+                    exception
+            );
+        }
+    }
+
+    // Retain the earlier method signature for compatibility
+    // with any existing callers.
     public void publish(
             UUID uploadId,
             UploadProgressEventType eventType,
@@ -34,7 +57,6 @@ public class UploadProgressPublisher {
             String message
     ) {
 
-        // Construct the progress event with its current timestamp.
         UploadProgressEvent event = new UploadProgressEvent(
                 uploadId,
                 eventType,
@@ -47,23 +69,6 @@ public class UploadProgressPublisher {
                 Instant.now()
         );
 
-        // Each upload has its own WebSocket destination.
-        String destination = "/topic/uploads/" + uploadId;
-
-        try {
-
-            // Send the event to all clients subscribed to this upload.
-            messagingTemplate.convertAndSend(destination, event);
-
-        } catch (RuntimeException exception) {
-
-            // A notification failure must not interrupt file storage.
-            // HTTP/database operations remain the source of truth.
-            log.warn(
-                    "Unable to publish progress for upload {}",
-                    uploadId,
-                    exception
-            );
-        }
+        publish(event);
     }
 }

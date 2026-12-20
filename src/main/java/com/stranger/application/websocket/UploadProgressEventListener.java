@@ -1,35 +1,45 @@
 package com.stranger.application.websocket;
 
+import com.stranger.application.websocket.dto.UploadProgressEvent;
 import com.stranger.application.websocket.event.UploadProgressApplicationEvent;
 
 import lombok.RequiredArgsConstructor;
 
 import org.springframework.stereotype.Component;
+
 import org.springframework.transaction.event.TransactionalEventListener;
 import org.springframework.transaction.event.TransactionPhase;
+
+import java.time.Instant;
 
 @Component
 @RequiredArgsConstructor
 public class UploadProgressEventListener {
 
-    private final UploadProgressPublisher progressPublisher;
+    private final RedisUploadProgressPublisher redisPublisher;
 
-    // This listener runs only after the publishing transaction commits.
-    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
+    // Process the event only after the database transaction commits.
+    @TransactionalEventListener(
+            phase = TransactionPhase.AFTER_COMMIT
+    )
     public void handleUploadProgress(
-            UploadProgressApplicationEvent event
+            UploadProgressApplicationEvent applicationEvent
     ) {
 
-        // Forward the committed event to the WebSocket publisher.
-        progressPublisher.publish(
-                event.uploadId(),
-                event.eventType(),
-                event.partNumber(),
-                event.completedParts(),
-                event.totalParts(),
-                event.successfulReplicas(),
-                event.requiredReplicas(),
-                event.message()
+        // Convert the internal Spring event into the WebSocket event DTO.
+        UploadProgressEvent event = new UploadProgressEvent(
+                applicationEvent.uploadId(),
+                applicationEvent.eventType(),
+                applicationEvent.partNumber(),
+                applicationEvent.completedParts(),
+                applicationEvent.totalParts(),
+                applicationEvent.successfulReplicas(),
+                applicationEvent.requiredReplicas(),
+                applicationEvent.message(),
+                Instant.now()
         );
+
+        // Publish the committed event to all coordinator instances.
+        redisPublisher.publish(event);
     }
 }
