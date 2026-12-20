@@ -1,5 +1,6 @@
 package com.stranger.application.api.dto.response;
 
+import com.stranger.application.cache.ObjectMetadataCacheEntry;
 import com.stranger.application.domain.ObjectStatus;
 import com.stranger.application.domain.StoredObject;
 
@@ -26,6 +27,18 @@ public record ObjectResponse(
                 object.getChecksumSha256(),
                 object.getStatus(),
                 object.getCreatedAt()
+        );
+    }
+    public static ObjectResponse from(ObjectMetadataCacheEntry entry) {
+
+        return new ObjectResponse(
+                entry.id(),
+                entry.originalFilename(),
+                entry.contentType(),
+                entry.sizeBytes(),
+                entry.checksumSha256(),
+                entry.status(),
+                entry.createdAt()
         );
     }
 }

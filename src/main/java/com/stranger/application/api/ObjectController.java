@@ -3,6 +3,7 @@ package com.stranger.application.api;
 import com.stranger.application.api.dto.response.ObjectPageResponse;
 import com.stranger.application.api.dto.response.ObjectResponse;
 
+import com.stranger.application.cache.ObjectMetadataCacheEntry;
 import com.stranger.application.domain.StoredObject;
 import com.stranger.application.service.records.ObjectDownload;
 import com.stranger.application.service.ObjectService;
@@ -69,13 +70,16 @@ public class ObjectController {
     }
 
     @GetMapping("/{objectId}/metadata")
-    public ResponseEntity<ObjectResponse> getMetadata(
+    public ResponseEntity<ObjectResponse> getObjectMetadata(
             @PathVariable UUID objectId
     ) {
 
-        StoredObject object = objectService.getMetadata(objectId);
+        // Retrieve metadata through the Redis cache.
+        ObjectMetadataCacheEntry metadata =
+                objectService.getCachedMetadata(objectId);
 
-        return ResponseEntity.ok(ObjectResponse.from(object));
+        // Convert it into the existing API response.
+        return ResponseEntity.ok(ObjectResponse.from(metadata));
     }
 
     @DeleteMapping("/{objectId}")

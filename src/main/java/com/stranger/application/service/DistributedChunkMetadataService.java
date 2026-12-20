@@ -3,16 +3,22 @@ package com.stranger.application.service;
 import com.stranger.application.config.StorageNodeProperties;
 import com.stranger.application.domain.*;
 import com.stranger.application.exception.ObjectIntegrityException;
+import com.stranger.application.exception.ObjectStateConflictException;
 import com.stranger.application.repository.ObjectChunkReplicaRepository;
 import com.stranger.application.repository.ObjectChunkRepository;
 import com.stranger.application.websocket.dto.UploadProgressEventType;
 import com.stranger.application.websocket.event.UploadProgressApplicationEvent;
 import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.Instant;
 import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 
 @Service
@@ -23,6 +29,15 @@ public class DistributedChunkMetadataService {
     private final ObjectChunkReplicaRepository replicaRepository;
     private final ApplicationEventPublisher applicationEventPublisher;
     private final StorageNodeProperties nodeProperties;
+
+    // Prevent multiple coordinators from repeatedly starting verification
+// for the same replica within a short period.
+    @Value("${storeapp.verification.claim-cooldown-ms:300000}")
+    private long verificationClaimCooldownMs;
+
+    // Maximum time a coordinator can own a replica verification lease.
+    @Value("${storeapp.verification.lease-minutes:30}")
+    private long verificationLeaseMinutes;
 
     @Transactional
     public void prepareChunk(
@@ -96,6 +111,38 @@ public class DistributedChunkMetadataService {
         // Flush all replica records before completing this transaction.
         replicaRepository.flush();
     }
+
+
+    @Transactional
+    public boolean markReplicaVerified(
+            UUID objectId,
+            int chunkNumber,
+            String nodeId,
+            UUID leaseToken
+    ) {
+
+        ObjectChunkReplica replica = replicaRepository
+                .findForRepairUpdate(objectId, chunkNumber, nodeId)
+                .orElse(null);
+
+        if (replica == null) {
+            return false;
+        }
+
+        if (replica.getStatus() != ChunkReplicaStatus.AVAILABLE) {
+            return false;
+        }
+
+        // Only the current lease owner can record successful verification.
+        if (!replica.ownsVerificationLease(leaseToken, Instant.now())) {
+            return false;
+        }
+
+        replica.markVerified();
+
+        return true;
+    }
+
 
     @Transactional
     public void markReplicaAvailable(
@@ -212,49 +259,55 @@ public class DistributedChunkMetadataService {
     }
 
     @Transactional
-    public boolean claimReplicaRepair(
+    public Optional<UUID> claimReplicaRepair(
             UUID objectId,
             int chunkNumber,
             String targetNodeId,
-            int requiredReplicas
+            int requiredReplicas,
+            Instant leaseUntil
     ) {
 
-        // Lock the logical chunk to prevent concurrent repair claims.
+        // Acquire an exclusive lock on the logical chunk.
+        // This prevents competing coordinators from claiming repairs simultaneously.
         chunkRepository.findForRepair(objectId, chunkNumber)
                 .orElseThrow(() -> new IllegalStateException(
                         "Logical chunk was not found."
                 ));
 
-        // Retrieve all currently recorded physical copies.
+        // Retrieve all physical copies of this chunk.
         List<ObjectChunkReplica> replicas =
                 replicaRepository.findAllById_ObjectIdAndId_ChunkNumber(
                         objectId,
                         chunkNumber
                 );
 
-        // Count the copies confirmed as available.
+        // Count currently available copies.
         long availableReplicas = replicas.stream()
                 .filter(replica ->
                         replica.getStatus() == ChunkReplicaStatus.AVAILABLE
                 )
                 .count();
 
-        // Another operation may already have restored the required copies.
+        // Another operation may already have restored replication.
         if (availableReplicas >= requiredReplicas) {
-            return false;
+            return Optional.empty();
         }
 
-        // Only one repair operation should be active for a chunk.
-        boolean repairInProgress = replicas.stream()
+        Instant now = Instant.now();
+
+        // Check whether another coordinator currently owns an active repair.
+        boolean activeRepairExists = replicas.stream()
                 .anyMatch(replica ->
                         replica.getStatus() == ChunkReplicaStatus.PENDING
+                                && replica.getRepairLeaseUntil() != null
+                                && replica.getRepairLeaseUntil().isAfter(now)
                 );
 
-        if (repairInProgress) {
-            return false;
+        if (activeRepairExists) {
+            return Optional.empty();
         }
 
-        // Identify the replica record for our selected destination.
+        // Identify the destination replica.
         ObjectChunkReplicaId replicaId = new ObjectChunkReplicaId(
                 objectId,
                 chunkNumber,
@@ -268,41 +321,373 @@ public class DistributedChunkMetadataService {
                         targetNodeId
                 ));
 
-        // Do not overwrite an already available copy.
+        // An already available copy doesn't need repair.
         if (replica.getStatus() == ChunkReplicaStatus.AVAILABLE) {
-            return false;
+            return Optional.empty();
         }
 
-        // Mark the destination as undergoing a repair operation.
-        replica.markPending();
+        // Generate a unique token for this particular repair operation.
+        UUID leaseToken = UUID.randomUUID();
+
+        // Claim the repair using its expiration time and unique token.
+        replica.markRepairPending(leaseUntil, leaseToken);
 
         replicaRepository.saveAndFlush(replica);
 
-        return true;
+        // Return the ownership token to the repair service.
+        return Optional.of(leaseToken);
     }
-
     @Transactional
     public void markRepairReplicaAvailable(
             UUID objectId,
             int chunkNumber,
-            String nodeId
+            String nodeId,
+            UUID leaseToken
     ) {
 
-        // Identify the destination replica.
+        // Confirm that this operation still owns the repair.
+        ObjectChunkReplica replica = getOwnedRepair(
+                objectId,
+                chunkNumber,
+                nodeId,
+                leaseToken
+        );
+
+        // Mark the verified destination copy as available.
+        replica.markAvailable();
+
+        replicaRepository.saveAndFlush(replica);
+    }
+    @Transactional
+    public void markRepairReplicaFailed(
+            UUID objectId,
+            int chunkNumber,
+            String nodeId,
+            UUID leaseToken
+    ) {
+
+        // Acquire an exclusive lock on the replica.
+        ObjectChunkReplica replica = replicaRepository.findForRepairUpdate(
+                        objectId,
+                        chunkNumber,
+                        nodeId
+                )
+                .orElse(null);
+
+        if (replica == null) {
+            return;
+        }
+
+        // Verify that this operation still owns the repair.
+        if (replica.getStatus() != ChunkReplicaStatus.PENDING
+                || !leaseToken.equals(replica.getRepairLeaseToken())) {
+            return;
+        }
+
+        // An expired owner cannot modify the repair state.
+        if (replica.getRepairLeaseUntil() == null
+                || !replica.getRepairLeaseUntil().isAfter(Instant.now())) {
+            return;
+        }
+
+        // Only the current, unexpired owner can mark this attempt as failed.
+        replica.markFailed();
+
+        replicaRepository.saveAndFlush(replica);
+    }
+
+    @Transactional
+    public void renewRepairLease(
+            UUID objectId,
+            int chunkNumber,
+            String nodeId,
+            UUID leaseToken,
+            Instant newLeaseUntil
+    ) {
+
+        // Retrieve the replica with an exclusive database lock.
+        ObjectChunkReplica replica = replicaRepository.findForRepairUpdate(
+                        objectId,
+                        chunkNumber,
+                        nodeId
+                )
+                .orElseThrow(() -> new IllegalStateException(
+                        "Repair replica metadata was not found."
+                ));
+
+        Instant now = Instant.now();
+
+        // Verify that this operation still owns the repair.
+        if (replica.getStatus() != ChunkReplicaStatus.PENDING
+                || !leaseToken.equals(replica.getRepairLeaseToken())) {
+
+            throw new ObjectStateConflictException(
+                    "Cannot renew lease. This operation no longer owns the repair."
+            );
+        }
+
+        // An already expired lease cannot be renewed by its previous owner.
+        if (replica.getRepairLeaseUntil() == null
+                || !replica.getRepairLeaseUntil().isAfter(now)) {
+
+            throw new ObjectStateConflictException(
+                    "Cannot renew an expired repair lease."
+            );
+        }
+
+        // Ensure the requested expiration is actually in the future.
+        if (!newLeaseUntil.isAfter(now)) {
+            throw new IllegalArgumentException(
+                    "New repair lease expiration must be in the future."
+            );
+        }
+
+        // Extend the lease while retaining the existing ownership token.
+        replica.renewRepairLease(newLeaseUntil);
+
+        replicaRepository.saveAndFlush(replica);
+    }
+
+    // Verify that the calling repair operation still owns the replica.
+    private ObjectChunkReplica getOwnedRepair(
+            UUID objectId,
+            int chunkNumber,
+            String nodeId,
+            UUID leaseToken
+    ) {
+
         ObjectChunkReplicaId replicaId = new ObjectChunkReplicaId(
                 objectId,
                 chunkNumber,
                 nodeId
         );
 
-        ObjectChunkReplica replica = replicaRepository.findById(replicaId)
+        ObjectChunkReplica replica = replicaRepository.findForRepairUpdate(
+                        objectId,
+                        chunkNumber,
+                        nodeId
+                )
                 .orElseThrow(() -> new IllegalStateException(
                         "Repair replica metadata was not found."
                 ));
+        // Check that the replica is pending and the token matches.
+        if (replica.getStatus() != ChunkReplicaStatus.PENDING
+                || !leaseToken.equals(replica.getRepairLeaseToken())) {
 
-        // The destination successfully stored and verified the chunk.
-        replica.markAvailable();
+            throw new ObjectStateConflictException(
+                    "This repair operation no longer owns the replica."
+            );
+        }
 
+        // An expired operation cannot finalize its repair.
+        if (replica.getRepairLeaseUntil() == null
+                || !replica.getRepairLeaseUntil().isAfter(Instant.now())) {
+
+            throw new ObjectStateConflictException(
+                    "The repair lease has expired."
+            );
+        }
+
+        return replica;
+    }
+
+    @Transactional
+    public int recoverExpiredRepairClaims(int batchSize) {
+
+        if (batchSize < 1) {
+            throw new IllegalArgumentException(
+                    "Batch size must be greater than zero."
+            );
+        }
+
+        // Find a bounded number of PENDING replicas whose leases have expired.
+        List<ObjectChunkReplica> expiredReplicas =
+                replicaRepository
+                        .findAllByStatusAndRepairLeaseUntilBeforeOrderByRepairLeaseUntilAsc(
+                                ChunkReplicaStatus.PENDING,
+                                Instant.now(),
+                                PageRequest.of(0, batchSize)
+                        );
+
+        int recoveredCount = 0;
+
+        for (ObjectChunkReplica candidate : expiredReplicas) {
+
+            ObjectChunkReplicaId id = candidate.getId();
+
+            // Acquire an exclusive lock before changing the replica.
+            // Another coordinator might already have renewed its lease.
+            ObjectChunkReplica replica = replicaRepository
+                    .findForRepairUpdate(
+                            id.getObjectId(),
+                            id.getChunkNumber(),
+                            id.getNodeId()
+                    )
+                    .orElse(null);
+
+            if (replica == null) {
+                continue;
+            }
+
+            Instant now = Instant.now();
+
+            // Recheck ownership after acquiring the lock.
+            if (replica.getStatus() != ChunkReplicaStatus.PENDING) {
+                continue;
+            }
+
+            // A concurrent coordinator may have renewed the lease.
+            if (replica.getRepairLeaseUntil() == null
+                    || replica.getRepairLeaseUntil().isAfter(now)) {
+                continue;
+            }
+
+            // The old repair claim has expired.
+            // Mark it FAILED so another repair attempt can claim it.
+            replica.markFailed();
+
+            replicaRepository.save(replica);
+
+            recoveredCount++;
+        }
+
+        // Persist all recovered claims before committing the transaction.
+        replicaRepository.flush();
+
+        return recoveredCount;
+    }
+
+
+    @Transactional
+    public boolean markReplicaMissing(
+            UUID objectId,
+            int chunkNumber,
+            String nodeId,
+            UUID leaseToken
+    ) {
+
+        // Lock the replica before changing its state.
+        ObjectChunkReplica replica = replicaRepository
+                .findForRepairUpdate(objectId, chunkNumber, nodeId)
+                .orElse(null);
+
+        if (replica == null) {
+            return false;
+        }
+
+        // Only AVAILABLE replicas can be marked missing.
+        if (replica.getStatus() != ChunkReplicaStatus.AVAILABLE) {
+            return false;
+        }
+
+        // Verify that this coordinator still owns an unexpired lease.
+        if (!replica.ownsVerificationLease(leaseToken, Instant.now())) {
+            return false;
+        }
+
+        replica.markMissing();
+
+        return true;
+    }
+
+    @Transactional
+    public boolean markReplicaCorrupt(
+            UUID objectId,
+            int chunkNumber,
+            String nodeId,
+            UUID leaseToken
+    ) {
+
+        ObjectChunkReplica replica = replicaRepository
+                .findForRepairUpdate(objectId, chunkNumber, nodeId)
+                .orElse(null);
+
+        if (replica == null) {
+            return false;
+        }
+
+        if (replica.getStatus() != ChunkReplicaStatus.AVAILABLE) {
+            return false;
+        }
+
+        // Reject verification results from expired or different owners.
+        if (!replica.ownsVerificationLease(leaseToken, Instant.now())) {
+            return false;
+        }
+
+        replica.markCorrupt();
+
+        return true;
+    }
+
+
+    @Transactional
+    public Optional<UUID> beginReplicaVerification(
+            UUID objectId,
+            int chunkNumber,
+            String nodeId
+    ) {
+
+        // Lock the replica so only one coordinator can claim it at a time.
+        ObjectChunkReplica replica = replicaRepository
+                .findForRepairUpdate(objectId, chunkNumber, nodeId)
+                .orElse(null);
+
+        if (replica == null) {
+            return Optional.empty();
+        }
+
+        // Only AVAILABLE replicas can undergo verification.
+        if (replica.getStatus() != ChunkReplicaStatus.AVAILABLE) {
+            return Optional.empty();
+        }
+
+        Instant now = Instant.now();
+
+        // Do not take over a verification lease that is still active.
+        if (replica.getVerificationLeaseUntil() != null
+                && replica.getVerificationLeaseUntil().isAfter(now)) {
+            return Optional.empty();
+        }
+
+        // Generate a unique token for this verification operation.
+        UUID leaseToken = UUID.randomUUID();
+
+        // Assign ownership and establish the lease expiration.
+        replica.claimVerification(
+                leaseToken,
+                now.plusSeconds(verificationLeaseMinutes * 60)
+        );
+
+        // Persist the claim before network communication begins.
         replicaRepository.saveAndFlush(replica);
+
+        return Optional.of(leaseToken);
+    }
+
+    @Transactional
+    public boolean releaseReplicaVerification(
+            UUID objectId,
+            int chunkNumber,
+            String nodeId,
+            UUID leaseToken
+    ) {
+
+        ObjectChunkReplica replica = replicaRepository
+                .findForRepairUpdate(objectId, chunkNumber, nodeId)
+                .orElse(null);
+
+        if (replica == null) {
+            return false;
+        }
+
+        // Do not release another coordinator's lease.
+        if (!leaseToken.equals(replica.getVerificationLeaseToken())) {
+            return false;
+        }
+
+        replica.releaseVerificationLease();
+
+        return true;
     }
 }

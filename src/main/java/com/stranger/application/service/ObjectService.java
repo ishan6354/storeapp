@@ -1,4 +1,6 @@
 package com.stranger.application.service;
+import com.stranger.application.cache.ObjectMetadataCacheEntry;
+import com.stranger.application.cache.ObjectMetadataCacheService;
 import com.stranger.application.domain.ObjectStatus;
 import com.stranger.application.domain.StorageMode;
 import com.stranger.application.exception.*;
@@ -30,6 +32,8 @@ public class ObjectService {
     private final StoredObjectRepository objectRepository;
     private final LocalObjectStorageService storageService;
     private final DistributedObjectDownloadService distributedDownloadService;
+    // Provides Redis caching for object metadata.
+    private final ObjectMetadataCacheService metadataCacheService;
 
     public StoredObject getMetadata(UUID objectId) {
 
@@ -195,5 +199,33 @@ public class ObjectService {
 
         // 5. Remove the metadata record.
         objectRepository.deleteById(objectId);
+
+        // Remove potentially outdated metadata from Redis.
+        metadataCacheService.evict(objectId);
+    }
+    public ObjectMetadataCacheEntry getCachedMetadata(UUID objectId) {
+
+        // First check whether the object's metadata exists in Redis.
+        var cachedMetadata = metadataCacheService.get(objectId);
+
+        if (cachedMetadata.isPresent()) {
+
+            // Cache hit: return metadata without querying PostgreSQL.
+            return cachedMetadata.get();
+        }
+
+        // Cache miss: retrieve the authoritative object metadata from PostgreSQL.
+        StoredObject object = objectRepository
+                .findByIdAndStatus(objectId, ObjectStatus.ACTIVE)
+                .orElseThrow(() -> new ObjectNotFoundException(objectId));
+
+        // Convert the JPA entity into our cache-friendly record.
+        ObjectMetadataCacheEntry cacheEntry =
+                ObjectMetadataCacheEntry.from(object);
+
+        // Populate Redis for subsequent requests.
+        metadataCacheService.put(cacheEntry);
+
+        return cacheEntry;
     }
 }

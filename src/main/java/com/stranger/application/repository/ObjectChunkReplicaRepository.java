@@ -3,9 +3,16 @@ package com.stranger.application.repository;
 import com.stranger.application.domain.ChunkReplicaStatus;
 import com.stranger.application.domain.ObjectChunkReplica;
 import com.stranger.application.domain.ObjectChunkReplicaId;
+import jakarta.persistence.LockModeType;
+import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Lock;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
 
+import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 
 public interface ObjectChunkReplicaRepository
@@ -24,5 +31,59 @@ public interface ObjectChunkReplicaRepository
     List<ObjectChunkReplica> findAllById_NodeIdAndStatus(
             String nodeId,
             ChunkReplicaStatus status
+    );
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("""
+        SELECT r
+        FROM ObjectChunkReplica r
+        WHERE r.id.objectId = :objectId
+          AND r.id.chunkNumber = :chunkNumber
+          AND r.id.nodeId = :nodeId
+        """)
+    Optional<ObjectChunkReplica> findForRepairUpdate(
+            @Param("objectId") UUID objectId,
+            @Param("chunkNumber") int chunkNumber,
+            @Param("nodeId") String nodeId
+    );
+
+    // Find repair claims whose ownership periods have expired.
+// The limit prevents retrieving too many records at once.
+    List<ObjectChunkReplica>
+    findAllByStatusAndRepairLeaseUntilBeforeOrderByRepairLeaseUntilAsc(
+            ChunkReplicaStatus status,
+            Instant repairLeaseUntil,
+            Pageable pageable
+    );
+
+    @Query(value = """
+        SELECT
+            r.object_id AS "objectId",
+            r.chunk_number AS "chunkNumber",
+            r.node_id AS "nodeId",
+            c.size_bytes AS "expectedSizeBytes",
+            c.checksum_sha256 AS "expectedChecksumSha256"
+
+        FROM object_chunk_replicas r
+
+        JOIN object_chunks c
+            ON c.object_id = r.object_id
+            AND c.chunk_number = r.chunk_number
+
+        WHERE r.status = 'AVAILABLE'
+          AND r.node_id IN (:healthyNodeIds)
+
+        ORDER BY
+            r.last_verification_attempt_at ASC NULLS FIRST,
+            r.updated_at ASC,
+            r.object_id,
+            r.chunk_number,
+            r.node_id
+
+        LIMIT :batchSize
+        """, nativeQuery = true)
+    List<ReplicaVerificationProjection> findNextReplicasForVerification(
+            @Param("healthyNodeIds") List<String> healthyNodeIds,
+            @Param("batchSize") int batchSize
     );
 }

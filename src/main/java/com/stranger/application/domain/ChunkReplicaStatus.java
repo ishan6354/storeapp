@@ -1,15 +1,19 @@
 package com.stranger.application.domain;
 
-// Describes the current state of a physical chunk replica.
 public enum ChunkReplicaStatus {
 
-    // The coordinator has recorded the intended placement,
-    // but the node has not yet confirmed storage.
+    // A replica write or repair operation is in progress.
     PENDING,
 
-    // The node confirmed that it stored the chunk successfully.
+    // The replica was successfully stored and verified.
     AVAILABLE,
 
-    // The attempt to store this replica failed.
-    FAILED
+    // A replica write or repair operation failed.
+    FAILED,
+
+    // The node explicitly confirmed that the chunk does not exist.
+    MISSING,
+
+    // The chunk exists, but its contents failed integrity verification.
+    CORRUPT
 }

@@ -27,6 +27,27 @@ public class ObjectChunkReplica {
     @Column(name = "updated_at", nullable = false)
     private Instant updatedAt;
 
+    // Expiration time of the current repair claim.
+    // Null means no active repair lease exists.
+    @Column(name = "repair_lease_until")
+    private Instant repairLeaseUntil;
+
+    // Unique identifier of the repair operation currently owning this replica.
+    @Column(name = "repair_lease_token")
+    private UUID repairLeaseToken;
+
+    @Column(name = "last_verification_attempt_at")
+    private Instant lastVerificationAttemptAt;
+
+    @Column(name = "last_verified_at")
+    private Instant lastVerifiedAt;
+
+    @Column(name = "verification_lease_token")
+    private UUID verificationLeaseToken;
+
+    @Column(name = "verification_lease_until")
+    private Instant verificationLeaseUntil;
+
 
     public ObjectChunkReplica(
             UUID objectId,
@@ -56,16 +77,142 @@ public class ObjectChunkReplica {
         this.updatedAt = Instant.now();
     }
 
-    public void markAvailable() {
-        this.status = ChunkReplicaStatus.AVAILABLE;
-    }
-
-    public void markFailed() {
-        this.status = ChunkReplicaStatus.FAILED;
-    }
-    // Mark the replica as pending when a new storage attempt begins.
+    // Used when an ordinary storage attempt begins.
     public void markPending() {
         this.status = ChunkReplicaStatus.PENDING;
+        this.repairLeaseUntil = null;
+        this.repairLeaseToken = null;
+
+        // A pending replica must not retain an old verification claim.
+        releaseVerificationLease();
+    }
+
+    // Mark the replica as successfully stored.
+    public void markAvailable() {
+        this.status = ChunkReplicaStatus.AVAILABLE;
+        this.repairLeaseUntil = null;
+        this.repairLeaseToken = null;
+
+        releaseVerificationLease();
+    }
+
+    // Mark the storage attempt as failed.
+    public void markFailed() {
+        this.status = ChunkReplicaStatus.FAILED;
+        this.repairLeaseUntil = null;
+        this.repairLeaseToken = null;
+
+        releaseVerificationLease();
+    }
+
+
+    // Assign this replica to a particular repair operation.
+    public void markRepairPending(
+            Instant leaseUntil,
+            UUID leaseToken
+    ) {
+        this.status = ChunkReplicaStatus.PENDING;
+        this.repairLeaseUntil = leaseUntil;
+        this.repairLeaseToken = leaseToken;
+
+        releaseVerificationLease();
+    }
+
+    // Extend the current repair lease without changing its ownership token.
+    public void renewRepairLease(Instant leaseUntil) {
+
+        // Only a replica currently undergoing repair can renew its lease.
+        if (this.status != ChunkReplicaStatus.PENDING) {
+            throw new IllegalStateException(
+                    "Only a PENDING replica can renew its repair lease."
+            );
+        }
+
+        this.repairLeaseUntil = leaseUntil;
+    }
+    // Record that the storage node explicitly confirmed the chunk is missing.
+    public void markMissing() {
+        this.status = ChunkReplicaStatus.MISSING;
+
+        // Clear any repair lease associated with this replica.
+        this.repairLeaseUntil = null;
+        this.repairLeaseToken = null;
+
+        releaseVerificationLease();
+    }
+
+    // Record that the stored chunk failed integrity verification.
+    public void markCorrupt() {
+        this.status = ChunkReplicaStatus.CORRUPT;
+
+        // Clear any repair lease associated with this replica.
+        this.repairLeaseUntil = null;
+        this.repairLeaseToken = null;
+
+        releaseVerificationLease();
+    }
+
+    // Record every verification attempt, including unsuccessful attempts.
+    public void markVerificationAttempted() {
+        this.lastVerificationAttemptAt = Instant.now();
+    }
+
+    // Record only successful integrity verification.
+    public void markVerified() {
+        this.lastVerifiedAt = Instant.now();
+
+        releaseVerificationLease();
+    }
+
+    // Claim this replica for verification.
+    public void claimVerification(
+            UUID leaseToken,
+            Instant leaseUntil
+    ) {
+        this.verificationLeaseToken = leaseToken;
+        this.verificationLeaseUntil = leaseUntil;
+
+        // Record when this verification attempt started.
+        this.markVerificationAttempted();
+    }
+
+
+    // Extend the current verification lease.
+    public void renewVerificationLease(Instant leaseUntil) {
+
+        // Only AVAILABLE replicas can undergo verification.
+        if (this.status != ChunkReplicaStatus.AVAILABLE) {
+            throw new IllegalStateException(
+                    "Only an AVAILABLE replica can renew its verification lease."
+            );
+        }
+
+        // A verification lease must already have an owner.
+        if (this.verificationLeaseToken == null
+                || this.verificationLeaseUntil == null) {
+            throw new IllegalStateException(
+                    "Cannot renew a verification lease that is not active."
+            );
+        }
+
+        this.verificationLeaseUntil = leaseUntil;
+    }
+
+    // Check whether the supplied token still owns an unexpired lease.
+    public boolean ownsVerificationLease(
+            UUID leaseToken,
+            Instant now
+    ) {
+        return verificationLeaseToken != null
+                && verificationLeaseToken.equals(leaseToken)
+                && verificationLeaseUntil != null
+                && verificationLeaseUntil.isAfter(now);
+    }
+
+    // Release the verification lease.
+    public void releaseVerificationLease() {
+        this.verificationLeaseToken = null;
+        this.verificationLeaseUntil = null;
     }
 
 }

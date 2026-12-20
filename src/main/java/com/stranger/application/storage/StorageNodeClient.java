@@ -3,6 +3,7 @@ package com.stranger.application.storage;
 import com.stranger.application.api.dto.response.StorageNodeHealthResponse;
 import com.stranger.application.api.dto.response.StoredChunkResponse;
 import com.stranger.application.config.StorageNodeProperties;
+import com.stranger.application.exception.ChunkMissingOnNodeException;
 import org.springframework.core.io.Resource;
 import org.springframework.http.ContentDisposition;
 import org.springframework.http.HttpEntity;
@@ -137,28 +138,28 @@ public class StorageNodeClient {
                 .uri(uri)
                 .exchange((request, response) -> {
 
-                    // RestClient.exchange does not apply the usual
-                    // retrieve() status handlers, so check the status here.
+                    int status = response.getStatusCode().value();
+
+                    // The node responded successfully, but the requested chunk is missing.
+                    if (status == 404) {
+                        throw new ChunkMissingOnNodeException(
+                                node.id(),
+                                objectId,
+                                chunkNumber
+                        );
+                    }
+
+                    // Other unsuccessful responses indicate a node-side request failure.
                     if (!response.getStatusCode().is2xxSuccessful()) {
                         throw new IOException(
-                                "Storage node returned HTTP status "
-                                        + response.getStatusCode().value()
+                                "Storage node " + node.id()
+                                        + " returned HTTP status " + status
                         );
                     }
 
-                    InputStream input = response.getBody();
-
-                    if (input == null) {
-                        throw new IOException(
-                                "Storage node returned an empty chunk."
-                        );
-                    }
-
-                    try (input) {
-
-                        // Stream the chunk directly into the destination.
-                        // The complete chunk is never loaded into memory.
-                        input.transferTo(destination);
+                    // Stream the chunk directly to the supplied destination.
+                    try (var inputStream = response.getBody()) {
+                        inputStream.transferTo(destination);
                     }
 
                     return null;

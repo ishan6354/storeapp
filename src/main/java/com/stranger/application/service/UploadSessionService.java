@@ -1,5 +1,6 @@
 package com.stranger.application.service;
 
+import com.stranger.application.cache.ObjectMetadataChangedEvent;
 import com.stranger.application.domain.*;
 import com.stranger.application.exception.*;
 import com.stranger.application.repository.StoredObjectRepository;
@@ -340,6 +341,12 @@ public class UploadSessionService {
         // Persist both changes within the same transaction.
         objectRepository.saveAndFlush(object);
         sessionRepository.saveAndFlush(session);
+
+        // Notify the cache listener that object metadata has changed.
+// The listener will evict the Redis entry after this transaction commits.
+        applicationEventPublisher.publishEvent(
+                new ObjectMetadataChangedEvent(object.getId())
+        );
 
         // Publish the completion event inside the transaction.
 // The listener will deliver it only after the transaction commits.

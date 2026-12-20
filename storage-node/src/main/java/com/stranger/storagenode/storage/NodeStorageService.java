@@ -1,6 +1,7 @@
 package com.stranger.storagenode.storage;
 
 import com.stranger.storagenode.exception.ChunkConflictException;
+import com.stranger.storagenode.exception.ChunkNotFoundException;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.Resource;
@@ -10,10 +11,7 @@ import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.nio.file.FileAlreadyExistsException;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
+import java.nio.file.*;
 import java.security.DigestInputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -254,26 +252,24 @@ public class NodeStorageService {
         );
     }
 
+
     public Resource load(
             UUID objectId,
             int chunkNumber
-    ) throws IOException {
+    ) {
 
         validateChunkNumber(chunkNumber);
 
         Path chunkPath = getChunkPath(objectId, chunkNumber);
 
-        // Make sure the requested chunk exists.
+        // Return HTTP 404 when the requested chunk does not exist.
         if (!Files.isRegularFile(chunkPath)) {
-            throw new FileNotFoundException(
-                    "Chunk " + chunkNumber + " was not found for object " + objectId
-            );
+            throw new ChunkNotFoundException(objectId, chunkNumber);
         }
 
         // Return a Spring Resource so the API can stream the chunk.
         return new FileSystemResource(chunkPath);
     }
-
     public void delete(
             UUID objectId,
             int chunkNumber

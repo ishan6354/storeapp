@@ -26,6 +26,8 @@ storeapp:
   repair:
     batch-size: 50
     interval-ms: 60000
+    lease-minutes: 30
+    renewal-interval-seconds: 60
 
   upload:
     chunk-size: 10485760
@@ -37,6 +39,13 @@ storeapp:
     aborted-retention-days: 7
     completed-session-retention-days: 30
 
+  cache:
+    object-metadata-ttl-seconds: 30
+
+  verification:
+    batch-size: 50
+    interval-ms: 300000
+    lease-minutes: 30
 
 spring:
   servlet:

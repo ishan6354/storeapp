@@ -17,6 +17,9 @@ import com.stranger.application.storage.StorageNodeClient;
 
 import lombok.RequiredArgsConstructor;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.FileSystemResource;
 
 import org.springframework.stereotype.Service;
@@ -33,17 +36,17 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 
 import java.nio.charset.StandardCharsets;
-import java.util.Comparator;
-import java.util.HexFormat;
-import java.util.List;
-import java.util.Map;
-import java.util.Set;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.*;
 import java.util.stream.Collectors;
-import java.util.UUID;
 
 @Service
 @RequiredArgsConstructor
 public class ReplicaRepairService {
+
+    private static final Logger log =
+            LoggerFactory.getLogger(ReplicaRepairService.class);
 
     private final ObjectChunkReplicaRepository replicaRepository;
 
@@ -56,6 +59,11 @@ public class ReplicaRepairService {
     private final DistributedChunkMetadataService metadataService;
 
     private final StorageNodeProperties nodeProperties;
+
+    private final RepairLeaseHeartbeatService heartbeatService;
+
+    @Value("${storeapp.repair.lease-minutes:30}")
+    private long repairLeaseMinutes;
 
 
     public boolean repairChunk(
@@ -133,26 +141,42 @@ public class ReplicaRepairService {
             return false;
         }
 
-        // 7. Claim the repair in PostgreSQL.
-        // This operation uses a short database transaction.
-        boolean claimed = metadataService.claimReplicaRepair(
-                objectId,
-                chunkNumber,
-                targetNode.id(),
-                nodeProperties.replicationFactor()
+        // 7. Calculate the expiration of this repair operation's ownership.
+        Instant leaseUntil = Instant.now().plus(
+                Duration.ofMinutes(repairLeaseMinutes)
         );
 
-        // Another worker may already be repairing this chunk,
-        // or sufficient replicas may already exist.
-        if (!claimed) {
+        // Attempt to acquire ownership of the repair in PostgreSQL.
+        Optional<UUID> leaseTokenResult =
+                metadataService.claimReplicaRepair(
+                        objectId,
+                        chunkNumber,
+                        targetNode.id(),
+                        nodeProperties.replicationFactor(),
+                        leaseUntil
+                );
+
+        // Another coordinator may own the repair,
+        // or the repair may no longer be necessary.
+        if (leaseTokenResult.isEmpty()) {
             return false;
         }
+        UUID leaseToken = leaseTokenResult.get();
 
         Path temporaryDirectory = null;
 
-        try {
+        try (
+                // Start periodically renewing the repair lease.
+                RepairLeaseHeartbeatService.Lease heartbeat =
+                        heartbeatService.start(
+                                objectId,
+                                chunkNumber,
+                                targetNode.id(),
+                                leaseToken
+                        )
+        ) {
 
-            // 8. Create temporary space for the source chunk.
+            // Create temporary space for the source chunk.
             temporaryDirectory = Files.createTempDirectory(
                     "storix-repair-"
             );
@@ -161,7 +185,7 @@ public class ReplicaRepairService {
                     "chunk-" + chunkNumber + ".bin"
             );
 
-            // 9. Download a verified copy from an existing healthy node.
+            // Download a verified copy from an existing healthy node.
             downloadVerifiedSource(
                     sourceNodes,
                     objectId,
@@ -171,7 +195,7 @@ public class ReplicaRepairService {
                     chunk.getChecksumSha256()
             );
 
-            // 10. Send the verified chunk to the selected destination.
+            // Send the verified chunk to the selected destination.
             StoredChunkResponse response = storageNodeClient.storeChunk(
                     targetNode,
                     objectId,
@@ -179,7 +203,7 @@ public class ReplicaRepairService {
                     new FileSystemResource(temporaryChunk)
             );
 
-            // 11. Verify the destination's storage confirmation.
+            // Verify the destination's storage confirmation.
             verifyDestinationResponse(
                     objectId,
                     chunkNumber,
@@ -188,24 +212,30 @@ public class ReplicaRepairService {
                     chunk.getChecksumSha256()
             );
 
-            // 12. Only now mark the new replica AVAILABLE.
+            // Ensure that the background heartbeat hasn't lost ownership.
+            heartbeat.assertOwned();
+
+            // Mark the new replica AVAILABLE.
+            // The metadata service independently verifies the token and lease.
             metadataService.markRepairReplicaAvailable(
                     objectId,
                     chunkNumber,
-                    targetNode.id()
+                    targetNode.id(),
+                    leaseToken
             );
 
             return true;
 
         } catch (IOException | RuntimeException exception) {
 
-            // Record that this repair attempt failed.
+            // Only the current repair owner can mark this attempt as failed.
             try {
 
-                metadataService.markReplicaFailed(
+                metadataService.markRepairReplicaFailed(
                         objectId,
                         chunkNumber,
-                        targetNode.id()
+                        targetNode.id(),
+                        leaseToken
                 );
 
             } catch (RuntimeException metadataException) {
@@ -219,11 +249,22 @@ public class ReplicaRepairService {
 
             // Remove temporary repair data regardless of success or failure.
             if (temporaryDirectory != null) {
-                deleteTemporaryDirectory(temporaryDirectory);
+
+                try {
+
+                    deleteTemporaryDirectory(temporaryDirectory);
+
+                } catch (IOException cleanupException) {
+
+                    log.warn(
+                            "Unable to clean temporary repair directory: {}",
+                            temporaryDirectory,
+                            cleanupException
+                    );
+                }
             }
         }
     }
-
 
     private void downloadVerifiedSource(
             List<StorageNodeProperties.Node> sourceNodes,

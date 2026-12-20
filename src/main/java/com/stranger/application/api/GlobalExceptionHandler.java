@@ -144,6 +144,24 @@ public class GlobalExceptionHandler {
         return ResponseEntity.status(status).body(response);
     }
 
+    @ExceptionHandler(ChunkMissingOnNodeException.class)
+    public ResponseEntity<ApiErrorResponse> handleChunkMissingOnNode(
+            ChunkMissingOnNodeException exception,
+            HttpServletRequest request
+    ) {
+        HttpStatus status = HttpStatus.BAD_GATEWAY;
+
+        return ResponseEntity.status(status).body(
+                new ApiErrorResponse(
+                        Instant.now(),
+                        status.value(),
+                        status.getReasonPhrase(),
+                        exception.getMessage(),
+                        request.getRequestURI()
+                )
+        );
+    }
+
 
     @ExceptionHandler(UploadSessionExpiredException.class)
     public ResponseEntity<ApiErrorResponse> handleUploadSessionExpired(
