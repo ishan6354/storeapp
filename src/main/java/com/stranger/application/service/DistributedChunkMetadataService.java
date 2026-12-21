@@ -19,6 +19,45 @@ import org.springframework.transaction.annotation.Transactional;
 import java.time.Instant;
 import java.util.*;
 
+
+
+/**
+ * Manages the database metadata for distributed objects, chunks and replicas.
+ *
+ * A logical chunk represents one portion of an original file.
+ * A replica represents a physical copy of that chunk stored on a node.
+ *
+ * This service coordinates the database state of both.
+ *
+ * MAIN RESPONSIBILITIES
+ *
+ * 1. Create logical chunk records.
+ * 2. Prepare replica records before physical storage begins.
+ * 3. Record successful and failed replica-storage operations.
+ * 4. Coordinate replica repair operations.
+ * 5. Coordinate corrupt and excess replica cleanup.
+ * 6. Coordinate periodic integrity verification.
+ * 7. Manage operation leases so concurrent workers do not interfere.
+ *
+ * IMPORTANT DISTINCTION
+ *
+ * This service manages metadata in PostgreSQL.
+ * Other services communicate with storage nodes and perform
+ * physical chunk operations.
+ *
+ * CONCURRENCY SAFETY
+ *
+ * Several workers and potentially multiple coordinator instances
+ * can operate on the same object simultaneously.
+ *
+ * Database locks protect important state transitions.
+ * Lease tokens identify which worker currently owns an operation.
+ * Lease expiration allows abandoned operations to be recovered.
+ *
+ * A replica must only be marked AVAILABLE after its physical
+ * contents have been successfully stored and verified.
+ */
+
 @Service
 @RequiredArgsConstructor
 public class DistributedChunkMetadataService {
@@ -37,6 +76,15 @@ public class DistributedChunkMetadataService {
     // Maximum time a coordinator can own a replica verification lease.
     @Value("${storeapp.verification.lease-minutes:30}")
     private long verificationLeaseMinutes;
+
+    // ============================================================
+    // LOGICAL CHUNK CREATION
+    // ============================================================
+
+    /*
+     * Creates the database record representing a chunk.
+     * Also prepares its replica records before physical storage.
+     */
 
     @Transactional
     public void prepareChunk(
@@ -110,6 +158,14 @@ public class DistributedChunkMetadataService {
         // Flush all replica records before completing this transaction.
         replicaRepository.flush();
     }
+    // ============================================================
+    // INITIAL REPLICA STORAGE
+    // ============================================================
+
+    /*
+     * Records whether a storage node successfully stored a replica.
+     * Publishes upload-progress events when appropriate.
+     */
 
 
     @Transactional
@@ -258,6 +314,16 @@ public class DistributedChunkMetadataService {
     }
 
 
+    // ============================================================
+    // REPLICA REPAIR AND REPAIR LEASE MANAGEMENT
+    // ============================================================
+
+    /*
+     * Controls ownership of repair operations.
+     * Only the current lease owner can finalize a repair.
+     */
+
+
     @Transactional
     public Optional<UUID> claimReplicaRepair(
             UUID objectId,
@@ -270,15 +336,15 @@ public class DistributedChunkMetadataService {
 
 
         // Lock the parent object before claiming a replica repair.
-// This coordinates repair claims with object deletion.
+        // This coordinates repair claims with object deletion.
         StoredObject object = objectRepository
                 .findForDeletion(objectId)
                 .orElseThrow(() -> new IllegalStateException(
                         "Object was not found: " + objectId
                 ));
 
-// Only active objects can undergo replica repair.
-// Once deletion begins, no new repair operation should start.
+        // Only active objects can undergo replica repair.
+        // Once deletion begins, no new repair operation should start.
         if (object.getStatus() != ObjectStatus.ACTIVE) {
             return Optional.empty();
         }
@@ -566,6 +632,15 @@ public class DistributedChunkMetadataService {
         return Optional.of(leaseToken);
     }
 
+    // ============================================================
+    // EXCESS REPLICA CLEANUP
+    // ============================================================
+
+    /*
+     * Ensures that unnecessary replicas are removed only when
+     * the preferred placement and required replication factor
+     * remain satisfied.
+     */
 
     @Transactional
     public Optional<UUID> claimExcessReplicaCleanup(
@@ -789,6 +864,16 @@ public class DistributedChunkMetadataService {
         return true;
     }
 
+
+    // ============================================================
+    // REPAIR LEASE RENEWAL AND RECOVERY
+    // ============================================================
+
+    /*
+     * Extends valid repair leases and recovers abandoned
+     * repair operations whose leases have expired.
+     */
+
     @Transactional
     public void renewRepairLease(
             UUID objectId,
@@ -950,6 +1035,15 @@ public class DistributedChunkMetadataService {
         return recoveredCount;
     }
 
+
+    // ============================================================
+    // REPLICA INTEGRITY VERIFICATION
+    // ============================================================
+
+    /*
+     * Records the results of periodic replica verification.
+     * Also manages verification ownership and lease renewal.
+     */
 
     @Transactional
     public boolean markReplicaMissing(
@@ -1147,11 +1241,14 @@ public class DistributedChunkMetadataService {
     }
 
 
-    /**
-     * Checks whether a replica currently has an active lease
-     * belonging to another operation.
-     *
-     * Expired leases are treated as inactive.
+
+    // ============================================================
+    // SHARED LEASE UTILITIES
+    // ============================================================
+
+    /*
+     * Determines whether another operation currently owns
+     * the replica through an unexpired lease.
      */
     private boolean hasActiveOperationLease(
             ObjectChunkReplica replica,

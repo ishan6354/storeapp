@@ -1,67 +1,67 @@
 package com.stranger.application.service;
 
 import com.stranger.application.cache.ObjectMetadataChangedEvent;
-import com.stranger.application.domain.*;
-import com.stranger.application.exception.*;
+
+import com.stranger.application.domain.ObjectStatus;
+import com.stranger.application.domain.StoredObject;
+import com.stranger.application.domain.UploadPart;
+import com.stranger.application.domain.UploadPartId;
+import com.stranger.application.domain.UploadSession;
+import com.stranger.application.domain.UploadStatus;
+
+import com.stranger.application.exception.InvalidUploadException;
+import com.stranger.application.exception.ObjectNotFoundException;
+import com.stranger.application.exception.ObjectStateConflictException;
+import com.stranger.application.exception.UploadSessionExpiredException;
+import com.stranger.application.exception.UploadSessionNotFoundException;
+
 import com.stranger.application.repository.StoredObjectRepository;
 import com.stranger.application.repository.UploadPartRepository;
 import com.stranger.application.repository.UploadSessionRepository;
+
 import com.stranger.application.service.records.CompletionStartResult;
+
 import com.stranger.application.storage.PartStorageService;
+
 import com.stranger.application.websocket.dto.UploadProgressEventType;
 import com.stranger.application.websocket.event.UploadProgressApplicationEvent;
+
+import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.io.IOException;
-import java.time.Instant;
+
 import java.time.Duration;
-import java.util.*;
+import java.time.Instant;
+
+import java.util.HashSet;
+import java.util.List;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+
 
 @Service
+@RequiredArgsConstructor
 public class UploadSessionService {
 
     private final StoredObjectRepository objectRepository;
     private final UploadSessionRepository sessionRepository;
     private final UploadPartRepository partRepository;
-
-    private final long chunkSize;
-    private final long sessionTtlHours;
     private final PartStorageService partStorageService;
-    private final long completionLeaseMinutes;
     private final ApplicationEventPublisher applicationEventPublisher;
 
-    public UploadSessionService(
-            StoredObjectRepository objectRepository,
-            UploadSessionRepository sessionRepository,
-            UploadPartRepository partRepository,
-            PartStorageService partStorageService,
-            ApplicationEventPublisher applicationEventPublisher,
+    @Value("${storeapp.upload.chunk-size:10485760}")
+    private final long chunkSize;
 
-            @Value("${storeapp.upload.chunk-size:10485760}")
-            long chunkSize,
+    @Value("${storeapp.upload.session-ttl-hours:24}")
+    private final long sessionTtlHours;
 
-            @Value("${storeapp.upload.session-ttl-hours:24}")
-            long sessionTtlHours,
-
-            @Value("${storeapp.upload.completion-lease-minutes:30}")
-            long completionLeaseMinutes
-    ) {
-
-        this.objectRepository = objectRepository;
-        this.sessionRepository = sessionRepository;
-        this.partRepository = partRepository;
-
-        this.chunkSize = chunkSize;
-        this.sessionTtlHours = sessionTtlHours;
-        this.partStorageService = partStorageService;
-        this.completionLeaseMinutes = completionLeaseMinutes;
-        this.applicationEventPublisher = applicationEventPublisher;
-
-    }
-
+    @Value("${storeapp.upload.completion-lease-minutes:30}")
+    private final long completionLeaseMinutes;
 
     // Initialize a new multipart upload.
     @Transactional
@@ -113,7 +113,7 @@ public class UploadSessionService {
         Instant expiresAt = Instant.now()
                 .plus(Duration.ofHours(sessionTtlHours));
 
-        // Create the upload session.
+        // Create and persist the upload session.
         UploadSession session = new UploadSession(
                 savedObject.getId(),
                 chunkSize,
@@ -121,11 +121,10 @@ public class UploadSessionService {
                 expiresAt
         );
 
-        // Save the upload session and retrieve the persisted entity.
         UploadSession savedSession = sessionRepository.saveAndFlush(session);
 
-// Publish the initialization event.
-// The WebSocket listener will deliver it only after the transaction commits.
+        // Publish the initialization event.
+        // The WebSocket listener delivers it only after the transaction commits.
         applicationEventPublisher.publishEvent(
                 new UploadProgressApplicationEvent(
                         savedSession.getId(),
@@ -139,15 +138,16 @@ public class UploadSessionService {
                 )
         );
 
-// Return the saved upload session.
         return savedSession;
     }
 
+
+    // Retrieve a session while acquiring a shared lock for part uploading.
     @Transactional
     public UploadSession getActiveSessionForPartUpload(UUID uploadId) {
 
-        // Acquire a shared lock that remains held until the calling
-        // UploadPartService transaction completes.
+        // The lock remains held until the calling UploadPartService
+        // transaction completes.
         UploadSession session = sessionRepository.findForPartUpload(uploadId)
                 .orElseThrow(
                         () -> new UploadSessionNotFoundException(uploadId)
@@ -167,6 +167,7 @@ public class UploadSessionService {
     }
 
 
+    // Acquire completion ownership or return an already completed object.
     @Transactional
     public CompletionStartResult beginOrGetCompletion(UUID uploadId) {
 
@@ -229,13 +230,14 @@ public class UploadSessionService {
         // Persist the state transition before reconstruction begins.
         sessionRepository.saveAndFlush(session);
 
-        // This request successfully acquired completion ownership.
         return new CompletionStartResult(
                 session,
                 Optional.empty()
         );
     }
 
+
+    // Extend the lease held by an active completion operation.
     @Transactional
     public void renewCompletionLease(UUID uploadId) {
 
@@ -261,45 +263,8 @@ public class UploadSessionService {
         sessionRepository.saveAndFlush(session);
     }
 
-    @Transactional
-    public StoredObject finishCompletion(
-            UUID uploadId,
-            String checksum
-    ) {
 
-        // Retrieve the session under an exclusive lock.
-        UploadSession session = sessionRepository.findForCompletion(uploadId)
-                .orElseThrow(
-                        () -> new UploadSessionNotFoundException(uploadId)
-                );
-
-        if (session.getStatus() != UploadStatus.COMPLETING) {
-            throw new ObjectStateConflictException(
-                    "Upload session is not being completed."
-            );
-        }
-
-        // Retrieve the object associated with this upload.
-        StoredObject object = objectRepository
-                .findById(session.getObjectId())
-                .orElseThrow(
-                        () -> new ObjectNotFoundException(session.getObjectId())
-                );
-
-        // Store the final checksum and make the object available.
-        object.markActive(checksum);
-
-        // Mark the upload session as successfully completed.
-        session.markCompleted();
-
-        // Both database updates belong to the same transaction.
-        objectRepository.saveAndFlush(object);
-        sessionRepository.saveAndFlush(session);
-
-        return object;
-    }
-
-
+    // Finalize a distributed upload and publish the resulting events.
     @Transactional
     public StoredObject finishDistributedCompletion(
             UUID uploadId,
@@ -308,8 +273,8 @@ public class UploadSessionService {
 
         // Acquire an exclusive lock on the upload session.
         UploadSession session = sessionRepository.findForCompletion(uploadId)
-                .orElseThrow(() ->
-                        new UploadSessionNotFoundException(uploadId)
+                .orElseThrow(
+                        () -> new UploadSessionNotFoundException(uploadId)
                 );
 
         // Ensure the session is still being completed.
@@ -321,8 +286,8 @@ public class UploadSessionService {
 
         // Retrieve the associated object.
         StoredObject object = objectRepository.findById(session.getObjectId())
-                .orElseThrow(() ->
-                        new ObjectNotFoundException(session.getObjectId())
+                .orElseThrow(
+                        () -> new ObjectNotFoundException(session.getObjectId())
                 );
 
         // Ensure the object hasn't already transitioned to another state.
@@ -343,13 +308,13 @@ public class UploadSessionService {
         sessionRepository.saveAndFlush(session);
 
         // Notify the cache listener that object metadata has changed.
-// The listener will evict the Redis entry after this transaction commits.
+        // The listener evicts the Redis entry after this transaction commits.
         applicationEventPublisher.publishEvent(
                 new ObjectMetadataChangedEvent(object.getId())
         );
 
         // Publish the completion event inside the transaction.
-// The listener will deliver it only after the transaction commits.
+        // The listener delivers it only after the transaction commits.
         applicationEventPublisher.publishEvent(
                 new UploadProgressApplicationEvent(
                         uploadId,
@@ -366,6 +331,8 @@ public class UploadSessionService {
         return object;
     }
 
+
+    // Reset a failed completion operation and notify the client that retry is needed.
     @Transactional
     public void resetCompletionAndPublishFailure(
             UUID uploadId,
@@ -374,8 +341,8 @@ public class UploadSessionService {
 
         // Acquire an exclusive lock on the upload session.
         UploadSession session = sessionRepository.findForCompletion(uploadId)
-                .orElseThrow(() ->
-                        new UploadSessionNotFoundException(uploadId)
+                .orElseThrow(
+                        () -> new UploadSessionNotFoundException(uploadId)
                 );
 
         // Only reset a session that is still undergoing completion.
@@ -403,23 +370,6 @@ public class UploadSessionService {
         );
     }
 
-    @Transactional
-    public void resetCompletion(UUID uploadId) {
-
-        UploadSession session = sessionRepository.findForCompletion(uploadId)
-                .orElseThrow(
-                        () -> new UploadSessionNotFoundException(uploadId)
-                );
-
-        // Only reset sessions that are still being completed.
-        if (session.getStatus() == UploadStatus.COMPLETING) {
-
-            session.markInProgress();
-
-            sessionRepository.saveAndFlush(session);
-        }
-    }
-
 
     // Retrieve an upload session using its UUID.
     public UploadSession getUploadSession(UUID uploadId) {
@@ -428,27 +378,6 @@ public class UploadSessionService {
                 .orElseThrow(
                         () -> new UploadSessionNotFoundException(uploadId)
                 );
-    }
-
-
-    // Retrieve a session that is still accepting uploaded parts.
-    public UploadSession getActiveSession(UUID uploadId) {
-
-        UploadSession session = getUploadSession(uploadId);
-
-        // Reject sessions that are no longer accepting parts.
-        if (session.getStatus() != UploadStatus.IN_PROGRESS) {
-            throw new ObjectStateConflictException(
-                    "Upload session is not accepting new parts."
-            );
-        }
-
-        // Check whether the session has expired.
-        if (!session.getExpiresAt().isAfter(Instant.now())) {
-            throw new UploadSessionExpiredException(uploadId);
-        }
-
-        return session;
     }
 
 
@@ -465,14 +394,7 @@ public class UploadSessionService {
     }
 
 
-    // Count successfully recorded parts.
-    public long getUploadedPartCount(UUID uploadId) {
-
-        getUploadSession(uploadId);
-
-        return partRepository.countById_UploadId(uploadId);
-    }
-
+    // Prepare an upload session and its object for abort.
     @Transactional
     public void prepareAbort(UUID uploadId) {
 
@@ -535,6 +457,8 @@ public class UploadSessionService {
         }
     }
 
+
+    // Expire an upload session if its expiration time has passed.
     @Transactional
     public boolean expireIfDue(UUID uploadId, Instant currentTime) {
 
@@ -603,6 +527,8 @@ public class UploadSessionService {
         return sanitized;
     }
 
+
+    // Reconcile physical part files with the part records in PostgreSQL.
     @Transactional
     public void reconcileParts(UUID uploadId) throws IOException {
 
@@ -644,7 +570,8 @@ public class UploadSessionService {
         // Identify and remove physical chunks without database records.
         for (Integer partNumber : storedPartNumbers) {
 
-            if (partNumber < 1 || partNumber > session.getTotalParts()
+            if (partNumber < 1
+                    || partNumber > session.getTotalParts()
                     || !recordedPartNumbers.contains(partNumber)) {
 
                 partStorageService.deletePart(uploadId, partNumber);

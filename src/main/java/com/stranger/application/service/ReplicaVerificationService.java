@@ -22,6 +22,59 @@ import java.util.HexFormat;
 import java.util.Optional;
 import java.util.UUID;
 
+
+/**
+ * Verifies the physical integrity of distributed chunk replicas.
+ *
+ * PostgreSQL stores the expected size and SHA-256 checksum
+ * of every logical chunk.
+ *
+ * However, database metadata alone cannot guarantee that
+ * a physical replica still contains the correct data.
+ *
+ * This service downloads each selected replica as a stream
+ * and compares its actual contents against the expected metadata.
+ *
+ * VERIFICATION RESULTS
+ *
+ * VERIFIED:
+ * The physical chunk exists and its size and checksum match.
+ *
+ * MISSING:
+ * The storage node confirms that the physical chunk does not exist.
+ *
+ * CORRUPT:
+ * The physical chunk exists, but its size or checksum is incorrect.
+ *
+ * SKIPPED_UNHEALTHY:
+ * The storage node is currently unavailable.
+ *
+ * SKIPPED_ALREADY_CLAIMED:
+ * Another worker already owns the verification operation.
+ *
+ * STALE_RESULT:
+ * The verification result could not be safely committed because
+ * the current worker no longer owns the verification lease.
+ *
+ * CONCURRENCY SAFETY
+ *
+ * A verification lease prevents multiple workers from verifying
+ * and changing the state of the same replica simultaneously.
+ *
+ * A heartbeat periodically extends the lease while verification
+ * is running.
+ *
+ * The lease token is checked before recording the result.
+ *
+ * MEMORY EFFICIENCY
+ *
+ * Chunk data is streamed directly into a checksum calculator.
+ * The service does not load the complete chunk into memory.
+ *
+ * A CountingOutputStream separately tracks the number of bytes
+ * received from the storage node.
+ */
+
 @Service
 @RequiredArgsConstructor
 public class ReplicaVerificationService {
@@ -36,6 +89,33 @@ public class ReplicaVerificationService {
 
     private final VerificationLeaseHeartbeatService heartbeatService;
 
+
+
+    /**
+     * Verifies one physical replica stored on a storage node.
+     *
+     * The method performs these operations:
+     *
+     * 1. Finds the configured storage node.
+     * 2. Checks whether the node is healthy.
+     * 3. Acquires a unique verification lease.
+     * 4. Starts a heartbeat to renew the lease.
+     * 5. Streams the physical chunk from the storage node.
+     * 6. Calculates its actual size and SHA-256 checksum.
+     * 7. Compares the actual values with the expected metadata.
+     * 8. Records VERIFIED, MISSING or CORRUPT in PostgreSQL.
+     * 9. Releases the verification lease.
+     *
+     * All metadata updates are protected by the verification lease token.
+     *
+     * @param objectId identifier of the original object
+     * @param chunkNumber number of the logical chunk
+     * @param nodeId identifier of the storage node containing the replica
+     * @param expectedSizeBytes expected chunk size from PostgreSQL
+     * @param expectedChecksumSha256 expected SHA-256 checksum from PostgreSQL
+     * @return the result of the verification operation
+     * @throws IOException if communication with the storage node fails
+     */
 
     public ReplicaVerificationResult verifyReplica(
             UUID objectId,
@@ -190,6 +270,19 @@ public class ReplicaVerificationService {
     }
 
 
+    /**
+     * Creates a SHA-256 message digest calculator.
+     *
+     * The digest processes the bytes streamed from a storage node.
+     * It produces a checksum that can be compared with the checksum
+     * stored in PostgreSQL.
+     *
+     * SHA-256 is required by the Java platform.
+     *
+     * @return an initialized SHA-256 MessageDigest
+     * @throws IllegalStateException if SHA-256 is unavailable
+     */
+
     private MessageDigest createSha256Digest() {
 
         try {
@@ -206,11 +299,31 @@ public class ReplicaVerificationService {
     }
 
 
-    // Counts bytes passing through the output stream.
+
+    /**
+     * An output stream that counts the number of bytes written.
+     *
+     * Verification needs two pieces of information:
+     *
+     * 1. The actual contents, for calculating SHA-256.
+     * 2. The actual number of bytes received, for size verification.
+     *
+     * This class tracks the byte count without storing the chunk.
+     *
+     * The bytes are forwarded to the wrapped output stream,
+     * which in this service is OutputStream.nullOutputStream().
+     */
+
     @Getter
     private static class CountingOutputStream extends FilterOutputStream {
 
         private long count;
+
+        /**
+         * Creates a byte-counting output stream.
+         *
+         * @param outputStream destination to which received bytes are forwarded
+         */
 
         public CountingOutputStream(OutputStream outputStream) {
             super(outputStream);
@@ -221,6 +334,17 @@ public class ReplicaVerificationService {
             out.write(value);
             count++;
         }
+        /**
+         * Writes a portion of a byte array and updates the byte count.
+         *
+         * The count increases by the number of bytes actually requested
+         * for writing.
+         *
+         * @param bytes source byte array
+         * @param offset starting position in the array
+         * @param length number of bytes to write
+         * @throws IOException if the wrapped output stream fails
+         */
 
         @Override
         public void write(

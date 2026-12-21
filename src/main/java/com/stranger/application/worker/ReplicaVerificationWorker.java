@@ -21,6 +21,59 @@ import org.springframework.stereotype.Component;
 import java.io.IOException;
 import java.util.List;
 
+
+/**
+ * Background worker responsible for scheduling replica integrity checks.
+ *
+ * StoreApp stores multiple physical copies of each logical chunk.
+ *
+ * Although PostgreSQL records where these copies should exist,
+ * it cannot guarantee that the physical files still contain
+ * the correct data.
+ *
+ * This worker periodically identifies replicas that need checking
+ * and delegates their verification to ReplicaVerificationService.
+ *
+ * MAIN RESPONSIBILITIES
+ *
+ * 1. Retrieve storage nodes currently considered healthy.
+ * 2. Find replicas on those nodes that are due for verification.
+ * 3. Retrieve a limited batch of candidates from PostgreSQL.
+ * 4. Verify each replica independently.
+ * 5. Log the outcome of each verification attempt.
+ *
+ * VERIFICATION OUTCOMES
+ *
+ * VERIFIED:
+ * The physical chunk exists and its integrity checks passed.
+ *
+ * MISSING:
+ * The physical chunk does not exist on the storage node.
+ *
+ * CORRUPT:
+ * The physical chunk exists but failed its integrity checks.
+ *
+ * STALE_RESULT:
+ * The verification operation no longer owns the lease,
+ * so its result must not overwrite newer metadata.
+ *
+ * SKIPPED_UNHEALTHY:
+ * The storage node is unavailable.
+ *
+ * SKIPPED_ALREADY_CLAIMED:
+ * Another worker already owns the verification operation.
+ *
+ * FAILURE ISOLATION
+ *
+ * Each replica is processed independently.
+ * A failure affecting one replica must not prevent the worker
+ * from checking the remaining replicas in its batch.
+ *
+ * IMPORTANT:
+ *
+ * This worker does not download chunks or calculate checksums.
+ * ReplicaVerificationService performs those operations.
+ */
 @Component
 @RequiredArgsConstructor
 public class ReplicaVerificationWorker {
@@ -38,6 +91,33 @@ public class ReplicaVerificationWorker {
     @Value("${storeapp.verification.batch-size:50}")
     private int batchSize;
 
+
+    /**
+     * Periodically finds and verifies replicas that are due for checking.
+     *
+     * The method follows this sequence:
+     *
+     * 1. Retrieve currently healthy storage nodes.
+     * 2. Stop the verification cycle if no nodes are healthy.
+     * 3. Extract node IDs for the database query.
+     * 4. Retrieve a limited batch of replicas due for verification.
+     * 5. Ask ReplicaVerificationService to verify each replica.
+     * 6. Log the individual verification results.
+     *
+     * Each replica is processed independently. An unexpected
+     * exception does not stop the remaining verification attempts.
+     *
+     * SCHEDULING:
+     *
+     * The default fixed delay is 300000 milliseconds (5 minutes).
+     * The application configuration can override this value.
+     *
+     * BATCH SIZE:
+     *
+     * The default maximum batch size is 50 replicas.
+     *
+     * @see ReplicaVerificationService
+     */
 
     @Scheduled(
             fixedDelayString = "${storeapp.verification.interval-ms:300000}"

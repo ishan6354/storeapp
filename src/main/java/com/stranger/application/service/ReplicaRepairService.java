@@ -43,6 +43,62 @@ import java.time.Instant;
 import java.util.*;
 import java.util.stream.Collectors;
 
+
+/**
+ * Repairs missing replicas of distributed object chunks.
+ *
+ * A logical chunk can have multiple physical replicas stored
+ * on different storage nodes.
+ *
+ * When one or more replicas become unavailable, the repair
+ * worker identifies chunks that have fewer healthy replicas
+ * than the configured replication factor.
+ *
+ * This service restores those missing replicas.
+ *
+ * REPAIR WORKFLOW
+ *
+ * 1. Find the existing replica records for the chunk.
+ * 2. Identify healthy replicas that can act as data sources.
+ * 3. Select a healthy destination node that does not already
+ *    contain an existing usable replica.
+ * 4. Acquire a database repair lease.
+ * 5. Start a heartbeat to keep the repair lease alive.
+ * 6. Download the chunk from an existing source node.
+ * 7. Verify its actual size and SHA-256 checksum.
+ * 8. Upload the verified chunk to the destination node.
+ * 9. Verify the destination's storage confirmation.
+ * 10. Mark the destination replica AVAILABLE.
+ * 11. Release the repair lease and remove temporary files.
+ *
+ * FAILURE HANDLING
+ *
+ * If a source node cannot provide valid data, the service tries
+ * another healthy source replica.
+ *
+ * If the destination rejects a conflicting physical chunk,
+ * its replica metadata is marked CORRUPT so that the cleanup
+ * worker can handle it.
+ *
+ * Other repair failures are recorded as FAILED and can be retried.
+ *
+ * CONCURRENCY SAFETY
+ *
+ * Multiple coordinator instances may attempt to repair
+ * the same logical chunk.
+ *
+ * PostgreSQL repair leases ensure that only the current
+ * lease owner can finalize the repair.
+ *
+ * A background heartbeat periodically renews the lease
+ * while the repair is running.
+ *
+ * IMPORTANT
+ *
+ * This service coordinates repair operations.
+ * StorageNodeClient performs the actual HTTP communication,
+ * while DistributedChunkMetadataService manages database state.
+ */
 @Service
 @RequiredArgsConstructor
 public class ReplicaRepairService {
@@ -70,7 +126,23 @@ public class ReplicaRepairService {
     @Value("${storeapp.repair.lease-minutes:30}")
     private long repairLeaseMinutes;
 
-
+    /**
+     * Repairs one under-replicated logical chunk.
+     *
+     * Finds a healthy source replica, selects a destination node,
+     * acquires a repair lease and copies the chunk to the destination.
+     *
+     * The source and destination are both checked using size
+     * and SHA-256 verification.
+     *
+     * Returns false when no suitable destination exists or
+     * another coordinator already owns the repair.
+     *
+     * @param chunk metadata describing the under-replicated chunk
+     * @return true when a new replica was successfully repaired;
+     *         false when the repair could not be started
+     * @throws IOException when the chunk cannot be downloaded or stored
+     */
 
     public boolean repairChunk(
             UnderReplicatedChunkProjection chunk
@@ -346,6 +418,29 @@ public class ReplicaRepairService {
         return true;
     }
 
+
+    /**
+     * Downloads a valid copy of a chunk from an existing replica.
+     *
+     * Multiple source nodes may be available.
+     *
+     * The service tries them one at a time:
+     *
+     * 1. Download the chunk into a temporary file.
+     * 2. Calculate its actual size and SHA-256 checksum.
+     * 3. Compare both values with the expected chunk metadata.
+     * 4. Return when a valid source is found.
+     *
+     * Invalid or unavailable sources are skipped.
+     *
+     * @param sourceNodes healthy nodes that may contain the chunk
+     * @param objectId identifier of the original object
+     * @param chunkNumber number of the chunk
+     * @param destination temporary file where the chunk is written
+     * @param expectedSize expected chunk size in bytes
+     * @param expectedChecksum expected SHA-256 checksum
+     * @throws IOException if no usable source can provide the chunk
+     */
     private void downloadVerifiedSource(
             List<StorageNodeProperties.Node> sourceNodes,
             UUID objectId,
@@ -415,6 +510,19 @@ public class ReplicaRepairService {
         );
     }
 
+    /**
+     * Calculates the actual size and SHA-256 checksum of a file.
+     *
+     * The file is read using a small buffer rather than loaded
+     * completely into application memory.
+     *
+     * This is important because distributed objects may contain
+     * very large chunks.
+     *
+     * @param file path to the local temporary chunk file
+     * @return actual size and SHA-256 checksum
+     * @throws IOException if the file cannot be read
+     */
 
     private StoredChunkResponse calculateMetadata(
             Path file
@@ -447,6 +555,21 @@ public class ReplicaRepairService {
         );
     }
 
+    /**
+     * Verifies the storage confirmation returned by a destination node.
+     *
+     * Both the stored size and SHA-256 checksum must match
+     * the original chunk metadata.
+     *
+     * A mismatch means that the destination cannot be trusted
+     * as a valid replica.
+     *
+     * @param objectId identifier of the original object
+     * @param chunkNumber number of the chunk
+     * @param response metadata returned by the destination
+     * @param expectedSize expected number of bytes
+     * @param expectedChecksum expected SHA-256 checksum
+     */
 
     private void verifyDestinationResponse(
             UUID objectId,
@@ -477,6 +600,18 @@ public class ReplicaRepairService {
         }
     }
 
+    /**
+     * Compares two SHA-256 checksum strings.
+     *
+     * Returns false when either checksum is null.
+     *
+     * MessageDigest.isEqual performs the byte comparison.
+     *
+     * @param expected checksum calculated from the trusted source
+     * @param actual checksum returned by the node or calculated locally
+     * @return true when both checksums match
+     */
+
 
     private boolean checksumMatches(
             String expected,
@@ -493,6 +628,14 @@ public class ReplicaRepairService {
         );
     }
 
+    /**
+     * Creates a SHA-256 message digest calculator.
+     *
+     * The digest is used to calculate the checksum of downloaded
+     * chunk data without loading the complete file into memory.
+     *
+     * @return initialized SHA-256 MessageDigest
+     */
 
     private MessageDigest createSha256Digest() {
 
@@ -507,6 +650,16 @@ public class ReplicaRepairService {
         }
     }
 
+    /**
+     * Deletes a temporary directory and everything inside it.
+     *
+     * Files are deleted before their parent directories.
+     * This prevents directory deletion failures caused by
+     * non-empty directories.
+     *
+     * @param directory temporary repair directory
+     * @throws IOException if any file or directory cannot be deleted
+     */
 
     private void deleteTemporaryDirectory(Path directory)
             throws IOException {

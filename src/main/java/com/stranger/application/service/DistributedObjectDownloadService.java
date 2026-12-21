@@ -11,6 +11,7 @@ import com.stranger.application.repository.ObjectChunkReplicaRepository;
 import com.stranger.application.repository.ObjectChunkRepository;
 import com.stranger.application.storage.DeleteOnCloseResource;
 import com.stranger.application.storage.StorageNodeClient;
+import lombok.RequiredArgsConstructor;
 import org.springframework.core.io.Resource;
 import org.springframework.stereotype.Service;
 
@@ -29,7 +30,60 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.UUID;
 
+
+/**
+ * Downloads and reconstructs objects stored across multiple storage nodes.
+ *
+ * DISTRIBUTED STORAGE
+ *
+ * StoreApp divides an original file into smaller logical chunks.
+ * Each chunk can have multiple physical replicas stored on
+ * different storage nodes.
+ *
+ * This service retrieves one valid replica of every chunk and
+ * reconstructs the original file in its correct order.
+ *
+ * MAIN RESPONSIBILITIES
+ *
+ * 1. Retrieve logical chunk metadata from PostgreSQL.
+ * 2. Create a temporary directory for reconstruction.
+ * 3. Retrieve each chunk from an available storage node.
+ * 4. Verify the size and SHA-256 checksum of every downloaded chunk.
+ * 5. Assemble chunks in their original order.
+ * 6. Verify the reconstructed object's total size.
+ * 7. Verify the reconstructed object's SHA-256 checksum.
+ * 8. Return a Resource that cleans up temporary files when consumed.
+ *
+ * REPLICA FAILOVER
+ *
+ * A chunk may have multiple AVAILABLE replicas.
+ *
+ * If one storage node cannot provide a valid copy,
+ * this service tries another available replica.
+ *
+ * DATA INTEGRITY
+ *
+ * Every individual chunk is checked against its expected
+ * size and checksum stored in PostgreSQL.
+ *
+ * The reconstructed object is then checked again against
+ * the original object's metadata.
+ *
+ * MEMORY EFFICIENCY
+ *
+ * Chunk data is streamed directly into temporary files.
+ * The service does not load an entire large object into memory.
+ *
+ * TEMPORARY FILE LIFECYCLE
+ *
+ * If reconstruction fails, temporary files are deleted immediately.
+ *
+ * If reconstruction succeeds, DeleteOnCloseResource deletes
+ * the temporary directory when the HTTP response finishes
+ * reading and closes its input stream.
+ */
 @Service
+@RequiredArgsConstructor
 public class DistributedObjectDownloadService {
 
     private final ObjectChunkRepository chunkRepository;
@@ -37,18 +91,33 @@ public class DistributedObjectDownloadService {
 
     private final StorageNodeClient storageNodeClient;
     private final StorageNodeProperties nodeProperties;
-
-    public DistributedObjectDownloadService(
-            ObjectChunkRepository chunkRepository,
-            ObjectChunkReplicaRepository replicaRepository,
-            StorageNodeClient storageNodeClient,
-            StorageNodeProperties nodeProperties
-    ) {
-        this.chunkRepository = chunkRepository;
-        this.replicaRepository = replicaRepository;
-        this.storageNodeClient = storageNodeClient;
-        this.nodeProperties = nodeProperties;
-    }
+    /**
+     * Reconstructs and downloads a complete distributed object.
+     *
+     * First, retrieves all logical chunks in ascending chunk-number order.
+     *
+     * Then, for every chunk:
+     *
+     * 1. Checks that its chunk number is correct.
+     * 2. Retrieves a valid physical replica.
+     * 3. Verifies the individual chunk's integrity.
+     * 4. Appends the verified chunk to the assembled file.
+     *
+     * After all chunks have been assembled, verifies the complete
+     * object's size and SHA-256 checksum.
+     *
+     * On success, returns a DeleteOnCloseResource that removes
+     * temporary files when the consumer closes the download stream.
+     *
+     * On failure, immediately attempts to delete temporary files.
+     *
+     * @param object active distributed object to download
+     * @return reconstructed file as a Spring Resource
+     * @throws IOException if file access or storage-node communication fails
+     * @throws ObjectUnavailableException if no usable chunk replica exists
+     * @throws ObjectIntegrityException if chunk ordering, size or checksum
+     *         verification fails
+     */
 
     public Resource download(StoredObject object) throws IOException {
 
@@ -73,8 +142,6 @@ public class DistributedObjectDownloadService {
 
         Path assembledFile =
                 temporaryDirectory.resolve("object.bin");
-
-        boolean resourceCreated = false;
 
         try {
 
@@ -161,8 +228,6 @@ public class DistributedObjectDownloadService {
                     temporaryDirectory
             );
 
-            resourceCreated = true;
-
             return resource;
 
         } catch (IOException | RuntimeException exception) {
@@ -177,6 +242,37 @@ public class DistributedObjectDownloadService {
             throw exception;
         }
     }
+
+    /**
+     * Retrieves one verified physical replica of a logical chunk.
+     *
+     * The method retrieves replicas whose database status is AVAILABLE.
+     *
+     * It tries the candidates sequentially:
+     *
+     * 1. Finds the configured storage-node address.
+     * 2. Downloads the physical chunk into a temporary file.
+     * 3. Calculates its actual size and SHA-256 checksum.
+     * 4. Compares both values with the logical chunk metadata.
+     *
+     * If a replica cannot be retrieved or fails integrity verification,
+     * that candidate is skipped and the next replica is attempted.
+     *
+     * A valid temporary chunk is returned immediately.
+     *
+     * If no replica can provide valid data:
+     *
+     * - ObjectIntegrityException is thrown when downloaded copies
+     *   were found to contain invalid data.
+     * - ObjectUnavailableException is thrown when no usable copy
+     *   could be retrieved.
+     *
+     * @param objectId identifier of the original object
+     * @param chunk logical chunk metadata
+     * @param temporaryDirectory directory used for downloaded files
+     * @return path to the verified temporary chunk
+     * @throws IOException if no usable replica can be retrieved
+     */
 
     private Path downloadVerifiedChunk(
             UUID objectId,
@@ -332,6 +428,19 @@ public class DistributedObjectDownloadService {
             );
         }
     }
+
+
+    /**
+     * Removes a temporary directory and all files contained within it.
+     *
+     * Files are deleted before their parent directories.
+     *
+     * This method is used when reconstruction fails and its temporary
+     * files must be removed immediately.
+     *
+     * @param directory temporary directory to remove
+     * @throws IOException if a file or directory cannot be deleted
+     */
 
     private void deleteTemporaryDirectory(Path directory)
             throws IOException {

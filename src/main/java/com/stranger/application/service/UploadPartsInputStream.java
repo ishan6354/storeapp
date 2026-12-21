@@ -6,34 +6,40 @@ import org.springframework.core.io.Resource;
 
 import java.io.IOException;
 import java.io.InputStream;
-
 import java.nio.charset.StandardCharsets;
 import java.security.DigestInputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-
 import java.util.HexFormat;
 import java.util.List;
 import java.util.UUID;
 
+/**
+ * Combines multiple uploaded parts into one continuous InputStream.
+ *
+ * Only one part is opened at a time. Each part is verified against
+ * its stored size and SHA-256 checksum before the next part is opened.
+ */
 public class UploadPartsInputStream extends InputStream {
 
     private final UUID uploadId;
     private final List<UploadPart> parts;
     private final PartStorageService partStorageService;
+    private final Runnable afterPartVerified;
 
+    // Reusable buffer for calls to read() that request a single byte.
+    private final byte[] singleByteBuffer = new byte[1];
+
+    // Index of the next part that needs to be opened.
     private int nextPartIndex = 0;
 
+    // State associated with the currently open part.
     private UploadPart currentPart;
     private DigestInputStream currentInput;
     private MessageDigest currentDigest;
-
     private long currentBytesRead = 0;
 
     private boolean closed = false;
-
-    private final Runnable afterPartVerified;
-
 
     public UploadPartsInputStream(
             UUID uploadId,
@@ -41,27 +47,33 @@ public class UploadPartsInputStream extends InputStream {
             PartStorageService partStorageService,
             Runnable afterPartVerified
     ) {
-
         this.uploadId = uploadId;
         this.parts = parts;
         this.partStorageService = partStorageService;
         this.afterPartVerified = afterPartVerified;
     }
 
-
-    // Read one byte from the combined stream.
+    /**
+     * Reads one byte from the combined stream.
+     *
+     * Returns -1 when every part has been read.
+     */
     @Override
     public int read() throws IOException {
 
-        byte[] buffer = new byte[1];
+        int count = read(singleByteBuffer, 0, 1);
 
-        int count = read(buffer, 0, 1);
-
-        return count == -1 ? -1 : buffer[0] & 0xff;
+        // InputStream.read() returns an unsigned byte value between
+        // 0 and 255, or -1 when the stream reaches EOF.
+        return count == -1 ? -1 : singleByteBuffer[0] & 0xff;
     }
 
-
-    // Read bytes from the current part.
+    /**
+     * Reads bytes from the current part.
+     *
+     * When a part reaches EOF, it is verified before the next part
+     * is opened. This makes all parts appear as one continuous stream.
+     */
     @Override
     public int read(byte[] buffer, int offset, int length)
             throws IOException {
@@ -84,7 +96,7 @@ public class UploadPartsInputStream extends InputStream {
 
         while (true) {
 
-            // Open the next part when no current part is available.
+            // Open another part when there is no active part stream.
             if (currentInput == null) {
 
                 if (!openNextPart()) {
@@ -95,20 +107,22 @@ public class UploadPartsInputStream extends InputStream {
             int count = currentInput.read(buffer, offset, length);
 
             if (count != -1) {
-
                 currentBytesRead += count;
-
                 return count;
             }
 
-            // Reached the end of the current part.
-            // Verify its contents before moving to the next part.
+            // The current part has reached EOF.
+            // Verify it before continuing with the next part.
             verifyCurrentPart();
         }
     }
 
-
-    // Open the next chunk without opening all chunks simultaneously.
+    /**
+     * Opens the next uploaded part.
+     *
+     * Only one part's underlying InputStream is kept open at a time,
+     * avoiding the need to open all part files simultaneously.
+     */
     private boolean openNextPart() throws IOException {
 
         if (nextPartIndex >= parts.size()) {
@@ -122,8 +136,10 @@ public class UploadPartsInputStream extends InputStream {
                 currentPart.getPartNumber()
         );
 
+        // Create a fresh digest for this individual part.
         currentDigest = createDigest();
 
+        // DigestInputStream calculates the checksum as bytes are read.
         currentInput = new DigestInputStream(
                 resource.getInputStream(),
                 currentDigest
@@ -134,44 +150,51 @@ public class UploadPartsInputStream extends InputStream {
         return true;
     }
 
-
-    // Verify that the physical chunk matches its database metadata.
+    /**
+     * Verifies the size and SHA-256 checksum of the completed part.
+     */
     private void verifyCurrentPart() throws IOException {
 
         currentInput.close();
+
+        // Capture the part's information before clearing the state.
+        UploadPart verifiedPart = currentPart;
 
         String actualChecksum = HexFormat.of()
                 .formatHex(currentDigest.digest());
 
         boolean validSize =
-                currentBytesRead == currentPart.getSizeBytes();
+                currentBytesRead == verifiedPart.getSizeBytes();
 
+        // Compare the stored and calculated checksums.
         boolean validChecksum = MessageDigest.isEqual(
-                currentPart.getChecksumSha256()
+                verifiedPart.getChecksumSha256()
                         .getBytes(StandardCharsets.US_ASCII),
                 actualChecksum.getBytes(StandardCharsets.US_ASCII)
         );
 
-        // Clear the current stream before reporting an integrity failure.
+        // Clear the completed part's state before moving forward.
         currentInput = null;
+        currentPart = null;
+        currentDigest = null;
+        currentBytesRead = 0;
 
         if (!validSize || !validChecksum) {
 
             throw new IOException(
                     "Integrity verification failed for part "
-                            + currentPart.getPartNumber()
+                            + verifiedPart.getPartNumber()
             );
         }
 
-        currentPart = null;
-
-
-// Notify the completion service that another chunk was
-// successfully processed, allowing it to renew the lease.
+        // Notify the completion service that another part has
+        // passed verification. It uses this callback to renew the lease.
         afterPartVerified.run();
     }
 
-
+    /**
+     * Creates a new SHA-256 digest for an individual part.
+     */
     private MessageDigest createDigest() throws IOException {
 
         try {
@@ -186,8 +209,9 @@ public class UploadPartsInputStream extends InputStream {
         }
     }
 
-
-    // Close the currently opened part.
+    /**
+     * Closes the currently open part stream.
+     */
     @Override
     public void close() throws IOException {
 

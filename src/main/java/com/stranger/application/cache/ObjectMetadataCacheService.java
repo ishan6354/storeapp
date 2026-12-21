@@ -30,7 +30,7 @@ public class ObjectMetadataCacheService {
             LoggerFactory.getLogger(ObjectMetadataCacheService.class);
 
     private static final String KEY_PREFIX =
-            "storix:object-metadata:";
+            "storeapp:object-metadata:";
 
     private final StringRedisTemplate redisTemplate;
 

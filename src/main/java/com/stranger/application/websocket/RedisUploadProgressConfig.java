@@ -1,23 +1,18 @@
 package com.stranger.application.websocket;
 
-import lombok.RequiredArgsConstructor;
-
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
 import org.springframework.data.redis.connection.RedisConnectionFactory;
-
 import org.springframework.data.redis.listener.ChannelTopic;
 import org.springframework.data.redis.listener.RedisMessageListenerContainer;
 
 @Configuration
-@RequiredArgsConstructor
 public class RedisUploadProgressConfig {
 
     // Create the Redis channel used for upload-progress events.
     @Bean
     public ChannelTopic uploadProgressTopic() {
-
         return new ChannelTopic(
                 RedisUploadProgressPublisher.CHANNEL
         );
