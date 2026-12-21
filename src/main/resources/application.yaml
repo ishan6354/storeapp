@@ -4,6 +4,9 @@ server:
 
 storeapp:
 
+  excess-replica-cleanup:
+    interval-ms: 60000
+    batch-size: 50
 
   deletion:
     lease-minutes: 30

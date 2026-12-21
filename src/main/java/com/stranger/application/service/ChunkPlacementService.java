@@ -153,6 +153,68 @@ public class ChunkPlacementService {
         }
     }
 
+    /**
+     * Returns the deterministic preferred nodes for a chunk,
+     * regardless of their current health.
+     *
+     * This is used by excess-replica reconciliation.
+     *
+     * Unlike selectNodesForChunk(), this method considers every
+     * configured node, not just currently healthy nodes.
+     */
+    public List<StorageNodeProperties.Node> selectPreferredNodesForChunk(
+            UUID objectId,
+            int chunkNumber
+    ) {
+
+        // Validate the chunk identification.
+        if (objectId == null) {
+            throw new IllegalArgumentException(
+                    "Object ID cannot be null."
+            );
+        }
+
+        if (chunkNumber < 1) {
+            throw new IllegalArgumentException(
+                    "Chunk number must be greater than zero."
+            );
+        }
+
+        // Get all configured storage nodes, including unhealthy nodes.
+        List<StorageNodeProperties.Node> configuredNodes =
+                nodeProperties.nodes();
+
+        int requiredReplicas = nodeProperties.replicationFactor();
+
+        // Ensure the configured cluster can satisfy the replication factor.
+        if (configuredNodes.size() < requiredReplicas) {
+            throw new IllegalStateException(
+                    "Configured storage nodes are fewer than the replication factor."
+            );
+        }
+
+        // Calculate deterministic placement scores for all configured nodes.
+        return configuredNodes.stream()
+                .map(node -> new NodeScore(
+                        node,
+                        calculateScore(
+                                objectId,
+                                chunkNumber,
+                                node.id()
+                        )
+                ))
+                .sorted(
+                        Comparator.comparing(NodeScore::score)
+                                .reversed()
+                                .thenComparing(
+                                        result -> result.node().id()
+                                )
+                )
+                .limit(requiredReplicas)
+                .map(NodeScore::node)
+                .toList();
+    }
+
     // Stores a node alongside its placement score.
     private record NodeScore(
             StorageNodeProperties.Node node,

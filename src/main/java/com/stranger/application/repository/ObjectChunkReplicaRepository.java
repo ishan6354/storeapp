@@ -11,6 +11,7 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
 import java.time.Instant;
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -154,6 +155,28 @@ public interface ObjectChunkReplicaRepository
         """, nativeQuery = true)
     boolean existsActiveReplicaOperationsForObject(
             @Param("objectId") UUID objectId
+    );
+
+    @Query(value = """
+        SELECT
+            r.object_id AS "objectId",
+            r.chunk_number AS "chunkNumber"
+        FROM object_chunk_replicas r
+        JOIN objects o
+            ON o.id = r.object_id
+        WHERE o.status = 'ACTIVE'
+          AND o.storage_mode = 'DISTRIBUTED'
+          AND r.status = 'AVAILABLE'
+          AND r.node_id IN (:healthyNodeIds)
+        GROUP BY r.object_id, r.chunk_number
+        HAVING COUNT(DISTINCT r.node_id) > :replicationFactor
+        ORDER BY r.object_id, r.chunk_number
+        LIMIT :batchSize
+        """, nativeQuery = true)
+    List<OverReplicatedChunkProjection> findOverReplicatedChunksOnHealthyNodes(
+            @Param("healthyNodeIds") Collection<String> healthyNodeIds,
+            @Param("replicationFactor") int replicationFactor,
+            @Param("batchSize") int batchSize
     );
 
 

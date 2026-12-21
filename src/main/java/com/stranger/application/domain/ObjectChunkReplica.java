@@ -258,4 +258,64 @@ public class ObjectChunkReplica {
         this.cleanupLeaseUntil = null;
     }
 
+    /**
+     * Attempts to claim the cleanup lease for this replica.
+     *
+     * This generic lease can protect both corrupt-replica cleanup
+     * and excess-replica cleanup.
+     *
+     * Returns false if another worker currently owns the lease.
+     */
+    public boolean tryClaimCleanup(
+            UUID leaseToken,
+            Instant leaseUntil
+    ) {
+
+        // Validate the lease information.
+        if (leaseToken == null || leaseUntil == null) {
+            throw new IllegalArgumentException(
+                    "Cleanup lease token and expiry cannot be null."
+            );
+        }
+
+        Instant now = Instant.now();
+
+        // An existing unexpired lease means another worker owns cleanup.
+        if (cleanupLeaseToken != null
+                && cleanupLeaseUntil != null
+                && cleanupLeaseUntil.isAfter(now)) {
+
+            return false;
+        }
+
+        // Assign the new cleanup lease.
+        this.cleanupLeaseToken = leaseToken;
+        this.cleanupLeaseUntil = leaseUntil;
+
+        return true;
+    }
+
+    /**
+     * Checks whether the supplied worker still owns the cleanup lease.
+     */
+    public boolean ownsCleanup(
+            UUID leaseToken,
+            Instant now
+    ) {
+
+        return leaseToken != null
+                && leaseToken.equals(cleanupLeaseToken)
+                && cleanupLeaseUntil != null
+                && cleanupLeaseUntil.isAfter(now);
+    }
+
+    /**
+     * Releases the cleanup lease.
+     */
+    public void releaseCleanup() {
+
+        this.cleanupLeaseToken = null;
+        this.cleanupLeaseUntil = null;
+    }
+
 }

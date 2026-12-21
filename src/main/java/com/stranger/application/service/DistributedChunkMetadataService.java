@@ -351,6 +351,11 @@ public class DistributedChunkMetadataService {
             return Optional.empty();
         }
 
+        // Do not start repair while another operation owns this replica.
+        if (hasActiveOperationLease(replica, Instant.now())) {
+            return Optional.empty();
+        }
+
         // Generate a unique token for this particular repair operation.
         UUID leaseToken = UUID.randomUUID();
 
@@ -489,7 +494,7 @@ public class DistributedChunkMetadataService {
         }
 
         // Verify that this coordinator still owns an unexpired cleanup lease.
-        if (!replica.ownsCorruptCleanup(leaseToken, Instant.now())) {
+        if (!replica.ownsCleanup(leaseToken, Instant.now())) {
             return false;
         }
 
@@ -498,6 +503,7 @@ public class DistributedChunkMetadataService {
 
         return true;
     }
+
 
     @Transactional
     public Optional<UUID> claimCorruptReplicaCleanup(
@@ -540,21 +546,221 @@ public class DistributedChunkMetadataService {
             return Optional.empty();
         }
 
-        // Do not take over another coordinator's active cleanup.
-        if (replica.getCleanupLeaseUntil() != null
-                && replica.getCleanupLeaseUntil().isAfter(now)) {
+        // Do not claim cleanup while another operation owns this replica.
+        if (hasActiveOperationLease(replica, now)) {
             return Optional.empty();
         }
 
         // Generate a unique ownership token.
         UUID leaseToken = UUID.randomUUID();
 
-        // Claim the cleanup operation.
-        replica.claimCorruptCleanup(leaseToken, leaseUntil);
+        // Atomically claim the generic cleanup lease.
+        boolean claimed = replica.tryClaimCleanup(leaseToken, leaseUntil);
+
+        if (!claimed) {
+            return Optional.empty();
+        }
 
         replicaRepository.saveAndFlush(replica);
 
         return Optional.of(leaseToken);
+    }
+
+
+    @Transactional
+    public Optional<UUID> claimExcessReplicaCleanup(
+            UUID objectId,
+            int chunkNumber,
+            String nodeId,
+            Set<String> healthyNodeIds,
+            Set<String> preferredNodeIds,
+            int replicationFactor,
+            Instant leaseUntil
+    ) {
+
+        // Validate the placement information supplied by the cleanup service.
+        if (healthyNodeIds == null
+                || preferredNodeIds == null
+                || replicationFactor < 1
+                || preferredNodeIds.size() != replicationFactor) {
+            throw new IllegalArgumentException(
+                    "Invalid replica placement information."
+            );
+        }
+
+        // Lock the parent object before claiming physical cleanup.
+        StoredObject object = objectRepository
+                .findForDeletion(objectId)
+                .orElse(null);
+
+        // Objects undergoing deletion cannot start new cleanup operations.
+        if (object == null || object.getStatus() != ObjectStatus.ACTIVE) {
+            return Optional.empty();
+        }
+
+        Instant now = Instant.now();
+
+        // Validate the requested cleanup lease expiration.
+        if (leaseUntil == null || !leaseUntil.isAfter(now)) {
+            throw new IllegalArgumentException(
+                    "Cleanup lease expiration must be in the future."
+            );
+        }
+
+        // Lock the logical chunk so competing repair and cleanup claims
+        // cannot make decisions using the same outdated replica state.
+        if (chunkRepository.findForRepair(objectId, chunkNumber).isEmpty()) {
+            return Optional.empty();
+        }
+
+        // Lock the specific replica before attempting cleanup.
+        ObjectChunkReplica replica = replicaRepository
+                .findForRepairUpdate(objectId, chunkNumber, nodeId)
+                .orElse(null);
+
+        if (replica == null) {
+            return Optional.empty();
+        }
+
+        // Only AVAILABLE replicas can be removed by excess cleanup.
+        if (replica.getStatus() != ChunkReplicaStatus.AVAILABLE) {
+            return Optional.empty();
+        }
+
+        // Never remove a replica from a preferred placement node.
+        if (preferredNodeIds.contains(nodeId)) {
+            return Optional.empty();
+        }
+
+        // The candidate node must still be healthy.
+        if (!healthyNodeIds.contains(nodeId)) {
+            return Optional.empty();
+        }
+
+        // Load the current replica state while holding the chunk lock.
+        List<ObjectChunkReplica> chunkReplicas = replicaRepository
+                .findAllById_ObjectIdAndId_ChunkNumber(objectId, chunkNumber);
+
+        // Count distinct AVAILABLE replicas on currently healthy nodes.
+        Set<String> availableHealthyNodeIds = chunkReplicas.stream()
+                .filter(existing ->
+                        existing.getStatus() == ChunkReplicaStatus.AVAILABLE
+                )
+                .map(existing -> existing.getId().getNodeId())
+                .filter(healthyNodeIds::contains)
+                .collect(java.util.stream.Collectors.toSet());
+
+        // Every preferred node must have a healthy AVAILABLE replica.
+        if (!availableHealthyNodeIds.containsAll(preferredNodeIds)) {
+            return Optional.empty();
+        }
+
+        // There must still be more healthy AVAILABLE replicas than required.
+        if (availableHealthyNodeIds.size() <= replicationFactor) {
+            return Optional.empty();
+        }
+
+        // Permit only one excess-replica cleanup for this chunk at a time.
+        boolean anotherCleanupActive = chunkReplicas.stream()
+                .filter(existing ->
+                        !existing.getId().getNodeId().equals(nodeId)
+                )
+                .anyMatch(existing ->
+                        existing.getCleanupLeaseToken() != null
+                                && existing.getCleanupLeaseUntil() != null
+                                && existing.getCleanupLeaseUntil().isAfter(now)
+                );
+
+        if (anotherCleanupActive) {
+            return Optional.empty();
+        }
+
+        // Do not interfere with an active repair, verification,
+        // or cleanup operation on the candidate replica.
+        if (hasActiveOperationLease(replica, now)) {
+            return Optional.empty();
+        }
+
+        // Generate a unique ownership token.
+        UUID leaseToken = UUID.randomUUID();
+
+        // Claim the generic cleanup lease.
+        boolean claimed = replica.tryClaimCleanup(leaseToken, leaseUntil);
+
+        if (!claimed) {
+            return Optional.empty();
+        }
+
+        replicaRepository.saveAndFlush(replica);
+
+        return Optional.of(leaseToken);
+    }
+
+    @Transactional
+    public void markExcessReplicaCleaned(
+            UUID objectId,
+            int chunkNumber,
+            String nodeId,
+            UUID leaseToken
+    ) {
+
+        // Lock the parent object to coordinate with object deletion.
+        objectRepository.findForDeletion(objectId);
+
+        // Lock the replica before updating its metadata.
+        ObjectChunkReplica replica = replicaRepository
+                .findForRepairUpdate(objectId, chunkNumber, nodeId)
+                .orElse(null);
+
+        if (replica == null) {
+            return;
+        }
+
+        // Confirm that the replica is still AVAILABLE.
+        if (replica.getStatus() != ChunkReplicaStatus.AVAILABLE) {
+            throw new IllegalStateException(
+                    "Cannot mark excess replica as cleaned because it is not AVAILABLE."
+            );
+        }
+
+        // Ensure this coordinator still owns an active cleanup lease.
+        if (!replica.ownsCleanup(leaseToken, Instant.now())) {
+            throw new IllegalStateException(
+                    "Cleanup lease is missing, expired, or owned by another coordinator."
+            );
+        }
+
+        // Mark the physical replica as missing after successful deletion.
+        // This also clears its cleanup lease.
+        replica.markMissing();
+
+        replicaRepository.saveAndFlush(replica);
+    }
+    @Transactional
+    public void releaseExcessReplicaCleanup(
+            UUID objectId,
+            int chunkNumber,
+            String nodeId,
+            UUID leaseToken
+    ) {
+
+        // Lock the replica before releasing its lease.
+        ObjectChunkReplica replica = replicaRepository
+                .findForRepairUpdate(objectId, chunkNumber, nodeId)
+                .orElse(null);
+
+        if (replica == null) {
+            return;
+        }
+
+        // Only release the lease if this operation still owns its token.
+        if (leaseToken != null
+                && leaseToken.equals(replica.getCleanupLeaseToken())) {
+
+            replica.releaseCleanup();
+
+            replicaRepository.saveAndFlush(replica);
+        }
     }
 
     @Transactional
@@ -578,7 +784,7 @@ public class DistributedChunkMetadataService {
             return false;
         }
 
-        replica.releaseCorruptCleanup();
+        replica.releaseCleanup();
 
         return true;
     }
@@ -837,6 +1043,11 @@ public class DistributedChunkMetadataService {
             return Optional.empty();
         }
 
+        // Do not verify a replica while repair or cleanup is operating on it.
+        if (hasActiveOperationLease(replica, Instant.now())) {
+            return Optional.empty();
+        }
+
         Instant now = Instant.now();
 
         // Do not take over an active verification lease.
@@ -933,5 +1144,38 @@ public class DistributedChunkMetadataService {
         replicaRepository.saveAndFlush(replica);
 
         return true;
+    }
+
+
+    /**
+     * Checks whether a replica currently has an active lease
+     * belonging to another operation.
+     *
+     * Expired leases are treated as inactive.
+     */
+    private boolean hasActiveOperationLease(
+            ObjectChunkReplica replica,
+            Instant now
+    ) {
+
+        // Check whether a repair worker currently owns this replica.
+        boolean repairActive =
+                replica.getRepairLeaseToken() != null
+                        && replica.getRepairLeaseUntil() != null
+                        && replica.getRepairLeaseUntil().isAfter(now);
+
+        // Check whether a verification worker currently owns this replica.
+        boolean verificationActive =
+                replica.getVerificationLeaseToken() != null
+                        && replica.getVerificationLeaseUntil() != null
+                        && replica.getVerificationLeaseUntil().isAfter(now);
+
+        // Check whether a cleanup worker currently owns this replica.
+        boolean cleanupActive =
+                replica.getCleanupLeaseToken() != null
+                        && replica.getCleanupLeaseUntil() != null
+                        && replica.getCleanupLeaseUntil().isAfter(now);
+
+        return repairActive || verificationActive || cleanupActive;
     }
 }
