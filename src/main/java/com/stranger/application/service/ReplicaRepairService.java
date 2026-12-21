@@ -280,7 +280,7 @@ public class ReplicaRepairService {
 
             // Create temporary space for the source chunk.
             temporaryDirectory = Files.createTempDirectory(
-                    "storix-repair-"
+                    "storeapp-repair-"
             );
 
             Path temporaryChunk = temporaryDirectory.resolve(

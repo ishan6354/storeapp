@@ -2,6 +2,12 @@ spring:
   application:
     name: storage-node
 
+  # Allow storage nodes to receive distributed chunks of 10 MiB.
+  servlet:
+    multipart:
+      max-file-size: 12MB
+      max-request-size: 13MB
+
 server:
   port: ${SERVER_PORT:8080}
 

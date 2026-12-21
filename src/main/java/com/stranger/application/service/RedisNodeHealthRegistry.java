@@ -41,7 +41,7 @@ import java.util.Optional;
  *
  * Example:
  *
- * storix:node-health:storage-node-1
+ * storeapp:node-health:storage-node-1
  *
  * The value is a JSON representation of StorageNodeHealthState.
  *
@@ -84,9 +84,9 @@ public class RedisNodeHealthRegistry {
      * The actual Redis key also contains the individual node ID.
      *
      * Example:
-     * storix:node-health:storage-node-1
+     * storeapp:node-health:storage-node-1
      */
-    private static final String KEY_PREFIX = "storix:node-health:";
+    private static final String KEY_PREFIX = "storeapp:node-health:";
 
 
     /*
@@ -325,7 +325,7 @@ public class RedisNodeHealthRegistry {
      * storage-node-1
      *
      * Output:
-     * storix:node-health:storage-node-1
+     * storeapp:node-health:storage-node-1
      *
      * Keeping key generation in one method prevents save() and find()
      * from constructing different keys for the same node.

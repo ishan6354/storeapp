@@ -20,7 +20,7 @@ public class RedisUploadProgressPublisher {
             LoggerFactory.getLogger(RedisUploadProgressPublisher.class);
 
     // All coordinator instances publish to the same Redis channel.
-    public static final String CHANNEL = "storix:upload-progress";
+    public static final String CHANNEL = "storeapp:upload-progress";
 
     private final StringRedisTemplate redisTemplate;
 
