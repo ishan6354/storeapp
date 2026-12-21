@@ -1,3 +1,0 @@
-﻿StoreApp end-to-end verification.
-Testing distributed object storage.
-Testing chunk replication and download integrity.

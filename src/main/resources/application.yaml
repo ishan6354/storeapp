@@ -1,6 +1,22 @@
 server:
   port: 8080
 
+  servlet:
+    session:
+      cookie:
+        # Use a StoreApp-specific cookie name.
+        name: STOREAPP_SESSION
+
+        # JavaScript running in the browser cannot read this cookie.
+        http-only: true
+
+        # False for local HTTP development.
+        # Set STOREAPP_SESSION_COOKIE_SECURE=true in HTTPS deployments.
+        secure: ${STOREAPP_SESSION_COOKIE_SECURE:false}
+
+        # Allows normal same-site browser navigation and requests.
+        same-site: lax
+
 
 storeapp:
 
@@ -64,6 +80,17 @@ storeapp:
     lease-minutes: 30
     renewal-interval-seconds: 60
 spring:
+  session:
+    # Expire sessions after 30 minutes of inactivity.
+    timeout: 30m
+
+    data:
+      redis:
+        # Keep authentication session keys separate from other StoreApp Redis data.
+        namespace: storeapp:session
+
+        # Save session changes when the request is completed.
+        flush-mode: on-save
   servlet:
     multipart:
       max-file-size: 100MB

@@ -18,6 +18,9 @@ public class StoredObject {
     @Column(name = "id", updatable = false)
     private UUID id;
 
+    @Column(name = "owner_id")
+    private UUID ownerId;
+
     @Column(name = "original_filename", nullable = false)
     private String originalFilename;
 
@@ -49,21 +52,27 @@ public class StoredObject {
 
     @Column(name = "deletion_lease_until")
     private Instant deletionLeaseUntil;
-  
+
 
     public StoredObject(
             String originalFilename,
             String contentType,
-            long sizeBytes
+            long sizeBytes,
+            UUID ownerId
     ) {
-
         this.id = UUID.randomUUID();
         this.originalFilename = originalFilename;
         this.contentType = contentType;
         this.sizeBytes = sizeBytes;
+
+        // Every newly created object must have an owner.
+        this.ownerId = java.util.Objects.requireNonNull(
+                ownerId,
+                "Object owner cannot be null"
+        );
+
         this.status = ObjectStatus.UPLOADING;
     }
-
 
     @PrePersist
     protected void onCreate() {
