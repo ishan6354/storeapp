@@ -66,6 +66,25 @@ public class StorageNodeClient {
                 .body(StorageNodeHealthResponse.class);
     }
 
+    public boolean checkReadiness(
+            StorageNodeProperties.Node node
+    ) {
+
+        // Construct the readiness endpoint of the storage node.
+        String baseUrl = node.baseUrl().replaceAll("/+$", "");
+
+        URI readinessUri = URI.create(baseUrl + "/readyz");
+
+        // A 2xx response means the storage node is ready.
+        // A 503 response means it is alive but cannot receive traffic.
+        // Other unsuccessful responses are also treated as not ready.
+        return restClient.get()
+                .uri(readinessUri)
+                .exchange((request, response) ->
+                        response.getStatusCode().is2xxSuccessful()
+                );
+    }
+
     public StoredChunkResponse storeChunk(
             StorageNodeProperties.Node node,
             UUID objectId,

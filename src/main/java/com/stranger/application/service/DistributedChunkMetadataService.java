@@ -423,6 +423,50 @@ public class DistributedChunkMetadataService {
 
         replicaRepository.saveAndFlush(replica);
     }
+
+
+    @Transactional
+    public boolean markRepairReplicaCorrupt(
+            UUID objectId,
+            int chunkNumber,
+            String nodeId,
+            UUID leaseToken
+    ) {
+
+        // Lock the replica before changing its status.
+        ObjectChunkReplica replica = replicaRepository.findForRepairUpdate(
+                        objectId,
+                        chunkNumber,
+                        nodeId
+                )
+                .orElse(null);
+
+        if (replica == null) {
+            return false;
+        }
+
+        // Only the current repair owner can mark this replica CORRUPT.
+        if (replica.getStatus() != ChunkReplicaStatus.PENDING
+                || !leaseToken.equals(replica.getRepairLeaseToken())) {
+            return false;
+        }
+
+        // An expired repair owner cannot modify the replica.
+        if (replica.getRepairLeaseUntil() == null
+                || !replica.getRepairLeaseUntil().isAfter(Instant.now())) {
+            return false;
+        }
+
+        // Transition into the existing corrupt-replica cleanup lifecycle.
+        replica.markCorrupt();
+
+        replicaRepository.saveAndFlush(replica);
+
+        return true;
+    }
+
+
+
     @Transactional
     public boolean markCorruptReplicaCleaned(
             UUID objectId,

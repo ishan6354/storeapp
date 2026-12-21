@@ -65,29 +65,68 @@ public class StorageNodeHealthMonitor {
 
         try {
 
-            // Ask the storage node for its latest readiness information.
+            // Obtain detailed health information from the storage node.
             StorageNodeHealthResponse response =
                     storageNodeClient.checkHealth(node);
 
-            boolean healthy = response != null
-                    && node.id().equals(response.nodeId())
-                    && "UP".equalsIgnoreCase(response.status());
+            // Independently verify that Spring Boot considers the node ready.
+            boolean ready = storageNodeClient.checkReadiness(node);
 
-            String detail = response == null
-                    ? "Empty health response."
-                    : response.detail();
+            // Validate the identity and reported health of the node.
+            boolean validResponse = response != null
+                    && node.id().equals(response.nodeId());
+
+            boolean reportedHealthy = validResponse
+                    && "UP".equalsIgnoreCase(response.status())
+                    && response.storageWritable()
+                    && response.sufficientSpace();
+
+            // A node is available only when both health checks succeed.
+            boolean healthy = ready && reportedHealthy;
+
+            // Determine why the node is unavailable.
+            String detail;
+
+            if (response == null) {
+
+                detail = "Empty health response.";
+
+            } else if (!node.id().equals(response.nodeId())) {
+
+                detail = "Storage node ID does not match configured node ID.";
+
+            } else if (!response.storageWritable()) {
+
+                detail = "Storage filesystem is not writable.";
+
+            } else if (!response.sufficientSpace()) {
+
+                detail = "Insufficient storage space.";
+
+            } else if (!"UP".equalsIgnoreCase(response.status())) {
+
+                detail = response.detail();
+
+            } else if (!ready) {
+
+                detail = "Storage node readiness probe is DOWN.";
+
+            } else {
+
+                detail = "Storage node is operational.";
+            }
 
             state = new StorageNodeHealthState(
                     node.id(),
                     healthy,
                     checkedAt,
-                    healthy ? "Storage node is operational." : detail
+                    detail
             );
 
         } catch (RuntimeException exception) {
 
-            // An unsuccessful health request means the node
-            // cannot currently be confirmed as healthy.
+            // A connection failure or unsuccessful health request
+            // means the node cannot currently be confirmed as healthy.
             state = new StorageNodeHealthState(
                     node.id(),
                     false,
@@ -97,13 +136,12 @@ public class StorageNodeHealthMonitor {
         }
 
         // Store the latest health state in Redis.
-        // If Redis is unavailable, don't silently treat this
-        // node as healthy in the shared registry.
         try {
 
             healthRegistry.save(state);
 
             if (!state.available()) {
+
                 log.warn(
                         "Storage node {} is unavailable: {}",
                         node.id(),
@@ -122,16 +160,33 @@ public class StorageNodeHealthMonitor {
     }
 
     // Return only nodes that have a recent healthy status in Redis.
+    // Return only nodes that have a recent healthy status in Redis.
     public List<StorageNodeProperties.Node> getAvailableNodes() {
 
-        return nodeProperties.nodes()
-                .stream()
-                .filter(node ->
-                        healthRegistry.find(node.id())
-                                .map(StorageNodeHealthState::available)
-                                .orElse(false)
-                )
-                .toList();
+        try {
+
+            // Retrieve only nodes whose latest recorded health state is available.
+            return nodeProperties.nodes()
+                    .stream()
+                    .filter(node ->
+                            healthRegistry.find(node.id())
+                                    .map(StorageNodeHealthState::available)
+                                    .orElse(false)
+                    )
+                    .toList();
+
+        } catch (RuntimeException exception) {
+
+            // If Redis is unavailable or contains invalid health data,
+            // fail closed instead of assuming storage nodes are healthy.
+            log.error(
+                    "Unable to retrieve storage-node health information from Redis. "
+                            + "No storage nodes will be considered available.",
+                    exception
+            );
+
+            return List.of();
+        }
     }
 
     public StorageNodeHealthState getNodeState(String nodeId) {

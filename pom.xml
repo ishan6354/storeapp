@@ -27,9 +27,17 @@
 		<url/>
 	</scm>
 	<properties>
+		<!-- Compile the application for Java 17. -->
 		<java.version>17</java.version>
+
+		<!-- Pin Lombok to the version already resolved by Maven. -->
+		<lombok.version>1.18.48</lombok.version>
 	</properties>
 	<dependencies>
+		<dependency>
+			<groupId>org.springframework.boot</groupId>
+			<artifactId>spring-boot-starter-test</artifactId>
+		</dependency>
 	    <dependency>
             <groupId>org.liquibase</groupId>
             <artifactId>liquibase-core</artifactId>
@@ -60,19 +68,48 @@
 			<groupId>org.springframework.boot</groupId>
 			<artifactId>spring-boot-starter-websocket</artifactId>
 		</dependency>
-        <dependency>
-            <groupId>org.projectlombok</groupId>
-            <artifactId>lombok</artifactId>
-            <scope>provided</scope>
-        </dependency>
+		<dependency>
+			<groupId>org.projectlombok</groupId>
+			<artifactId>lombok</artifactId>
+			<version>${lombok.version}</version>
+			<scope>provided</scope>
+		</dependency>
     </dependencies>
+
 
 	<build>
 		<plugins>
+
+			<!-- Explicitly configure Java compilation and Lombok processing. -->
+			<plugin>
+				<groupId>org.apache.maven.plugins</groupId>
+				<artifactId>maven-compiler-plugin</artifactId>
+				<version>3.16.0</version>
+
+				<configuration>
+
+					<!-- Keep Java 17 as the compilation target. -->
+					<release>${java.version}</release>
+
+					<!-- Explicitly register Lombok as an annotation processor.
+                         This is important when Maven runs on Java 23 or newer. -->
+					<annotationProcessorPaths>
+						<path>
+							<groupId>org.projectlombok</groupId>
+							<artifactId>lombok</artifactId>
+							<version>${lombok.version}</version>
+						</path>
+					</annotationProcessorPaths>
+
+				</configuration>
+			</plugin>
+
+			<!-- Keep the existing Spring Boot plugin. -->
 			<plugin>
 				<groupId>org.springframework.boot</groupId>
 				<artifactId>spring-boot-maven-plugin</artifactId>
 			</plugin>
+
 		</plugins>
 	</build>
 

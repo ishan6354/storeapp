@@ -194,6 +194,43 @@ public class NodeStorageService {
         }
     }
 
+    /**
+     * Removes temporary chunk files left behind by interrupted uploads.
+     *
+     * This runs during startup, before the storage node is considered ready.
+     * Permanent chunk files and deletion tombstones are left untouched.
+     */
+    public int recoverTemporaryFiles() throws IOException {
+
+        int removedFiles = 0;
+
+        // Walk through the storage directory and its object subdirectories.
+        try (var paths = Files.walk(rootDirectory)) {
+
+            // Find only regular files matching our chunk temporary-file naming convention.
+            for (Path path : paths
+                    .filter(candidate -> Files.isRegularFile(
+                            candidate,
+                            LinkOption.NOFOLLOW_LINKS
+                    ))
+                    .filter(candidate -> {
+                        String filename = candidate.getFileName().toString();
+
+                        return filename.startsWith(".chunk-")
+                                && filename.endsWith(".tmp");
+                    })
+                    .toList()) {
+
+                // Remove the incomplete file left by an interrupted upload.
+                if (Files.deleteIfExists(path)) {
+                    removedFiles++;
+                }
+            }
+        }
+
+        return removedFiles;
+    }
+
 
     public StorageReadiness checkReadiness(long minimumFreeSpaceBytes) {
 

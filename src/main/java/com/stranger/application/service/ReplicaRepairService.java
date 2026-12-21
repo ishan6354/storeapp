@@ -23,6 +23,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.FileSystemResource;
 
 import org.springframework.stereotype.Service;
+import org.springframework.web.client.HttpClientErrorException;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -64,6 +65,7 @@ public class ReplicaRepairService {
 
     @Value("${storeapp.repair.lease-minutes:30}")
     private long repairLeaseMinutes;
+
 
 
     public boolean repairChunk(
@@ -122,13 +124,21 @@ public class ReplicaRepairService {
             );
         }
 
-        // 5. Exclude nodes that may still contain an existing physical chunk.
-// Only MISSING replicas are eligible for reuse because the storage
-// node explicitly confirmed that the chunk does not exist.
+        // 5. Exclude nodes that already contain a usable, active,
+        // or known-corrupt physical copy.
+        //
+        // FAILED replicas are eligible for retry because the previous
+        // storage request may have failed after successfully writing the chunk.
+        // MISSING replicas are also safe destinations.
         Set<String> existingReplicaNodeIds = replicas.stream()
-                .filter(replica ->
-                        replica.getStatus() != ChunkReplicaStatus.MISSING
-                )
+                .filter(replica -> {
+
+                    ChunkReplicaStatus status = replica.getStatus();
+
+                    return status == ChunkReplicaStatus.AVAILABLE
+                            || status == ChunkReplicaStatus.PENDING
+                            || status == ChunkReplicaStatus.CORRUPT;
+                })
                 .map(replica -> replica.getId().getNodeId())
                 .collect(Collectors.toSet());
 
@@ -166,6 +176,7 @@ public class ReplicaRepairService {
         if (leaseTokenResult.isEmpty()) {
             return false;
         }
+
         UUID leaseToken = leaseTokenResult.get();
 
         Path temporaryDirectory = null;
@@ -231,9 +242,43 @@ public class ReplicaRepairService {
 
             return true;
 
+        } catch (HttpClientErrorException.Conflict exception) {
+
+            // HTTP 409 means a different physical chunk already exists
+            // on the destination node.
+            // Mark the replica CORRUPT so the cleanup worker can remove it.
+            try {
+
+                boolean markedCorrupt =
+                        metadataService.markRepairReplicaCorrupt(
+                                objectId,
+                                chunkNumber,
+                                targetNode.id(),
+                                leaseToken
+                        );
+
+                if (!markedCorrupt) {
+                    log.warn(
+                            "Could not mark conflicting replica CORRUPT. "
+                                    + "Repair ownership may have expired. "
+                                    + "Object={}, chunk={}, node={}",
+                            objectId,
+                            chunkNumber,
+                            targetNode.id()
+                    );
+                }
+
+            } catch (RuntimeException metadataException) {
+
+                exception.addSuppressed(metadataException);
+            }
+
+            throw exception;
+
         } catch (IOException | RuntimeException exception) {
 
-            // Only the current repair owner can mark this attempt as failed.
+            // Ordinary network or storage failures remain retryable.
+            // Only the current repair owner can mark the attempt as failed.
             try {
 
                 metadataService.markRepairReplicaFailed(

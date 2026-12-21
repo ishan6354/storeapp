@@ -14,3 +14,19 @@ storeapp:
 
     # The node should retain at least 100 MB of free space.
     minimum-free-bytes: 104857600
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+
+  endpoint:
+    health:
+      probes:
+        enabled: true
+        add-additional-paths: true
+
+      group:
+        readiness:
+          include: readinessState,storageDisk

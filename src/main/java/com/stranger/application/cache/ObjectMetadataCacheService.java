@@ -46,8 +46,25 @@ public class ObjectMetadataCacheService {
         try {
 
             // Retrieve all fields from the object's Redis hash.
-            Map<String, String> fields =
+            // Retrieve hash entries using the generic types exposed by Spring Data Redis.
+            Map<Object, Object> cachedFields =
                     redisTemplate.opsForHash().entries(key);
+
+// Convert the Redis hash into a strongly typed string map.
+            Map<String, String> fields = new HashMap<>();
+
+            cachedFields.forEach((field, value) -> {
+
+                // StringRedisTemplate should return string keys and values.
+                // Treat unexpected types as invalid cached data.
+                if (!(field instanceof String) || !(value instanceof String)) {
+                    throw new IllegalStateException(
+                            "Redis object metadata contains non-string fields."
+                    );
+                }
+
+                fields.put((String) field, (String) value);
+            });
 
             // No entry means a cache miss.
             if (fields.isEmpty()) {
