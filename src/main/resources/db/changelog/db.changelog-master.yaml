@@ -9,3 +9,4 @@ databaseChangeLog:
 
   - include:
       file: changes/003-create-distributed-chunk-tables.sql
+      relativeToChangelogFile: true

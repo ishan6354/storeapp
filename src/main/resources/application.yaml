@@ -83,3 +83,24 @@ spring:
     redis:
       host: localhost
       port: 6380
+
+
+# Spring Boot Actuator and Prometheus monitoring configuration.
+management:
+  endpoints:
+    web:
+      # Expose only the endpoints required for monitoring.
+      exposure:
+        include: health,info,prometheus
+
+  endpoint:
+    health:
+      # Enable Kubernetes-style liveness and readiness health groups.
+      probes:
+        enabled: true
+
+  metrics:
+    tags:
+      # Attach the application name to exported metrics.
+      application: storeapp
+

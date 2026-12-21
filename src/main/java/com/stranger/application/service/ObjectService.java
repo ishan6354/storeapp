@@ -4,11 +4,13 @@ import com.stranger.application.cache.ObjectMetadataCacheService;
 import com.stranger.application.domain.ObjectStatus;
 import com.stranger.application.domain.StorageMode;
 import com.stranger.application.exception.*;
+import com.stranger.application.metrics.StoreAppMetrics;
 import com.stranger.application.repository.StoredObjectRepository;
 import com.stranger.application.domain.StoredObject;
 
 import com.stranger.application.service.records.ObjectDownload;
 import com.stranger.application.storage.LocalObjectStorageService;
+import io.prometheus.metrics.core.metrics.Counter;
 import lombok.RequiredArgsConstructor;
 import org.springframework.core.io.Resource;
 import org.springframework.data.domain.Page;
@@ -24,6 +26,7 @@ import java.nio.charset.StandardCharsets;
 
 import java.security.MessageDigest;
 import java.util.Optional;
+import java.util.Timer;
 import java.util.UUID;
 
 @Service
@@ -43,6 +46,9 @@ public class ObjectService {
     private final ObjectDeletionCoordinatorService deletionCoordinatorService;
 
     private final DeletionLeaseHeartbeatService deletionHeartbeatService;
+
+    // Records object deletion metrics for Prometheus.
+    private final StoreAppMetrics storeAppMetrics;
 
     public StoredObject getMetadata(UUID objectId) {
 
@@ -199,80 +205,98 @@ public class ObjectService {
 
     public void delete(UUID objectId) throws IOException {
 
-        // 1. Retrieve the object to determine its storage mode.
-        StoredObject object = objectRepository
-                .findById(objectId)
-                .orElseThrow(() -> new ObjectNotFoundException(objectId));
-
-        // 2. Acquire exclusive ownership of the deletion operation.
-        Optional<UUID> leaseTokenResult =
-                deletionCoordinatorService.beginDeletion(objectId);
-
-        // Another coordinator may already be deleting this object.
-        if (leaseTokenResult.isEmpty()) {
-            throw new ObjectStateConflictException(
-                    "Deletion is deferred because another deletion or storage operation is active. Please retry later."
-            );
-        }
-
-        UUID leaseToken = leaseTokenResult.get();
+        // Measure the complete deletion operation.
+        long deletionStartedAtNanos = System.nanoTime();
 
         try {
 
-            // 3. Start the heartbeat to keep the deletion lease alive.
-            try (DeletionLeaseHeartbeatService.Lease heartbeat =
-                         deletionHeartbeatService.start(objectId, leaseToken)) {
+            // 1. Retrieve the object and determine its storage mode.
+            StoredObject object = objectRepository
+                    .findById(objectId)
+                    .orElseThrow(() -> new ObjectNotFoundException(objectId));
 
-                // 4. Remove cached metadata immediately.
-                // A DELETING object must not remain visible through Redis.
-                metadataCacheService.evict(objectId);
+            // 2. Acquire exclusive ownership of the deletion operation.
+            Optional<UUID> leaseTokenResult =
+                    deletionCoordinatorService.beginDeletion(objectId);
 
-                // 5. Delete physical data according to the storage mode.
-                if (object.getStorageMode() == StorageMode.LOCAL) {
+            // Another coordinator may already be deleting this object.
+            if (leaseTokenResult.isEmpty()) {
+                throw new ObjectStateConflictException(
+                        "Deletion is deferred because another deletion or storage operation is active. Please retry later."
+                );
+            }
 
-                    // Preserve the existing local-storage deletion behaviour.
-                    storageService.delete(objectId);
+            UUID leaseToken = leaseTokenResult.get();
 
-                } else if (object.getStorageMode() == StorageMode.DISTRIBUTED) {
+            try {
 
-                    // Delete the object from every configured storage node.
-                    distributedObjectDeletionService
-                            .deleteObjectFromAllNodes(objectId);
+                // 3. Start the heartbeat to keep the deletion lease alive.
+                try (DeletionLeaseHeartbeatService.Lease heartbeat =
+                             deletionHeartbeatService.start(objectId, leaseToken)) {
 
-                } else {
+                    // 4. Remove cached metadata immediately.
+                    metadataCacheService.evict(objectId);
 
-                    throw new IllegalStateException(
-                            "Unsupported storage mode: " + object.getStorageMode()
+                    // 5. Delete physical data according to the storage mode.
+                    if (object.getStorageMode() == StorageMode.LOCAL) {
+
+                        storageService.delete(objectId);
+
+                    } else if (object.getStorageMode() == StorageMode.DISTRIBUTED) {
+
+                        distributedObjectDeletionService
+                                .deleteObjectFromAllNodes(objectId);
+
+                    } else {
+
+                        throw new IllegalStateException(
+                                "Unsupported storage mode: " + object.getStorageMode()
+                        );
+                    }
+
+                    // 6. Verify that we still own the deletion lease.
+                    heartbeat.assertOwned();
+
+                    // 7. Remove PostgreSQL metadata.
+                    boolean completed = deletionCoordinatorService.completeDeletion(
+                            objectId,
+                            leaseToken
                     );
+
+                    if (!completed) {
+                        throw new ObjectStateConflictException(
+                                "Deletion could not be completed because ownership was lost."
+                        );
+                    }
+
+                    // 8. Evict cached metadata after successful deletion.
+                    metadataCacheService.evict(objectId);
                 }
 
-                // 6. Verify that the heartbeat has not lost ownership.
-                heartbeat.assertOwned();
+            } finally {
 
-                // 7. Remove PostgreSQL metadata only if we still own the lease.
-                // The coordinator also independently checks the token in PostgreSQL.
-                boolean completed = deletionCoordinatorService.completeDeletion(
+                // 9. Release the lease regardless of the outcome.
+                deletionCoordinatorService.releaseDeletion(
                         objectId,
                         leaseToken
                 );
-
-                if (!completed) {
-                    throw new ObjectStateConflictException(
-                            "Deletion could not be completed because ownership was lost."
-                    );
-                }
-
-                // 8. Evict cached metadata after successful deletion.
-                metadataCacheService.evict(objectId);
             }
+
+            // Record success only after the complete deletion lifecycle finishes.
+            storeAppMetrics.recordDeletionSuccess();
+
+        } catch (IOException | RuntimeException exception) {
+
+            // Record unsuccessful deletion attempts.
+            storeAppMetrics.recordDeletionFailure();
+
+            throw exception;
 
         } finally {
 
-            // 9. Release the lease after success or failure.
-            // If the object was already deleted, this safely returns false.
-            deletionCoordinatorService.releaseDeletion(
-                    objectId,
-                    leaseToken
+            // Record duration for both successful and failed attempts.
+            storeAppMetrics.recordDeletionDuration(
+                    System.nanoTime() - deletionStartedAtNanos
             );
         }
     }

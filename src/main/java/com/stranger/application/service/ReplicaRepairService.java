@@ -10,6 +10,7 @@ import com.stranger.application.domain.ObjectChunkReplica;
 import com.stranger.application.exception.ObjectIntegrityException;
 import com.stranger.application.exception.ObjectUnavailableException;
 
+import com.stranger.application.metrics.StoreAppMetrics;
 import com.stranger.application.repository.ObjectChunkReplicaRepository;
 import com.stranger.application.repository.UnderReplicatedChunkProjection;
 
@@ -62,6 +63,9 @@ public class ReplicaRepairService {
     private final StorageNodeProperties nodeProperties;
 
     private final RepairLeaseHeartbeatService heartbeatService;
+
+    // Records replica-repair activity for Prometheus.
+    private final StoreAppMetrics storeAppMetrics;
 
     @Value("${storeapp.repair.lease-minutes:30}")
     private long repairLeaseMinutes;
@@ -179,6 +183,16 @@ public class ReplicaRepairService {
 
         UUID leaseToken = leaseTokenResult.get();
 
+
+
+        // A repair attempt starts only after this coordinator successfully
+        // acquires ownership through the PostgreSQL repair lease.
+        storeAppMetrics.recordReplicaRepairAttempt();
+
+        // Measure only the actual leased repair operation.
+        long repairStartedAtNanos = System.nanoTime();
+
+
         Path temporaryDirectory = null;
 
         try (
@@ -240,9 +254,10 @@ public class ReplicaRepairService {
                     leaseToken
             );
 
-            return true;
-
         } catch (HttpClientErrorException.Conflict exception) {
+
+            // Record a failed repair caused by a destination conflict.
+            storeAppMetrics.recordReplicaRepairFailure();
 
             // HTTP 409 means a different physical chunk already exists
             // on the destination node.
@@ -297,23 +312,38 @@ public class ReplicaRepairService {
 
         } finally {
 
-            // Remove temporary repair data regardless of success or failure.
-            if (temporaryDirectory != null) {
+            try {
 
-                try {
+                // Remove temporary repair data regardless of the outcome.
+                if (temporaryDirectory != null) {
 
-                    deleteTemporaryDirectory(temporaryDirectory);
+                    try {
 
-                } catch (IOException cleanupException) {
+                        deleteTemporaryDirectory(temporaryDirectory);
 
-                    log.warn(
-                            "Unable to clean temporary repair directory: {}",
-                            temporaryDirectory,
-                            cleanupException
-                    );
+                    } catch (IOException cleanupException) {
+
+                        log.warn(
+                                "Unable to clean temporary repair directory: {}",
+                                temporaryDirectory,
+                                cleanupException
+                        );
+                    }
                 }
+
+            } finally {
+
+                // Record duration for every operation that acquired a lease.
+                storeAppMetrics.recordReplicaRepairDuration(
+                        System.nanoTime() - repairStartedAtNanos
+                );
             }
         }
+
+        // Reaching this point means the repair and heartbeat cleanup succeeded.
+        storeAppMetrics.recordReplicaRepairSuccess();
+
+        return true;
     }
 
     private void downloadVerifiedSource(

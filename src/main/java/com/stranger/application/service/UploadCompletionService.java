@@ -1,5 +1,4 @@
-
-        package com.stranger.application.service;
+package com.stranger.application.service;
 
 import com.stranger.application.domain.ObjectStatus;
 import com.stranger.application.domain.StoredObject;
@@ -9,6 +8,7 @@ import com.stranger.application.domain.UploadSession;
 import com.stranger.application.exception.ObjectNotFoundException;
 import com.stranger.application.exception.ObjectStateConflictException;
 
+import com.stranger.application.metrics.StoreAppMetrics;
 import com.stranger.application.repository.StoredObjectRepository;
 import com.stranger.application.repository.UploadPartRepository;
 
@@ -49,6 +49,8 @@ public class UploadCompletionService {
 
     // Handles distribution of uploaded parts across storage nodes.
     private final DistributedChunkStorageService distributedChunkStorageService;
+    // Records upload completion metrics for Prometheus.
+    private final StoreAppMetrics storeAppMetrics;
 
 
     public UploadCompletionResult complete(UUID uploadId) throws IOException {
@@ -138,6 +140,9 @@ public class UploadCompletionService {
                 );
             }
 
+            // Record success only after the upload has been finalized.
+            storeAppMetrics.recordUploadCompletionSuccess();
+
             return new UploadCompletionResult(
                     completedObject,
                     true
@@ -145,6 +150,8 @@ public class UploadCompletionService {
 
         }
         catch (IOException | RuntimeException exception) {
+            // Record the failed completion attempt.
+            storeAppMetrics.recordUploadCompletionFailure();
 
             // Do not delete successful replicas or temporary upload chunks.
             // They can be reused when the client retries completion.

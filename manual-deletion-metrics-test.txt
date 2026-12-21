@@ -1,0 +1,1 @@
+StoreApp deletion metrics verification.
