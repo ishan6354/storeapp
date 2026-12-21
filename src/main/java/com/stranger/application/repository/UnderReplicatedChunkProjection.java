@@ -14,5 +14,4 @@ public interface UnderReplicatedChunkProjection {
 
     String getChecksumSha256();
 
-    Long getAvailableReplicas();
 }

@@ -28,12 +28,6 @@ public interface ObjectChunkReplicaRepository
     // Find all replicas belonging to an object.
     List<ObjectChunkReplica> findAllById_ObjectId(UUID objectId);
 
-    // Find replicas on a particular node with a given status.
-    List<ObjectChunkReplica> findAllById_NodeIdAndStatus(
-            String nodeId,
-            ChunkReplicaStatus status
-    );
-
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("""
         SELECT r

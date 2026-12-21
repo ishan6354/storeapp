@@ -22,23 +22,20 @@ public interface StoredObjectRepository
             ObjectStatus status
     );
 
-    Page<StoredObject> findAllByStatus(
-            ObjectStatus status,
-            Pageable pageable
-    );
-
-    List<StoredObject> findAllByStatus(ObjectStatus status);
-
+    // Retrieve an object while acquiring an exclusive database lock.
+    //
+    // This prevents concurrent transactions from independently
+    // modifying the same object's lifecycle or deletion state.
     @Lock(LockModeType.PESSIMISTIC_WRITE)
-    @Query("""
-        SELECT storedObject
-        FROM StoredObject storedObject
-        WHERE storedObject.id = :objectId
-        """)
+    @Query("SELECT o FROM StoredObject o WHERE o.id = :objectId")
     Optional<StoredObject> findForDeletion(
             @Param("objectId") UUID objectId
     );
 
+    Page<StoredObject> findAllByStatus(
+            ObjectStatus status,
+            Pageable pageable
+    );
 
     @Query(value = """
         SELECT o.id

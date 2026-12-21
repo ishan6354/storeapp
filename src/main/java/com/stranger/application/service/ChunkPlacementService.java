@@ -176,21 +176,21 @@ public class ChunkPlacementService {
             Set<String> existingReplicaNodeIds
     ) {
 
-        /*
-         * Start with healthy nodes.
-         *
-         * A repair target must be able to receive the new replica.
-         */
+        // Validate the object and chunk identifiers.
+        validateChunkIdentity(objectId, chunkNumber);
+
+        // The existing replica set is required to avoid duplicate placement.
+        if (existingReplicaNodeIds == null) {
+            throw new IllegalArgumentException(
+                    "Existing replica node IDs cannot be null."
+            );
+        }
+
+        // Retrieve currently healthy storage nodes.
         List<StorageNodeProperties.Node> healthyNodes =
                 healthMonitor.getAvailableNodes();
 
-
-        /*
-         * Remove nodes that already appear in the supplied replica set.
-         *
-         * This prevents selecting an existing replica location
-         * as the destination of another copy.
-         */
+        // Exclude nodes that already contain a replica of this chunk.
         List<StorageNodeProperties.Node> eligibleNodes =
                 healthyNodes.stream()
                         .filter(node ->
@@ -198,24 +198,12 @@ public class ChunkPlacementService {
                         )
                         .toList();
 
-
-        /*
-         * There is nowhere suitable to place the replica.
-         *
-         * Returning an empty Optional allows the repair worker
-         * to try again during a later execution.
-         */
+        // No suitable destination is currently available.
         if (eligibleNodes.isEmpty()) {
             return Optional.empty();
         }
 
-
-        /*
-         * Rank the remaining candidates using the same algorithm
-         * used for initial chunk placement.
-         *
-         * Return the highest-scoring candidate.
-         */
+        // Rank eligible nodes and select the highest-scoring destination.
         return rankNodesByPlacementScore(
                 objectId,
                 chunkNumber,

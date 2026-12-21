@@ -716,6 +716,24 @@ public class DistributedChunkMetadataService {
         List<ObjectChunkReplica> chunkReplicas = replicaRepository
                 .findAllById_ObjectIdAndId_ChunkNumber(objectId, chunkNumber);
 
+
+
+        // Do not remove a replica while another replica of this chunk
+// is undergoing integrity verification.
+        boolean activeVerificationExists = chunkReplicas.stream()
+                .filter(existing ->
+                        existing.getStatus() == ChunkReplicaStatus.AVAILABLE
+                )
+                .anyMatch(existing ->
+                        existing.getVerificationLeaseToken() != null
+                                && existing.getVerificationLeaseUntil() != null
+                                && existing.getVerificationLeaseUntil().isAfter(now)
+                );
+
+        if (activeVerificationExists) {
+            return Optional.empty();
+        }
+
         // Count distinct AVAILABLE replicas on currently healthy nodes.
         Set<String> availableHealthyNodeIds = chunkReplicas.stream()
                 .filter(existing ->
@@ -778,9 +796,16 @@ public class DistributedChunkMetadataService {
             String nodeId,
             UUID leaseToken
     ) {
-
         // Lock the parent object to coordinate with object deletion.
-        objectRepository.findForDeletion(objectId);
+        if (objectRepository.findForDeletion(objectId).isEmpty()) {
+            return;
+        }
+
+        // Lock the logical chunk before updating replica metadata.
+        // This preserves the same lock order as the claim operations.
+        if (chunkRepository.findForRepair(objectId, chunkNumber).isEmpty()) {
+            return;
+        }
 
         // Lock the replica before updating its metadata.
         ObjectChunkReplica replica = replicaRepository
@@ -1053,6 +1078,22 @@ public class DistributedChunkMetadataService {
             UUID leaseToken
     ) {
 
+
+        // Lock the parent object before changing replica metadata.
+        StoredObject object = objectRepository
+                .findForDeletion(objectId)
+                .orElse(null);
+
+        // Ignore verification results if the object is no longer active.
+        if (object == null || object.getStatus() != ObjectStatus.ACTIVE) {
+            return false;
+        }
+
+        // Lock the logical chunk before changing its replica state.
+        if (chunkRepository.findForRepair(objectId, chunkNumber).isEmpty()) {
+            return false;
+        }
+
         // Lock the replica before changing its state.
         ObjectChunkReplica replica = replicaRepository
                 .findForRepairUpdate(objectId, chunkNumber, nodeId)
@@ -1084,6 +1125,21 @@ public class DistributedChunkMetadataService {
             String nodeId,
             UUID leaseToken
     ) {
+
+        // Lock the parent object before changing replica metadata.
+        StoredObject object = objectRepository
+                .findForDeletion(objectId)
+                .orElse(null);
+
+        // Ignore verification results if the object is no longer active.
+        if (object == null || object.getStatus() != ObjectStatus.ACTIVE) {
+            return false;
+        }
+
+        // Lock the logical chunk before changing its replica state.
+        if (chunkRepository.findForRepair(objectId, chunkNumber).isEmpty()) {
+            return false;
+        }
 
         ObjectChunkReplica replica = replicaRepository
                 .findForRepairUpdate(objectId, chunkNumber, nodeId)
@@ -1123,6 +1179,37 @@ public class DistributedChunkMetadataService {
             return Optional.empty();
         }
 
+        // Lock the logical chunk before checking leases across its replicas.
+        // This coordinates verification claims with excess-replica cleanup.
+        if (chunkRepository.findForRepair(objectId, chunkNumber).isEmpty()) {
+            return Optional.empty();
+        }
+
+        Instant now = Instant.now();
+
+        // Retrieve all replicas belonging to this logical chunk.
+        List<ObjectChunkReplica> chunkReplicas =
+                replicaRepository.findAllById_ObjectIdAndId_ChunkNumber(
+                        objectId,
+                        chunkNumber
+                );
+
+        // An excess-cleanup operation may be physically deleting another
+        // replica of this chunk. Do not start verification during that operation.
+        boolean activeExcessCleanupExists = chunkReplicas.stream()
+                .filter(existing ->
+                        existing.getStatus() == ChunkReplicaStatus.AVAILABLE
+                )
+                .anyMatch(existing ->
+                        existing.getCleanupLeaseToken() != null
+                                && existing.getCleanupLeaseUntil() != null
+                                && existing.getCleanupLeaseUntil().isAfter(now)
+                );
+
+        if (activeExcessCleanupExists) {
+            return Optional.empty();
+        }
+
         // Lock the replica so only one coordinator can claim it.
         ObjectChunkReplica replica = replicaRepository
                 .findForRepairUpdate(objectId, chunkNumber, nodeId)
@@ -1141,8 +1228,6 @@ public class DistributedChunkMetadataService {
         if (hasActiveOperationLease(replica, Instant.now())) {
             return Optional.empty();
         }
-
-        Instant now = Instant.now();
 
         // Do not take over an active verification lease.
         if (replica.getVerificationLeaseUntil() != null

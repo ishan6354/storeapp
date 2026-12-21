@@ -16,14 +16,6 @@ import java.util.UUID;
 public interface UploadSessionRepository
         extends JpaRepository<UploadSession, UUID> {
 
-    // Find an upload session only if it has the expected status.
-    Optional<UploadSession> findByIdAndStatus(
-            UUID id,
-            UploadStatus status
-    );
-
-    // Find the upload session associated with an object.
-    Optional<UploadSession> findByObjectId(UUID objectId);
 
     // Find sessions that have expired and still need cleanup.
     List<UploadSession> findAllByStatusAndExpiresAtBefore(

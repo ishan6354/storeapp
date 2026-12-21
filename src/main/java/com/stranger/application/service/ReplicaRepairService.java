@@ -364,6 +364,8 @@ public class ReplicaRepairService {
 
         } catch (IOException | RuntimeException exception) {
 
+            storeAppMetrics.recordReplicaRepairFailure();
+
             // Ordinary network or storage failures remain retryable.
             // Only the current repair owner can mark the attempt as failed.
             try {
@@ -441,6 +443,7 @@ public class ReplicaRepairService {
      * @param expectedChecksum expected SHA-256 checksum
      * @throws IOException if no usable source can provide the chunk
      */
+
     private void downloadVerifiedSource(
             List<StorageNodeProperties.Node> sourceNodes,
             UUID objectId,
@@ -452,13 +455,26 @@ public class ReplicaRepairService {
 
         boolean integrityFailure = false;
 
+        List<String> failedNodes = new ArrayList<>();
+
+        // Preserve the individual failures for debugging.
+        List<Throwable> sourceFailures = new ArrayList<>();
+
         for (StorageNodeProperties.Node sourceNode : sourceNodes) {
+
+            // Give every source attempt its own temporary file.
+            // This prevents a failed cleanup from affecting another attempt.
+            Path temporarySource = Files.createTempFile(
+                    destination.getParent(),
+                    "source-" + chunkNumber + "-",
+                    ".tmp"
+            );
 
             try {
 
-                // Download the chunk into a temporary file.
+                // Download the chunk into this attempt's temporary file.
                 try (OutputStream output =
-                             Files.newOutputStream(destination)) {
+                             Files.newOutputStream(temporarySource)) {
 
                     storageNodeClient.copyChunkTo(
                             sourceNode,
@@ -468,9 +484,11 @@ public class ReplicaRepairService {
                     );
                 }
 
-                // Verify the downloaded source before using it.
-                StoredChunkResponse metadata = calculateMetadata(destination);
+                // Calculate the actual size and checksum.
+                StoredChunkResponse metadata =
+                        calculateMetadata(temporarySource);
 
+                // Verify the downloaded source before using it.
                 if (metadata.sizeBytes() != expectedSize
                         || !checksumMatches(
                         expectedChecksum,
@@ -479,35 +497,77 @@ public class ReplicaRepairService {
 
                     integrityFailure = true;
 
-                    Files.deleteIfExists(destination);
-
-                    continue;
+                    throw new IOException(
+                            "Source replica failed integrity verification on node "
+                                    + sourceNode.id()
+                    );
                 }
 
-                // A valid source copy has been found.
+                // Move the verified source into the expected destination path.
+                // Both files are in the same temporary directory.
+                Files.move(temporarySource, destination);
+
+                // The temporary source file has been moved successfully.
                 return;
 
             } catch (IOException | RuntimeException exception) {
 
-                // Try another existing replica if this source is unavailable.
-                Files.deleteIfExists(destination);
+                failedNodes.add(sourceNode.id());
+
+                // Preserve the original failure if cleanup also fails.
+                deleteTemporarySource(temporarySource, exception);
+
+                sourceFailures.add(exception);
+
+                // Continue trying the remaining healthy source replicas.
             }
         }
 
+        // No source replica provided valid data.
         if (integrityFailure) {
 
-            throw new ObjectIntegrityException(
-                    objectId,
-                    "No source replica passed integrity verification for chunk "
-                            + chunkNumber
-            );
+            ObjectIntegrityException exception =
+                    new ObjectIntegrityException(
+                            objectId,
+                            "No source replica passed integrity verification "
+                                    + "for chunk " + chunkNumber
+                                    + ". Attempted nodes: " + failedNodes
+                    );
+
+            sourceFailures.forEach(exception::addSuppressed);
+
+            throw exception;
         }
 
-        throw new ObjectUnavailableException(
-                objectId,
-                "All healthy source nodes failed to provide chunk "
-                        + chunkNumber
-        );
+        ObjectUnavailableException exception =
+                new ObjectUnavailableException(
+                        objectId,
+                        "All healthy source nodes failed to provide chunk "
+                                + chunkNumber
+                                + ". Attempted nodes: "
+                                + failedNodes
+                );
+
+        sourceFailures.forEach(exception::addSuppressed);
+
+        throw exception;
+    }
+    // Attempt to remove a failed source's temporary file.
+// A cleanup failure must not interrupt source-replica failover.
+    private void deleteTemporarySource(
+            Path temporarySource,
+            Throwable originalFailure
+    ) {
+
+        try {
+
+            Files.deleteIfExists(temporarySource);
+
+        } catch (IOException | RuntimeException cleanupException) {
+
+            // Preserve the original download or integrity failure.
+            originalFailure.addSuppressed(cleanupException);
+        }
     }
 
     /**

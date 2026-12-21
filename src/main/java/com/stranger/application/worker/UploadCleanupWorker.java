@@ -1,15 +1,13 @@
 package com.stranger.application.worker;
 
-
 import com.stranger.application.domain.UploadSession;
 import com.stranger.application.domain.UploadStatus;
-import com.stranger.application.repository.StoredObjectRepository;
-import com.stranger.application.repository.UploadPartRepository;
 import com.stranger.application.repository.UploadSessionRepository;
 import com.stranger.application.service.UploadCleanupService;
 import com.stranger.application.service.UploadRecoveryService;
 import com.stranger.application.service.UploadSessionService;
-import com.stranger.application.storage.PartStorageService;
+
+import lombok.RequiredArgsConstructor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -17,83 +15,50 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
-import java.io.IOException;
-import java.time.Instant;
 import java.time.Duration;
-
+import java.time.Instant;
 import java.util.List;
-import java.util.UUID;
 
 @Component
+@RequiredArgsConstructor
 public class UploadCleanupWorker {
 
     private static final Logger log =
             LoggerFactory.getLogger(UploadCleanupWorker.class);
 
     private final UploadSessionRepository sessionRepository;
-    private final UploadPartRepository partRepository;
-    private final StoredObjectRepository objectRepository;
 
     private final UploadSessionService sessionService;
-    private final PartStorageService partStorageService;
-
-    private final long abortedRetentionDays;
-    private final long completedRetentionDays;
 
     private final UploadRecoveryService uploadRecoveryService;
+
     private final UploadCleanupService uploadCleanupService;
 
+    @Value("${storeapp.upload.aborted-retention-days:7}")
+    private final long abortedRetentionDays;
 
-    public UploadCleanupWorker(
-            UploadSessionRepository sessionRepository,
-            UploadPartRepository partRepository,
-            StoredObjectRepository objectRepository,
-            UploadSessionService sessionService,
-            PartStorageService partStorageService,
-            UploadRecoveryService uploadRecoveryService,
-            UploadCleanupService uploadCleanupService,
+    @Value("${storeapp.upload.completed-session-retention-days:30}")
+    private final long completedRetentionDays;
 
-            @Value("${stoeapp.upload.aborted-retention-days:7}")
-            long abortedRetentionDays,
-
-            @Value("${storeapp.upload.completed-session-retention-days:30}")
-            long completedRetentionDays
-    ) {
-
-        this.sessionRepository = sessionRepository;
-        this.partRepository = partRepository;
-        this.objectRepository = objectRepository;
-
-        this.sessionService = sessionService;
-        this.partStorageService = partStorageService;
-
-        this.abortedRetentionDays = abortedRetentionDays;
-        this.completedRetentionDays = completedRetentionDays;
-        this.uploadRecoveryService = uploadRecoveryService;
-        this.uploadCleanupService = uploadCleanupService;
-    }
-
-
-    // Spring executes this method automatically after each fixed delay.
+    // Run the main upload cleanup cycle periodically.
     @Scheduled(fixedDelayString =
-            "${storix.upload.cleanup-interval-ms:60000}")
+            "${storeapp.upload.cleanup-interval-ms:60000}")
     public void cleanup() {
 
         Instant now = Instant.now();
 
         log.info("Starting upload cleanup cycle.");
 
-        // First, expire sessions whose TTL has elapsed.
+        // Expire upload sessions whose TTL has elapsed.
         expireSessions(now);
 
-        // Next, remove temporary files and part metadata
-        // belonging to terminal upload sessions.
+        // Remove temporary files and metadata from terminal sessions.
         cleanupTerminalSessions();
 
-        // Remove old aborted and expired upload records.
+        // Permanently remove old aborted and expired sessions.
         purgeOldAbortedSessions(now);
 
-        // Remove old completed upload-session history.
+        // Remove old completed upload history.
         purgeOldCompletedSessions(now);
 
         log.info("Upload cleanup cycle finished.");
@@ -113,7 +78,7 @@ public class UploadCleanupWorker {
 
             try {
 
-                // Recheck expiration and change its state transactionally.
+                // Recheck expiration and change the state transactionally.
                 boolean expired = sessionService.expireIfDue(
                         session.getId(),
                         now
@@ -128,8 +93,7 @@ public class UploadCleanupWorker {
 
             } catch (Exception exception) {
 
-                // One failed session must not prevent other sessions
-                // from being processed.
+                // A failure for one session must not stop other sessions.
                 log.error(
                         "Failed to expire upload session: {}",
                         session.getId(),
@@ -138,6 +102,7 @@ public class UploadCleanupWorker {
             }
         }
     }
+
 
     private void cleanupTerminalSessions() {
 
@@ -155,14 +120,15 @@ public class UploadCleanupWorker {
 
             try {
 
-                // The cleanup service acquires the database lock
-                // and rechecks the session status before deleting.
+                // The cleanup service locks the session and rechecks
+                // its status before deleting temporary data.
                 uploadCleanupService.cleanupTerminalSession(
                         session.getId()
                 );
 
             } catch (Exception exception) {
 
+                // Failed cleanup can be retried during the next cycle.
                 log.error(
                         "Failed to clean upload session: {}",
                         session.getId(),
@@ -172,41 +138,11 @@ public class UploadCleanupWorker {
         }
     }
 
-    private boolean cleanupTemporaryData(UploadSession session) {
-
-        UUID uploadId = session.getId();
-
-        try {
-
-            // Delete all temporary chunk files from disk.
-            partStorageService.deleteUpload(uploadId);
-
-            // Delete their corresponding PostgreSQL records.
-            partRepository.deleteAllById_UploadId(uploadId);
-
-            log.info(
-                    "Temporary data cleaned for upload: {}",
-                    uploadId
-            );
-
-            return true;
-
-        } catch (IOException | RuntimeException exception) {
-
-            // Preserve the database records so cleanup can be retried.
-            log.error(
-                    "Failed to clean temporary data for upload: {}",
-                    uploadId,
-                    exception
-            );
-
-            return false;
-        }
-    }
-
 
     private void purgeOldAbortedSessions(Instant now) {
 
+        // Calculate when an aborted or expired session becomes eligible
+        // for permanent deletion.
         Instant cutoff = now.minus(
                 Duration.ofDays(abortedRetentionDays)
         );
@@ -224,8 +160,8 @@ public class UploadCleanupWorker {
 
             try {
 
-                // The cleanup service rechecks the status and retention
-                // period while holding an exclusive database lock.
+                // Recheck the session status and retention period
+                // while holding the database lock.
                 uploadCleanupService.purgeAbortedSession(
                         session.getId(),
                         cutoff
@@ -242,8 +178,11 @@ public class UploadCleanupWorker {
         }
     }
 
+
     private void purgeOldCompletedSessions(Instant now) {
 
+        // Calculate when completed upload history becomes eligible
+        // for permanent removal.
         Instant cutoff = now.minus(
                 Duration.ofDays(completedRetentionDays)
         );
@@ -258,6 +197,8 @@ public class UploadCleanupWorker {
 
             try {
 
+                // Remove only the upload history.
+                // The actual stored object remains untouched.
                 uploadCleanupService.purgeCompletedSession(
                         session.getId(),
                         cutoff
@@ -275,11 +216,12 @@ public class UploadCleanupWorker {
     }
 
 
+    // Periodically reconcile PostgreSQL part records with filesystem data.
     @Scheduled(fixedDelayString =
-            "${storapp.upload.reconciliation-interval-ms:300000}")
+            "${storeapp.upload.reconciliation-interval-ms:300000}")
     public void reconcileInProgressUploads() {
 
-        // Find sessions that may contain inconsistent part data.
+        // Find all uploads that are still accepting parts.
         List<UploadSession> sessions =
                 sessionRepository.findAllByStatus(
                         UploadStatus.IN_PROGRESS
@@ -289,14 +231,13 @@ public class UploadCleanupWorker {
 
             try {
 
-                // Compare filesystem chunks against PostgreSQL records
-                // and remove inconsistencies.
+                // Compare stored filesystem chunks against PostgreSQL
+                // metadata and remove inconsistent data.
                 sessionService.reconcileParts(session.getId());
 
             } catch (Exception exception) {
 
-                // A single failed session must not stop reconciliation
-                // of other upload sessions.
+                // Continue processing other uploads if one fails.
                 log.error(
                         "Failed to reconcile upload session: {}",
                         session.getId(),
@@ -305,13 +246,16 @@ public class UploadCleanupWorker {
             }
         }
     }
+
+
+    // Recover uploads whose completion process was interrupted.
     @Scheduled(fixedDelayString =
             "${storeapp.upload.completion-recovery-interval-ms:60000}")
     public void recoverInterruptedCompletions() {
 
         Instant now = Instant.now();
 
-        // Find completion sessions whose leases have expired.
+        // Find COMPLETING sessions whose completion leases have expired.
         List<UploadSession> candidates =
                 sessionRepository.findAllByStatusAndCompletionLeaseUntilBefore(
                         UploadStatus.COMPLETING,
@@ -322,7 +266,7 @@ public class UploadCleanupWorker {
 
             try {
 
-                // Recheck the lease under an exclusive database lock.
+                // Recheck lease ownership and expiration under a database lock.
                 boolean recovered =
                         uploadRecoveryService.recoverExpiredCompletion(
                                 session.getId(),
@@ -330,7 +274,6 @@ public class UploadCleanupWorker {
                         );
 
                 if (recovered) {
-
                     log.info(
                             "Recovered interrupted upload completion: {}",
                             session.getId()
@@ -339,7 +282,7 @@ public class UploadCleanupWorker {
 
             } catch (Exception exception) {
 
-                // Continue processing other sessions if one recovery fails.
+                // A failed recovery must not block other candidates.
                 log.error(
                         "Failed to recover completion for upload: {}",
                         session.getId(),
@@ -348,6 +291,4 @@ public class UploadCleanupWorker {
             }
         }
     }
-
-
 }

@@ -2,6 +2,7 @@ package com.stranger.storagenode.storage;
 
 import com.stranger.storagenode.exception.ChunkConflictException;
 import com.stranger.storagenode.exception.ChunkNotFoundException;
+import com.stranger.storagenode.exception.InvalidChunkException;
 import com.stranger.storagenode.exception.ObjectDeletedException;
 
 import org.springframework.beans.factory.annotation.Value;
@@ -67,130 +68,161 @@ public class NodeStorageService {
         Files.createDirectories(tombstoneDirectory);
     }
 
-
     public StoredChunk store(
             UUID objectId,
             int chunkNumber,
             InputStream input
     ) throws IOException {
 
-        // Acquire exclusive access for this object's storage operation.
-        StampedLock lock = lockFor(objectId);
-        long stamp = lock.writeLock();
+        // Take ownership of the incoming stream immediately.
+        // This guarantees that it is closed even if validation fails.
+        try (InputStream source = input) {
 
-        try {
+            // Acquire exclusive access for this object's storage operation.
+            StampedLock lock = lockFor(objectId);
+            long stamp = lock.writeLock();
 
-            // Reject writes for objects that have already been deleted.
-            ensureObjectNotDeleted(objectId);
+            try {
 
-            validateChunkNumber(chunkNumber);
+                // Reject writes for objects that have already been deleted.
+                ensureObjectNotDeleted(objectId);
 
-            // Resolve the directory belonging to this object.
-            Path objectDirectory = rootDirectory
-                    .resolve(objectId.toString())
-                    .normalize();
+                validateChunkNumber(chunkNumber);
 
-            // Ensure the object directory cannot escape the storage root.
-            if (!objectDirectory.startsWith(rootDirectory)
-                    || objectDirectory.equals(rootDirectory)) {
+                // Resolve the directory belonging to this object.
+                Path objectDirectory = rootDirectory
+                        .resolve(objectId.toString())
+                        .normalize();
 
-                throw new IllegalArgumentException(
-                        "Invalid object storage directory."
-                );
-            }
+                // Ensure the object directory cannot escape the storage root.
+                if (!objectDirectory.startsWith(rootDirectory)
+                        || objectDirectory.equals(rootDirectory)) {
 
-            Files.createDirectories(objectDirectory);
-
-            // Resolve the permanent chunk location.
-            Path chunkPath = getChunkPath(objectId, chunkNumber);
-
-            Path temporaryPath = null;
-
-            try (InputStream source = input) {
-
-                // Write incoming bytes to a temporary file first.
-                temporaryPath = Files.createTempFile(
-                        objectDirectory,
-                        ".chunk-" + chunkNumber + "-",
-                        ".tmp"
-                );
-
-                MessageDigest digest = createSha256Digest();
-
-                long sizeBytes = 0;
-
-                try (OutputStream output = Files.newOutputStream(
-                        temporaryPath,
-                        StandardOpenOption.WRITE,
-                        StandardOpenOption.TRUNCATE_EXISTING
-                )) {
-
-                    // Calculate the checksum while streaming incoming bytes.
-                    DigestInputStream digestInput =
-                            new DigestInputStream(source, digest);
-
-                    byte[] buffer = new byte[8192];
-
-                    int bytesRead;
-
-                    while ((bytesRead = digestInput.read(buffer)) != -1) {
-
-                        output.write(buffer, 0, bytesRead);
-
-                        sizeBytes += bytesRead;
-                    }
+                    throw new IllegalArgumentException(
+                            "Invalid object storage directory."
+                    );
                 }
 
-                StoredChunk incomingChunk = new StoredChunk(
-                        sizeBytes,
-                        HexFormat.of().formatHex(digest.digest())
-                );
+                Files.createDirectories(objectDirectory);
 
-                // Check the tombstone again before committing the chunk.
-                ensureObjectNotDeleted(objectId);
+                // Resolve the permanent chunk location.
+                Path chunkPath = getChunkPath(objectId, chunkNumber);
+
+                Path temporaryPath = null;
+
+                // Track the original failure so cleanup cannot hide it.
+                Throwable operationFailure = null;
 
                 try {
 
-                    // Never overwrite an existing physical chunk.
-                    Files.move(temporaryPath, chunkPath);
+                    // Write incoming bytes to a temporary file first.
+                    temporaryPath = Files.createTempFile(
+                            objectDirectory,
+                            ".chunk-" + chunkNumber + "-",
+                            ".tmp"
+                    );
 
-                    return incomingChunk;
+                    MessageDigest digest = createSha256Digest();
 
-                } catch (FileAlreadyExistsException exception) {
+                    long sizeBytes = 0;
 
-                    // An identical retry is treated as a successful operation.
-                    StoredChunk existingChunk = calculateMetadata(chunkPath);
+                    try (OutputStream output = Files.newOutputStream(
+                            temporaryPath,
+                            StandardOpenOption.WRITE,
+                            StandardOpenOption.TRUNCATE_EXISTING
+                    )) {
 
-                    boolean sameSize =
-                            incomingChunk.sizeBytes()
-                                    == existingChunk.sizeBytes();
+                        // Calculate the checksum while streaming incoming bytes.
+                        DigestInputStream digestInput =
+                                new DigestInputStream(source, digest);
 
-                    boolean sameChecksum =
-                            incomingChunk.checksumSha256().equals(
-                                    existingChunk.checksumSha256()
-                            );
+                        byte[] buffer = new byte[8192];
 
-                    if (sameSize && sameChecksum) {
-                        return existingChunk;
+                        int bytesRead;
+
+                        while ((bytesRead = digestInput.read(buffer)) != -1) {
+
+                            output.write(buffer, 0, bytesRead);
+
+                            sizeBytes += bytesRead;
+                        }
                     }
 
-                    throw new ChunkConflictException(
-                            "A chunk with different contents already exists."
+                    StoredChunk incomingChunk = new StoredChunk(
+                            sizeBytes,
+                            HexFormat.of().formatHex(digest.digest())
                     );
+
+                    // Check the tombstone again before committing the chunk.
+                    ensureObjectNotDeleted(objectId);
+
+                    try {
+
+                        // Never overwrite an existing physical chunk.
+                        Files.move(temporaryPath, chunkPath);
+
+                        return incomingChunk;
+
+                    } catch (FileAlreadyExistsException exception) {
+
+                        // An identical retry is treated as a successful operation.
+                        StoredChunk existingChunk = calculateMetadata(chunkPath);
+
+                        boolean sameSize =
+                                incomingChunk.sizeBytes()
+                                        == existingChunk.sizeBytes();
+
+                        boolean sameChecksum =
+                                incomingChunk.checksumSha256().equals(
+                                        existingChunk.checksumSha256()
+                                );
+
+                        if (sameSize && sameChecksum) {
+                            return existingChunk;
+                        }
+
+                        throw new ChunkConflictException(
+                                "A chunk with different contents already exists."
+                        );
+                    }
+
+                } catch (IOException | RuntimeException | Error exception) {
+
+                    // Remember the original failure before rethrowing it.
+                    operationFailure = exception;
+
+                    throw exception;
+
+                } finally {
+
+                    // Always attempt to remove temporary data.
+                    if (temporaryPath != null) {
+
+                        try {
+
+                            Files.deleteIfExists(temporaryPath);
+
+                        } catch (IOException cleanupException) {
+
+                            if (operationFailure != null) {
+
+                                // Preserve the original failure.
+                                operationFailure.addSuppressed(cleanupException);
+
+                            } else {
+
+                                // Report cleanup failure if storage otherwise succeeded.
+                                throw cleanupException;
+                            }
+                        }
+                    }
                 }
 
             } finally {
 
-                // Remove temporary data regardless of success or failure.
-                if (temporaryPath != null) {
-                    Files.deleteIfExists(temporaryPath);
-                }
+                // Always release exclusive access.
+                lock.unlockWrite(stamp);
             }
-
-        } finally {
-
-            // Always release exclusive access.
-            lock.unlockWrite(stamp);
         }
     }
 
@@ -260,7 +292,7 @@ public class NodeStorageService {
             // Create a temporary file to verify filesystem write access.
             probeFile = Files.createTempFile(
                     rootDirectory,
-                    ".storix-health-",
+                    ".storeapp-health-",
                     ".tmp"
             );
 
@@ -541,7 +573,6 @@ public class NodeStorageService {
         }
     }
 
-
     private StoredChunk calculateMetadata(Path filePath)
             throws IOException {
 
@@ -550,11 +581,15 @@ public class NodeStorageService {
 
         long sizeBytes = 0;
 
-        // Read the existing chunk without loading it entirely into memory.
+        // DigestInputStream automatically closes the underlying file stream.
+        // Reading through it calculates the checksum without loading the
+        // entire chunk into memory.
         try (
-                InputStream input = Files.newInputStream(filePath);
                 DigestInputStream digestInput =
-                        new DigestInputStream(input, digest)
+                        new DigestInputStream(
+                                Files.newInputStream(filePath),
+                                digest
+                        )
         ) {
 
             byte[] buffer = new byte[8192];
@@ -595,10 +630,11 @@ public class NodeStorageService {
     }
 
 
+    // Reject chunk numbers that are outside the valid range.
     private void validateChunkNumber(int chunkNumber) {
 
         if (chunkNumber < 1) {
-            throw new IllegalArgumentException(
+            throw new InvalidChunkException(
                     "Chunk number must be greater than zero."
             );
         }

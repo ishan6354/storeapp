@@ -32,7 +32,7 @@ public class RepairLeaseHeartbeatService {
 
                 Thread thread = new Thread(
                         runnable,
-                        "storix-repair-lease-heartbeat"
+                        "storeapp-repair-lease-heartbeat"
                 );
 
                 // Do not prevent application shutdown if a heartbeat is running.

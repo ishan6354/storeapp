@@ -17,7 +17,6 @@ import org.springframework.stereotype.Service;
 
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.DigestOutputStream;
@@ -138,7 +137,7 @@ public class DistributedObjectDownloadService {
 
         // Create a temporary directory for the assembled object.
         Path temporaryDirectory =
-                Files.createTempDirectory("storix-download-");
+                Files.createTempDirectory("storapp-download-");
 
         Path assembledFile =
                 temporaryDirectory.resolve("object.bin");
@@ -150,11 +149,11 @@ public class DistributedObjectDownloadService {
             long totalBytes = 0;
 
             try (
-                    OutputStream fileOutput =
-                            Files.newOutputStream(assembledFile);
-
                     DigestOutputStream objectOutput =
-                            new DigestOutputStream(fileOutput, objectDigest)
+                            new DigestOutputStream(
+                                    Files.newOutputStream(assembledFile),
+                                    objectDigest
+                            )
             ) {
 
                 int expectedChunkNumber = 1;
@@ -274,6 +273,7 @@ public class DistributedObjectDownloadService {
      * @throws IOException if no usable replica can be retrieved
      */
 
+
     private Path downloadVerifiedChunk(
             UUID objectId,
             ObjectChunk chunk,
@@ -282,7 +282,7 @@ public class DistributedObjectDownloadService {
 
         int chunkNumber = chunk.getId().getChunkNumber();
 
-        // Only replicas confirmed as AVAILABLE can be used for downloading.
+        // Retrieve replicas that are currently marked AVAILABLE.
         List<ObjectChunkReplica> replicas =
                 replicaRepository.findAllById_ObjectIdAndId_ChunkNumber(
                                 objectId,
@@ -308,15 +308,18 @@ public class DistributedObjectDownloadService {
 
         List<String> failedNodes = new ArrayList<>();
 
+        // Preserve individual failures for debugging.
+        List<Throwable> replicaFailures = new ArrayList<>();
+
         boolean integrityFailure = false;
 
-        Path temporaryChunk = temporaryDirectory.resolve(
-                "chunk-" + chunkNumber + ".tmp"
-        );
-
+        // Try each available replica until a valid copy is found.
         for (ObjectChunkReplica replica : replicas) {
 
             String nodeId = replica.getId().getNodeId();
+
+            // Each replica gets its own temporary file.
+            Path temporaryChunk = null;
 
             try {
 
@@ -334,18 +337,20 @@ public class DistributedObjectDownloadService {
                                         )
                                 );
 
+                // Create a unique temporary file for this replica attempt.
+                temporaryChunk = Files.createTempFile(
+                        temporaryDirectory,
+                        "chunk-" + chunkNumber + "-",
+                        ".tmp"
+                );
+
                 MessageDigest chunkDigest = createSha256Digest();
 
-                long downloadedBytes;
-
-                // Download this replica into a temporary chunk file.
+                // Download the replica while calculating its checksum.
                 try (
-                        OutputStream fileOutput =
-                                Files.newOutputStream(temporaryChunk);
-
                         DigestOutputStream digestOutput =
                                 new DigestOutputStream(
-                                        fileOutput,
+                                        Files.newOutputStream(temporaryChunk),
                                         chunkDigest
                                 )
                 ) {
@@ -358,12 +363,13 @@ public class DistributedObjectDownloadService {
                     );
                 }
 
-                downloadedBytes = Files.size(temporaryChunk);
+                // Calculate the actual downloaded size and checksum.
+                long downloadedBytes = Files.size(temporaryChunk);
 
                 String actualChecksum =
                         HexFormat.of().formatHex(chunkDigest.digest());
 
-                // Confirm that the downloaded replica is intact.
+                // Compare the downloaded data with PostgreSQL metadata.
                 boolean sizeMatches =
                         downloadedBytes == chunk.getSizeBytes();
 
@@ -381,40 +387,89 @@ public class DistributedObjectDownloadService {
                     integrityFailure = true;
                     failedNodes.add(nodeId);
 
-                    Files.deleteIfExists(temporaryChunk);
+                    // Record why this particular replica was rejected.
+                    IOException failure = new IOException(
+                            "Replica integrity verification failed on node "
+                                    + nodeId
+                                    + " for chunk "
+                                    + chunkNumber
+                    );
+
+                    // Attempt cleanup without interrupting replica failover.
+                    deleteTemporaryChunk(temporaryChunk, failure);
+
+                    replicaFailures.add(failure);
 
                     continue;
                 }
 
-                // Return the verified temporary chunk.
+                // This replica passed both size and checksum verification.
                 return temporaryChunk;
 
             } catch (IOException | RuntimeException exception) {
 
-                // This replica could not be retrieved.
+                // This replica could not be retrieved or processed.
                 failedNodes.add(nodeId);
 
-                Files.deleteIfExists(temporaryChunk);
+                // Preserve the original failure if cleanup also fails.
+                if (temporaryChunk != null) {
+                    deleteTemporaryChunk(temporaryChunk, exception);
+                }
+
+                replicaFailures.add(exception);
+
+                // Continue trying the remaining available replicas.
             }
         }
 
+        // No replica provided valid data.
         if (integrityFailure) {
-            throw new ObjectIntegrityException(
-                    objectId,
-                    "No valid copy could be verified for chunk "
-                            + chunkNumber
-                            + ". Attempted nodes: "
-                            + failedNodes
-            );
+
+            ObjectIntegrityException exception =
+                    new ObjectIntegrityException(
+                            objectId,
+                            "No valid copy could be verified for chunk "
+                                    + chunkNumber
+                                    + ". Attempted nodes: "
+                                    + failedNodes
+                    );
+
+            // Preserve the individual replica failures for diagnostics.
+            replicaFailures.forEach(exception::addSuppressed);
+
+            throw exception;
         }
 
-        throw new ObjectUnavailableException(
-                objectId,
-                "Could not retrieve chunk "
-                        + chunkNumber
-                        + " from nodes: "
-                        + failedNodes
-        );
+        ObjectUnavailableException exception =
+                new ObjectUnavailableException(
+                        objectId,
+                        "Could not retrieve chunk "
+                                + chunkNumber
+                                + " from nodes: "
+                                + failedNodes
+                );
+
+        replicaFailures.forEach(exception::addSuppressed);
+
+        throw exception;
+    }
+
+    // Attempts to delete a failed replica's temporary file.
+// A cleanup failure must not replace the original replica failure.
+    private void deleteTemporaryChunk(
+            Path temporaryChunk,
+            Throwable originalFailure
+    ) {
+
+        try {
+
+            Files.deleteIfExists(temporaryChunk);
+
+        } catch (IOException cleanupException) {
+
+            // Preserve the original failure and attach cleanup information.
+            originalFailure.addSuppressed(cleanupException);
+        }
     }
 
     private MessageDigest createSha256Digest() {

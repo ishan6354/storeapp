@@ -1,5 +1,6 @@
 package com.stranger.storagenode.api;
 
+import com.stranger.storagenode.exception.InvalidChunkException;
 import com.stranger.storagenode.storage.NodeStorageService;
 import com.stranger.storagenode.storage.StoredChunk;
 
@@ -31,8 +32,13 @@ public class StorageNodeController {
             @RequestParam("file") MultipartFile file
     ) throws IOException {
 
+
+
+        // Reject empty chunks with HTTP 400 Bad Request.
         if (file.isEmpty()) {
-            throw new IllegalArgumentException("Chunk cannot be empty.");
+            throw new InvalidChunkException(
+                    "Chunk cannot be empty."
+            );
         }
 
         // Pass the uploaded stream directly to the storage service.
