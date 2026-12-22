@@ -14,3 +14,7 @@ databaseChangeLog:
   - include:
       file: changes/004-create-users-and-object-ownership.sql
       relativeToChangelogFile: true
+
+  - include:
+      file: changes/005-create-shared-links.sql
+      relativeToChangelogFile: true

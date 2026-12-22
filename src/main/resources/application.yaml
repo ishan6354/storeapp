@@ -19,6 +19,10 @@ server:
 
 
 storeapp:
+
+  tinylink:
+    short-code-length: 10
+
   node:
     # Shared secret used to authenticate coordinator-to-node requests.
     shared-token: ${STOREAPP_NODE_TOKEN}

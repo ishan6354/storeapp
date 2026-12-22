@@ -148,6 +148,23 @@ public class NodeStorageService {
                         }
                     }
 
+                    /*
+                     * Reject empty chunks at the storage-service level.
+                     *
+                     * The controller already validates multipart uploads,
+                     * but other internal callers could invoke this service
+                     * directly.
+                     *
+                     * Throwing here also triggers the existing finally block,
+                     * which removes the temporary file.
+                     */
+                    if (sizeBytes == 0) {
+
+                        throw new InvalidChunkException(
+                                "Chunk cannot be empty."
+                        );
+                    }
+
                     StoredChunk incomingChunk = new StoredChunk(
                             sizeBytes,
                             HexFormat.of().formatHex(digest.digest())

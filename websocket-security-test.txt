@@ -1,1 +1,0 @@
-StoreApp multipart ownership test by User A.
