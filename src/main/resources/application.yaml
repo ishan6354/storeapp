@@ -80,6 +80,7 @@ storeapp:
 
   cache:
     object-metadata-ttl-seconds: 30
+    shared-link-ttl-seconds: 5
 
   verification:
     batch-size: 50

@@ -7,8 +7,6 @@ import com.stranger.application.domain.StoredObject;
 import com.stranger.application.service.ObjectService;
 import com.stranger.application.service.records.ObjectDownload;
 
-// Sharing-link information.
-import com.stranger.application.tinylink.domain.SharedLink;
 import com.stranger.application.tinylink.service.SharedLinkService;
 
 import lombok.RequiredArgsConstructor;
@@ -27,6 +25,7 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.io.IOException;
+import java.util.UUID;
 
 
 /**
@@ -113,8 +112,8 @@ public class PublicSharedLinkController {
          * - Whether the link has been revoked.
          * - Whether the link has expired.
          */
-        SharedLink sharedLink =
-                sharedLinkService.getUsableLink(shortCode);
+        // Resolve the short code through Redis/PostgreSQL.
+        UUID objectId = sharedLinkService.getUsableObjectId(shortCode);
 
 
         /*
@@ -125,9 +124,8 @@ public class PublicSharedLinkController {
          * ObjectService now checks that the object remains ACTIVE
          * and performs the usual storage and integrity checks.
          */
-        ObjectDownload download = objectService.downloadShared(
-                sharedLink.getObjectId()
-        );
+        // Download the object using its resolved ID.
+        ObjectDownload download = objectService.downloadShared(objectId);
 
 
         // Extract the object's metadata.

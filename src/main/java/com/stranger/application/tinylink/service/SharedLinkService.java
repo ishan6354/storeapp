@@ -8,6 +8,8 @@ import com.stranger.application.exception.ObjectStateConflictException;
 import com.stranger.application.exception.SharedLinkNotFoundException;
 import com.stranger.application.repository.StoredObjectRepository;
 
+import com.stranger.application.tinylink.cache.SharedLinkCacheEntry;
+import com.stranger.application.tinylink.cache.SharedLinkCacheService;
 import com.stranger.application.tinylink.domain.SharedLink;
 import com.stranger.application.tinylink.repository.SharedLinkRepository;
 
@@ -66,6 +68,9 @@ public class SharedLinkService {
      * Base62 codes, but we still handle them explicitly.
      */
     private static final int MAX_CODE_GENERATION_ATTEMPTS = 5;
+
+
+    private final SharedLinkCacheService sharedLinkCacheService;
 
 
     /**
@@ -345,65 +350,112 @@ public class SharedLinkService {
          * save() merges the entity if it is detached from the
          * persistence context.
          */
+        // Persist the revocation in PostgreSQL first.
         sharedLinkRepository.save(sharedLink);
+
+// Remove the cached mapping so it cannot be reused.
+        sharedLinkCacheService.evict(sharedLink.getShortCode());
     }
 
     // ============================================================
     // 4. RESOLVE PUBLIC SHARING LINK
     // ============================================================
 
+
     /**
-     * Finds and validates a public sharing link using its short code.
+     * Resolves a public sharing code into its associated object ID.
      *
-     * HTTP endpoint:
-     *
-     * GET /s/{shortCode}
+     * Resolution uses Redis first and PostgreSQL as the source of truth.
      *
      * PROCESS:
      *
-     * 1. Find the sharing link using its short code.
-     * 2. Check whether the link has been revoked.
-     * 3. Check whether the link has expired.
-     * 4. Return the link only when it is usable.
-     *
-     * The actual object download is handled separately by ObjectService.
+     * 1. Check Redis for the short code.
+     * 2. If found, validate its expiration.
+     * 3. If missing, retrieve the sharing link from PostgreSQL.
+     * 4. Validate revocation and expiration.
+     * 5. Cache valid links.
+     * 6. Return the associated object ID.
      *
      * @param shortCode public sharing code
-     * @return usable sharing-link entity
-     * @throws SharedLinkNotFoundException if the link cannot be used
+     * @return ID of the object being shared
      */
-    public SharedLink getUsableLink(String shortCode) {
+    public UUID getUsableObjectId(String shortCode) {
 
-        // A missing or blank short code cannot identify a valid link.
+        // Reject missing or blank short codes.
         if (shortCode == null || shortCode.isBlank()) {
 
             throw new SharedLinkNotFoundException();
         }
 
+        // Capture the current time once for consistent validation.
+        Instant now = Instant.now();
+
         /*
-         * STEP 1: FIND THE LINK.
+         * STEP 1: CHECK REDIS.
          *
-         * The repository resolves the short code into its
-         * corresponding database record.
+         * Redis returns an Optional:
+         *
+         * Present = cache hit.
+         * Empty = cache miss or Redis unavailable.
+         */
+        var cachedEntry = sharedLinkCacheService.get(shortCode);
+
+        if (cachedEntry.isPresent()) {
+
+            SharedLinkCacheEntry entry = cachedEntry.get();
+
+            // A cached link must never outlive its expiration time.
+            if (!entry.isUsableAt(now)) {
+
+                // Remove the expired entry.
+                sharedLinkCacheService.evict(shortCode);
+
+                throw new SharedLinkNotFoundException();
+            }
+
+            // Cache hit: no PostgreSQL lookup is necessary.
+            return entry.objectId();
+        }
+
+        /*
+         * STEP 2: CACHE MISS.
+         *
+         * Query PostgreSQL because it is the source of truth.
          */
         SharedLink sharedLink = sharedLinkRepository
                 .findByShortCode(shortCode)
                 .orElseThrow(SharedLinkNotFoundException::new);
 
         /*
-         * STEP 2: VALIDATE THE LINK.
+         * STEP 3: VALIDATE THE DATABASE RECORD.
          *
-         * isUsableAt() checks both:
+         * This checks:
          *
          * - revokedAt must be null.
-         * - expiresAt must either be null or in the future.
+         * - expiresAt must be null or in the future.
          */
-        if (!sharedLink.isUsableAt(Instant.now())) {
+        if (!sharedLink.isUsableAt(now)) {
+
+            // Do not retain an unusable entry in Redis.
+            sharedLinkCacheService.evict(shortCode);
 
             throw new SharedLinkNotFoundException();
         }
 
-        // Only a valid, non-expired and non-revoked link reaches here.
-        return sharedLink;
+        /*
+         * STEP 4: POPULATE REDIS.
+         *
+         * Cache only the information required for public resolution.
+         */
+        sharedLinkCacheService.put(
+                shortCode,
+                new SharedLinkCacheEntry(
+                        sharedLink.getObjectId(),
+                        sharedLink.getExpiresAt()
+                )
+        );
+
+        // Return the object ID to the download controller.
+        return sharedLink.getObjectId();
     }
 }
