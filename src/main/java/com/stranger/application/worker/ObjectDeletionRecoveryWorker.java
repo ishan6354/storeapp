@@ -223,7 +223,7 @@ public class ObjectDeletionRecoveryWorker {
                  * the lease, the normal deletion workflow handles
                  * that conflict.
                  */
-                objectService.delete(objectId);
+                objectService.deleteForRecovery(objectId);
 
 
                 log.info(

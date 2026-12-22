@@ -81,4 +81,39 @@ public interface StoredObjectRepository
     List<UUID> findExpiredDeletionCandidates(
             @Param("batchSize") int batchSize
     );
+
+    // Find an object only if it belongs to the specified user.
+    Optional<StoredObject> findByIdAndOwnerId(
+            UUID objectId,
+            UUID ownerId
+    );
+
+    // Find an ACTIVE object belonging to a particular user.
+    Optional<StoredObject> findByIdAndOwnerIdAndStatus(
+            UUID objectId,
+            UUID ownerId,
+            ObjectStatus status
+    );
+
+    // Retrieve only objects belonging to a particular user.
+// Pagination prevents loading every object into memory.
+    Page<StoredObject> findAllByOwnerIdAndStatus(
+            UUID ownerId,
+            ObjectStatus status,
+            Pageable pageable
+    );
+
+    // Acquire a database write lock while checking ownership.
+// Used when a user requests object deletion.
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("""
+    SELECT o
+    FROM StoredObject o
+    WHERE o.id = :objectId
+      AND o.ownerId = :ownerId
+    """)
+    Optional<StoredObject> findForDeletionByIdAndOwnerId(
+            @Param("objectId") UUID objectId,
+            @Param("ownerId") UUID ownerId
+    );
 }

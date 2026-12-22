@@ -68,7 +68,8 @@ public class UploadSessionService {
     public UploadSession initializeUpload(
             String originalFilename,
             String contentType,
-            long totalSizeBytes
+            long totalSizeBytes,
+            UUID ownerId
     ) {
 
         // Validate the uploaded file's total size.
@@ -103,7 +104,8 @@ public class UploadSessionService {
         StoredObject object = new StoredObject(
                 filename,
                 contentType,
-                totalSizeBytes
+                totalSizeBytes,
+                ownerId
         );
 
         // Persist the object before creating its upload session.

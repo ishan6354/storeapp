@@ -47,6 +47,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Supplier;
 
 
 /**
@@ -218,7 +219,7 @@ public class ObjectService {
      * @throws IOException if the file cannot be stored or read
      * @throws InvalidUploadException if the uploaded file is empty
      */
-    public StoredObject upload(MultipartFile file) throws IOException {
+    public StoredObject upload(MultipartFile file,UUID ownerId) throws IOException {
 
         /*
          * STEP 1: Validate the uploaded file.
@@ -250,7 +251,8 @@ public class ObjectService {
                 new StoredObject(
                         filename,
                         file.getContentType(),
-                        file.getSize()
+                        file.getSize(),
+                        ownerId
                 )
         );
 
@@ -368,7 +370,7 @@ public class ObjectService {
      *         currently be reconstructed
      * @throws ObjectIntegrityException if local checksum verification fails
      */
-    public ObjectDownload download(UUID objectId) throws IOException {
+    public ObjectDownload download(UUID objectId,UUID ownerId) throws IOException {
 
         /*
          * Only ACTIVE objects can be downloaded.
@@ -377,7 +379,11 @@ public class ObjectService {
          * are not treated as downloadable objects.
          */
         StoredObject object = objectRepository
-                .findByIdAndStatus(objectId, ObjectStatus.ACTIVE)
+                .findByIdAndOwnerIdAndStatus(
+                        objectId,
+                        ownerId,
+                        ObjectStatus.ACTIVE
+                )
                 .orElseThrow(() -> new ObjectNotFoundException(objectId));
 
 
@@ -546,7 +552,11 @@ public class ObjectService {
      * @return paginated ACTIVE object records
      * @throws InvalidRequestException if pagination parameters are invalid
      */
-    public Page<StoredObject> listActiveObjects(int page, int size) {
+    public Page<StoredObject> listActiveObjects(
+            UUID ownerId,
+            int page,
+            int size
+    ){
 
         // Reject negative page numbers.
         if (page < 0) {
@@ -580,7 +590,9 @@ public class ObjectService {
 
 
         // Retrieve only ACTIVE objects belonging to the requested page.
-        return objectRepository.findAllByStatus(
+        // Return only ACTIVE objects owned by the authenticated user.
+        return objectRepository.findAllByOwnerIdAndStatus(
+                ownerId,
                 ObjectStatus.ACTIVE,
                 pageable
         );
@@ -591,77 +603,63 @@ public class ObjectService {
     // 5. DELETE OBJECT
     // ============================================================
 
-    /**
-     * Deletes an object and coordinates physical and database cleanup.
-     *
-     * The deletion workflow depends on the object's storage mode.
-     *
-     *
-     * LOCAL:
-     * Removes the complete file from local object storage.
-     *
-     * DISTRIBUTED:
-     * Removes physical chunks from the configured storage nodes.
-     *
-     *
-     * DELETION WORKFLOW
-     *
-     * 1. Retrieve the object.
-     * 2. Acquire exclusive deletion ownership.
-     * 3. Start the deletion heartbeat.
-     * 4. Remove cached metadata.
-     * 5. Delete physical data.
-     * 6. Verify that the deletion lease is still owned.
-     * 7. Remove PostgreSQL metadata.
-     * 8. Evict cached metadata again.
-     * 9. Release the deletion lease.
-     * 10. Record metrics.
-     *
-     *
-     * CONCURRENCY SAFETY
-     *
-     * The deletion lease prevents multiple coordinators from
-     * independently completing deletion of the same object.
-     *
-     * The heartbeat renews ownership during long-running operations.
-     *
-     *
-     * FAILURE HANDLING
-     *
-     * If physical deletion fails, the database object remains
-     * available for the deletion-recovery worker.
-     *
-     * The lease is released in a finally block.
-     *
-     * @param objectId unique identifier of the object
-     * @throws IOException if physical deletion fails
-     * @throws ObjectNotFoundException if the object does not exist
-     * @throws ObjectStateConflictException if deletion ownership
-     *         cannot be acquired or deletion cannot be completed
-     */
-    public void delete(UUID objectId) throws IOException {
+
+    // ============================================================
+// 5. DELETE OBJECT
+// ============================================================
+
+    // Normal deletion requested by an authenticated user.
+// The user must own the object being deleted.
+    public void delete(
+            UUID objectId,
+            UUID ownerId
+    ) throws IOException {
+
+        deleteWithLookup(
+                objectId,
+                () -> objectRepository
+                        .findByIdAndOwnerId(objectId, ownerId)
+                        .orElseThrow(() -> new ObjectNotFoundException(objectId))
+        );
+    }
+
+
+    // Internal deletion used only by the recovery worker.
+// It can retrieve objects belonging to any user.
+    public void deleteForRecovery(UUID objectId) throws IOException {
+
+        deleteWithLookup(
+                objectId,
+                () -> objectRepository
+                        .findById(objectId)
+                        .orElseThrow(() -> new ObjectNotFoundException(objectId))
+        );
+    }
+
+
+    // Shared deletion implementation.
+// Both normal deletion and recovery use this same method.
+    private void deleteWithLookup(
+            UUID objectId,
+            Supplier<StoredObject> objectLookup
+    ) throws IOException {
 
         // Measure the entire deletion operation.
         long deletionStartedAtNanos = System.nanoTime();
 
-
         try {
 
-            // STEP 1: Retrieve the object's metadata and storage mode.
-            StoredObject object = objectRepository
-                    .findById(objectId)
-                    .orElseThrow(() -> new ObjectNotFoundException(objectId));
-
+            // Retrieve the object using the lookup supplied by the caller.
+            StoredObject object = objectLookup.get();
 
             /*
-             * STEP 2: Attempt to acquire exclusive deletion ownership.
+             * STEP 1: Attempt to acquire exclusive deletion ownership.
              *
              * The coordinator returns a lease token only when
              * this operation successfully acquires the lease.
              */
             Optional<UUID> leaseTokenResult =
                     deletionCoordinatorService.beginDeletion(objectId);
-
 
             // Another coordinator or storage operation may be active.
             if (leaseTokenResult.isEmpty()) {
@@ -672,40 +670,29 @@ public class ObjectService {
                 );
             }
 
-
             UUID leaseToken = leaseTokenResult.get();
-
 
             try {
 
                 /*
-                 * STEP 3: Start the lease heartbeat.
+                 * STEP 2: Start the lease heartbeat.
                  *
-                 * try-with-resources ensures that scheduled renewal
-                 * stops when the deletion operation finishes.
+                 * try-with-resources ensures scheduled renewal
+                 * stops when deletion finishes.
                  */
                 try (DeletionLeaseHeartbeatService.Lease heartbeat =
                              deletionHeartbeatService.start(objectId, leaseToken)) {
 
-
-                    // STEP 4: Remove potentially stale cached metadata.
+                    // STEP 3: Remove potentially stale cached metadata.
                     metadataCacheService.evict(objectId);
 
-
-                    // STEP 5: Remove physical data according to storage mode.
+                    // STEP 4: Remove physical data according to storage mode.
                     if (object.getStorageMode() == StorageMode.LOCAL) {
 
-                        // Delete the complete local file.
                         storageService.delete(objectId);
 
                     } else if (object.getStorageMode() == StorageMode.DISTRIBUTED) {
 
-                        /*
-                         * Delete the object from every configured storage node.
-                         *
-                         * The distributed deletion service attempts cleanup
-                         * independently on all configured nodes.
-                         */
                         distributedObjectDeletionService
                                 .deleteObjectFromAllNodes(objectId);
 
@@ -716,29 +703,21 @@ public class ObjectService {
                         );
                     }
 
-
                     /*
-                     * STEP 6: Verify that this coordinator still owns
+                     * STEP 5: Verify that this coordinator still owns
                      * the deletion lease.
-                     *
-                     * Do not permanently delete PostgreSQL metadata
-                     * if lease renewal has failed.
                      */
                     heartbeat.assertOwned();
 
-
                     /*
-                     * STEP 7: Remove the object's PostgreSQL metadata.
-                     *
-                     * The coordinator verifies the lease token again
-                     * before deleting the database record.
+                     * STEP 6: Remove PostgreSQL metadata.
+                     * The coordinator verifies the lease token again.
                      */
                     boolean completed =
                             deletionCoordinatorService.completeDeletion(
                                     objectId,
                                     leaseToken
                             );
-
 
                     if (!completed) {
 
@@ -747,20 +726,15 @@ public class ObjectService {
                         );
                     }
 
-
-                    // STEP 8: Remove any cached metadata remaining for the object.
+                    // STEP 7: Remove any remaining cached metadata.
                     metadataCacheService.evict(objectId);
                 }
 
             } finally {
 
                 /*
-                 * STEP 9: Release deletion ownership.
-                 *
+                 * STEP 8: Release deletion ownership.
                  * This executes even when physical deletion fails.
-                 *
-                 * If completeDeletion() already removed the object,
-                 * releaseDeletion() can simply return false.
                  */
                 deletionCoordinatorService.releaseDeletion(
                         objectId,
@@ -768,10 +742,8 @@ public class ObjectService {
                 );
             }
 
-
             // Record success only after the deletion lifecycle completes.
             storeAppMetrics.recordDeletionSuccess();
-
 
         } catch (IOException | RuntimeException exception) {
 
@@ -782,11 +754,7 @@ public class ObjectService {
 
         } finally {
 
-            /*
-             * Record elapsed time regardless of success or failure.
-             *
-             * System.nanoTime() is suitable for measuring elapsed duration.
-             */
+            // Record elapsed time regardless of success or failure.
             storeAppMetrics.recordDeletionDuration(
                     System.nanoTime() - deletionStartedAtNanos
             );
@@ -821,40 +789,42 @@ public class ObjectService {
      * @throws ObjectNotFoundException if the object does not exist
      *         or is not ACTIVE
      */
-    public ObjectMetadataCacheEntry getCachedMetadata(UUID objectId) {
+    public ObjectMetadataCacheEntry getCachedMetadata(
+            UUID objectId,
+            UUID ownerId
+    ){
 
-        // STEP 1: Check Redis for existing metadata.
+        // STEP 1: Check whether Redis has cached metadata.
         Optional<ObjectMetadataCacheEntry> cachedMetadata =
                 metadataCacheService.get(objectId);
 
+// STEP 2: Return cached metadata only when the owner matches.
+        if (cachedMetadata.isPresent()
+                && ownerId.equals(cachedMetadata.get().ownerId())) {
 
-        if (cachedMetadata.isPresent()) {
-
-            // Cache hit: avoid another PostgreSQL query.
             return cachedMetadata.get();
         }
 
-
         /*
-         * STEP 2: Cache miss.
+         * STEP 3: Cache miss or owner mismatch.
          *
-         * PostgreSQL is the authoritative source of metadata.
-         *
-         * Only ACTIVE objects are returned.
+         * PostgreSQL remains the source of truth.
+         * Retrieve the object using both its ID and owner ID.
          */
         StoredObject object = objectRepository
-                .findByIdAndStatus(objectId, ObjectStatus.ACTIVE)
+                .findByIdAndOwnerIdAndStatus(
+                        objectId,
+                        ownerId,
+                        ObjectStatus.ACTIVE
+                )
                 .orElseThrow(() -> new ObjectNotFoundException(objectId));
 
-
-        // STEP 3: Convert the entity into the cache representation.
+// STEP 4: Build an owner-aware cache entry.
         ObjectMetadataCacheEntry cacheEntry =
                 ObjectMetadataCacheEntry.from(object);
 
-
-        // STEP 4: Populate Redis for subsequent requests.
+// STEP 5: Update Redis for subsequent requests.
         metadataCacheService.put(cacheEntry);
-
 
         return cacheEntry;
     }
@@ -882,11 +852,18 @@ public class ObjectService {
      *         or is not ACTIVE
      * @throws ObjectStateConflictException if the object uses LOCAL storage
      */
-    public ObjectAvailabilityAssessment getAvailability(UUID objectId) {
+    public ObjectAvailabilityAssessment getAvailability(
+            UUID objectId,
+            UUID ownerId
+    ) {
 
         // Retrieve only objects that are currently ACTIVE.
         StoredObject object = objectRepository
-                .findByIdAndStatus(objectId, ObjectStatus.ACTIVE)
+                .findByIdAndOwnerIdAndStatus(
+                        objectId,
+                        ownerId,
+                        ObjectStatus.ACTIVE
+                )
                 .orElseThrow(() -> new ObjectNotFoundException(objectId));
 
 

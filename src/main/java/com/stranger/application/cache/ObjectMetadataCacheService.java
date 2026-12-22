@@ -74,6 +74,7 @@ public class ObjectMetadataCacheService {
             // Convert the cached string values back into typed Java values.
             return Optional.of(new ObjectMetadataCacheEntry(
                     UUID.fromString(fields.get("id")),
+                    parseOwnerId(fields.get("ownerId")),
                     fields.get("originalFilename"),
                     emptyToNull(fields.get("contentType")),
                     Long.parseLong(fields.get("sizeBytes")),
@@ -122,6 +123,11 @@ public class ObjectMetadataCacheService {
             Map<String, String> fields = new HashMap<>();
 
             fields.put("id", entry.id().toString());
+
+            fields.put(
+                    "ownerId",
+                    entry.ownerId() == null ? "" : entry.ownerId().toString()
+            );
 
             fields.put(
                     "originalFilename",
@@ -199,6 +205,17 @@ public class ObjectMetadataCacheService {
                     exception
             );
         }
+    }
+
+    // Convert a cached owner UUID into its Java representation.
+// Older cache entries may not contain ownerId.
+    private UUID parseOwnerId(String value) {
+
+        if (value == null || value.isBlank()) {
+            return null;
+        }
+
+        return UUID.fromString(value);
     }
 
 

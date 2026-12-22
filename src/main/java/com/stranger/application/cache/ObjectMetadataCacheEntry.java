@@ -15,6 +15,8 @@ public record ObjectMetadataCacheEntry(
 
         UUID id,
 
+        UUID ownerId,
+
         String originalFilename,
 
         String contentType,
@@ -38,6 +40,7 @@ public record ObjectMetadataCacheEntry(
 
         return new ObjectMetadataCacheEntry(
                 object.getId(),
+                object.getOwnerId(),
                 object.getOriginalFilename(),
                 object.getContentType(),
                 object.getSizeBytes(),

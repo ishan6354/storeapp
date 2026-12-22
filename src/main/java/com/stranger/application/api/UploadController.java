@@ -10,6 +10,7 @@ import com.stranger.application.api.dto.response.UploadSessionResponse;
 import com.stranger.application.api.dto.response.UploadStatusResponse;
 
 // Domain objects returned by our services.
+import com.stranger.application.authentication.security.StoreAppUserPrincipal;
 import com.stranger.application.domain.UploadPart;
 import com.stranger.application.domain.UploadSession;
 
@@ -28,6 +29,7 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -110,14 +112,16 @@ public class UploadController {
      */
     @PostMapping(consumes = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<UploadSessionResponse> initializeUpload(
-            @RequestBody InitializeUploadRequest request
+            @RequestBody InitializeUploadRequest request,
+            @AuthenticationPrincipal StoreAppUserPrincipal principal
     ) {
 
         // Create the object metadata and initialize its upload session.
         UploadSession session = sessionService.initializeUpload(
                 request.originalFilename(),
                 request.contentType(),
-                request.totalSizeBytes()
+                request.totalSizeBytes(),
+                principal.userId()
         );
 
         // A newly created session does not contain any uploaded parts.

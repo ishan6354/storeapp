@@ -6,6 +6,7 @@ import com.stranger.application.api.dto.response.ObjectPageResponse;
 import com.stranger.application.api.dto.response.ObjectResponse;
 
 // Represents metadata retrieved through the Redis cache.
+import com.stranger.application.authentication.security.StoreAppUserPrincipal;
 import com.stranger.application.cache.ObjectMetadataCacheEntry;
 
 // JPA entity representing a stored object.
@@ -31,6 +32,7 @@ import org.springframework.http.InvalidMediaTypeException;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -89,6 +91,8 @@ public class ObjectController {
     private final ObjectService objectService;
 
 
+
+
     // ============================================================
     // 1. UPLOAD OBJECT
     // ============================================================
@@ -119,11 +123,13 @@ public class ObjectController {
      */
     @PostMapping(consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     public ResponseEntity<ObjectResponse> upload(
-            @RequestParam("file") MultipartFile file
+            @RequestParam("file") MultipartFile file,
+            @AuthenticationPrincipal StoreAppUserPrincipal principal
     ) throws IOException {
 
         // Delegate the upload and storage operation to ObjectService.
-        StoredObject object = objectService.upload(file);
+        StoredObject object = objectService.upload(file,principal.userId()
+        );
 
 
         /*
@@ -174,7 +180,8 @@ public class ObjectController {
      */
     @GetMapping("/{objectId}")
     public ResponseEntity<Resource> download(
-            @PathVariable UUID objectId
+            @PathVariable UUID objectId,
+            @AuthenticationPrincipal StoreAppUserPrincipal principal
     ) throws IOException {
 
         /*
@@ -183,7 +190,10 @@ public class ObjectController {
          * ObjectService handles the actual storage-mode-specific
          * download process.
          */
-        ObjectDownload download = objectService.download(objectId);
+        ObjectDownload download = objectService.download(
+                objectId,
+                principal.userId()
+        );
 
 
         // Extract the object's metadata separately from its file contents.
@@ -259,8 +269,9 @@ public class ObjectController {
      */
     @GetMapping("/{objectId}/metadata")
     public ResponseEntity<ObjectResponse> getObjectMetadata(
-            @PathVariable UUID objectId
-    ) {
+            @PathVariable UUID objectId,
+            @AuthenticationPrincipal StoreAppUserPrincipal principal
+    ){
 
         /*
          * Retrieve metadata through the Redis-backed cache.
@@ -268,7 +279,10 @@ public class ObjectController {
          * ObjectService handles cache lookup and database fallback.
          */
         ObjectMetadataCacheEntry metadata =
-                objectService.getCachedMetadata(objectId);
+                objectService.getCachedMetadata(
+                        objectId,
+                        principal.userId()
+                );
 
 
         // Convert the cache entry into the standard API response.
@@ -308,11 +322,12 @@ public class ObjectController {
      */
     @DeleteMapping("/{objectId}")
     public ResponseEntity<Void> delete(
-            @PathVariable UUID objectId
+            @PathVariable UUID objectId,
+            @AuthenticationPrincipal StoreAppUserPrincipal principal
     ) throws IOException {
 
         // Delegate the complete deletion workflow to ObjectService.
-        objectService.delete(objectId);
+        objectService.delete(objectId, principal.userId());
 
 
         // Return HTTP 204 without a response body.
@@ -341,12 +356,16 @@ public class ObjectController {
      */
     @GetMapping("/{objectId}/availability")
     public ResponseEntity<ObjectAvailabilityResponse> getObjectAvailability(
-            @PathVariable UUID objectId
+            @PathVariable UUID objectId,
+            @AuthenticationPrincipal StoreAppUserPrincipal principal
     ) {
 
         // Ask ObjectService to calculate the object's availability.
         ObjectAvailabilityAssessment assessment =
-                objectService.getAvailability(objectId);
+                objectService.getAvailability(
+                        objectId,
+                        principal.userId()
+                );
 
 
         // Convert the internal assessment into an API response DTO.
@@ -387,7 +406,9 @@ public class ObjectController {
 
             @RequestParam(defaultValue = "0") int page,
 
-            @RequestParam(defaultValue = "20") int size
+            @RequestParam(defaultValue = "20") int size,
+
+            @AuthenticationPrincipal StoreAppUserPrincipal principal
 
     ) {
 
@@ -397,7 +418,11 @@ public class ObjectController {
          * The service handles the database query and pagination.
          */
         Page<StoredObject> objects =
-                objectService.listActiveObjects(page, size);
+                objectService.listActiveObjects(
+                        principal.userId(),
+                        page,
+                        size
+                );
 
 
         // Convert Spring's Page into the API response DTO.
