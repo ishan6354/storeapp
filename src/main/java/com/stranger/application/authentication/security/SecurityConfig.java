@@ -56,6 +56,19 @@ public class SecurityConfig {
                         // Browser CORS preflight requests must reach the CORS handler.
                         .requestMatchers(HttpMethod.OPTIONS, "/**").permitAll()
 
+
+                        /*
+                         * Public TinyLink downloads.
+                         *
+                         * Possession of a valid sharing code provides
+                         * access, so a login is not required.
+                         *
+                         * Only GET requests are permitted publicly.
+                         */
+                        .requestMatchers(HttpMethod.GET, "/s/**").permitAll()
+
+
+
                         // Users must be able to register, log in, and obtain a CSRF token.
                         .requestMatchers(
                                 "/api/auth/register",

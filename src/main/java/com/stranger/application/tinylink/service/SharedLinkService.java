@@ -5,6 +5,7 @@ import com.stranger.application.exception.InvalidRequestException;
 import com.stranger.application.exception.ObjectNotFoundException;
 import com.stranger.application.exception.ObjectStateConflictException;
 
+import com.stranger.application.exception.SharedLinkNotFoundException;
 import com.stranger.application.repository.StoredObjectRepository;
 
 import com.stranger.application.tinylink.domain.SharedLink;
@@ -345,5 +346,64 @@ public class SharedLinkService {
          * persistence context.
          */
         sharedLinkRepository.save(sharedLink);
+    }
+
+    // ============================================================
+    // 4. RESOLVE PUBLIC SHARING LINK
+    // ============================================================
+
+    /**
+     * Finds and validates a public sharing link using its short code.
+     *
+     * HTTP endpoint:
+     *
+     * GET /s/{shortCode}
+     *
+     * PROCESS:
+     *
+     * 1. Find the sharing link using its short code.
+     * 2. Check whether the link has been revoked.
+     * 3. Check whether the link has expired.
+     * 4. Return the link only when it is usable.
+     *
+     * The actual object download is handled separately by ObjectService.
+     *
+     * @param shortCode public sharing code
+     * @return usable sharing-link entity
+     * @throws SharedLinkNotFoundException if the link cannot be used
+     */
+    public SharedLink getUsableLink(String shortCode) {
+
+        // A missing or blank short code cannot identify a valid link.
+        if (shortCode == null || shortCode.isBlank()) {
+
+            throw new SharedLinkNotFoundException();
+        }
+
+        /*
+         * STEP 1: FIND THE LINK.
+         *
+         * The repository resolves the short code into its
+         * corresponding database record.
+         */
+        SharedLink sharedLink = sharedLinkRepository
+                .findByShortCode(shortCode)
+                .orElseThrow(SharedLinkNotFoundException::new);
+
+        /*
+         * STEP 2: VALIDATE THE LINK.
+         *
+         * isUsableAt() checks both:
+         *
+         * - revokedAt must be null.
+         * - expiresAt must either be null or in the future.
+         */
+        if (!sharedLink.isUsableAt(Instant.now())) {
+
+            throw new SharedLinkNotFoundException();
+        }
+
+        // Only a valid, non-expired and non-revoked link reaches here.
+        return sharedLink;
     }
 }

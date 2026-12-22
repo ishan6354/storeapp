@@ -4,18 +4,7 @@ package com.stranger.application.api;
 import com.stranger.application.api.dto.response.ApiErrorResponse;
 
 // Application-specific exceptions.
-import com.stranger.application.exception.ChunkMissingOnNodeException;
-import com.stranger.application.exception.InsufficientHealthyNodesException;
-import com.stranger.application.exception.InsufficientReplicasException;
-import com.stranger.application.exception.InvalidRequestException;
-import com.stranger.application.exception.InvalidUploadException;
-import com.stranger.application.exception.ObjectDeletedOnStorageNodeException;
-import com.stranger.application.exception.ObjectIntegrityException;
-import com.stranger.application.exception.ObjectNotFoundException;
-import com.stranger.application.exception.ObjectStateConflictException;
-import com.stranger.application.exception.ObjectUnavailableException;
-import com.stranger.application.exception.UploadSessionExpiredException;
-import com.stranger.application.exception.UploadSessionNotFoundException;
+import com.stranger.application.exception.*;
 
 // Provides information about the incoming HTTP request.
 import jakarta.servlet.http.HttpServletRequest;
@@ -577,6 +566,31 @@ public class GlobalExceptionHandler {
         );
     }
 
+    // ============================================================
+    // SHARED LINK NOT FOUND OR UNAVAILABLE
+    // ============================================================
+
+    /**
+     * Handles public sharing links that cannot be used.
+     *
+     * HTTP 404 NOT FOUND
+     *
+     * The same response is returned for nonexistent, expired
+     * and revoked links.
+     */
+    @ExceptionHandler(SharedLinkNotFoundException.class)
+    public ResponseEntity<ApiErrorResponse> handleSharedLinkNotFound(
+            SharedLinkNotFoundException exception,
+            HttpServletRequest request
+    ) {
+
+        return buildResponse(
+                HttpStatus.NOT_FOUND,
+                exception.getMessage(),
+                request
+        );
+    }
+
 
     // ============================================================
     // SHARED ERROR RESPONSE BUILDER
@@ -625,4 +639,5 @@ public class GlobalExceptionHandler {
                 .status(status)
                 .body(response);
     }
+
 }

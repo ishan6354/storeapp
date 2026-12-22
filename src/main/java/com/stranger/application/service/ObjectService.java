@@ -331,52 +331,26 @@ public class ObjectService {
         }
     }
 
-
     // ============================================================
     // 2. DOWNLOAD OBJECT
     // ============================================================
 
     /**
-     * Downloads an ACTIVE object.
+     * Downloads an object belonging to the authenticated user.
      *
-     * The method supports both storage modes.
+     * The user must own the object.
      *
-     *
-     * LOCAL DOWNLOAD
-     *
-     * 1. Retrieve the object's database metadata.
-     * 2. Calculate the checksum of the local file.
-     * 3. Compare it with the stored SHA-256 checksum.
-     * 4. Return the file as a Resource.
-     *
-     *
-     * DISTRIBUTED DOWNLOAD
-     *
-     * 1. Retrieve the object's availability assessment.
-     * 2. Reject the download if no usable reconstruction is possible.
-     * 3. Delegate chunk retrieval to DistributedObjectDownloadService.
-     *
-     *
-     * Both paths return an ObjectDownload containing:
-     *
-     * - Object metadata.
-     * - Downloadable Resource.
-     *
-     * @param objectId unique identifier of the object
-     * @return object metadata and downloadable resource
-     * @throws IOException if file access or download fails
-     * @throws ObjectNotFoundException if the object is not ACTIVE
-     * @throws ObjectUnavailableException if distributed data cannot
-     *         currently be reconstructed
-     * @throws ObjectIntegrityException if local checksum verification fails
+     * This is used by the normal authenticated download endpoint.
      */
-    public ObjectDownload download(UUID objectId,UUID ownerId) throws IOException {
+    public ObjectDownload download(
+            UUID objectId,
+            UUID ownerId
+    ) throws IOException {
 
         /*
-         * Only ACTIVE objects can be downloaded.
+         * Find an ACTIVE object belonging to the authenticated user.
          *
-         * Objects that are uploading, failed or being deleted
-         * are not treated as downloadable objects.
+         * An object belonging to another user will not be returned.
          */
         StoredObject object = objectRepository
                 .findByIdAndOwnerIdAndStatus(
@@ -385,6 +359,80 @@ public class ObjectService {
                         ObjectStatus.ACTIVE
                 )
                 .orElseThrow(() -> new ObjectNotFoundException(objectId));
+
+        // Both normal and shared downloads use the same download pipeline.
+        return downloadStoredObject(object);
+    }
+
+
+    /**
+     * Downloads an object through an authorized public sharing link.
+     *
+     * IMPORTANT:
+     *
+     * This method does not validate the sharing link itself.
+     *
+     * SharedLinkService performs that authorization before calling
+     * this method.
+     *
+     * Here we only verify that the associated object still exists
+     * and is ACTIVE.
+     *
+     * @param objectId ID of the object associated with the valid link
+     * @return metadata and downloadable resource
+     */
+    public ObjectDownload downloadShared(
+            UUID objectId
+    ) throws IOException {
+
+        /*
+         * Find the object without checking its owner.
+         *
+         * Access is permitted because the caller has already
+         * passed the sharing-link authorization check.
+         *
+         * The object must still be ACTIVE.
+         */
+        StoredObject object = objectRepository
+                .findByIdAndStatus(
+                        objectId,
+                        ObjectStatus.ACTIVE
+                )
+                .orElseThrow(() -> new ObjectNotFoundException(objectId));
+
+        // Reuse the exact same physical download implementation.
+        return downloadStoredObject(object);
+    }
+
+
+    /**
+     * Performs the actual object download.
+     *
+     * Both authenticated downloads and public shared downloads
+     * reach this method after authorization.
+     *
+     * LOCAL STORAGE:
+     *
+     * 1. Retrieve the expected checksum.
+     * 2. Calculate the actual file checksum.
+     * 3. Compare both checksums.
+     * 4. Load the file as a Resource.
+     *
+     * DISTRIBUTED STORAGE:
+     *
+     * 1. Assess object availability.
+     * 2. Reject unavailable or unreconstructable objects.
+     * 3. Reconstruct the object through distributedDownloadService.
+     *
+     * @param object ACTIVE object metadata
+     * @return object metadata and downloadable resource
+     */
+    private ObjectDownload downloadStoredObject(
+            StoredObject object
+    ) throws IOException {
+
+        // Get the object's ID from its metadata.
+        UUID objectId = object.getId();
 
 
         // ========================================================
@@ -396,26 +444,24 @@ public class ObjectService {
             /*
              * Check whether every required chunk has a usable
              * physical replica.
-             *
-             * This is an availability check, not an actual download.
              */
             ObjectAvailabilityAssessment assessment =
-                    chunkAvailabilityService.assessObject(object.getId());
+                    chunkAvailabilityService.assessObject(objectId);
 
 
             /*
              * Reject downloads when the object cannot currently
              * be reconstructed.
              *
-             * DEGRADED objects are still downloadable because
-             * they have at least one usable copy of every chunk.
+             * DEGRADED objects remain downloadable if every chunk
+             * still has at least one usable copy.
              */
             if (assessment.status() == ObjectAvailabilityStatus.CONFIRMED_LOSS
                     || assessment.status() == ObjectAvailabilityStatus.TEMPORARILY_UNAVAILABLE
                     || assessment.status() == ObjectAvailabilityStatus.NO_VERIFIED_COPY) {
 
                 throw new ObjectUnavailableException(
-                        object.getId(),
+                        objectId,
                         "Object cannot currently be reconstructed. Availability status: "
                                 + assessment.status()
                 );
@@ -433,24 +479,16 @@ public class ObjectService {
         // LOCAL DOWNLOAD
         // ========================================================
 
-        /*
-         * Retrieve the checksum stored in PostgreSQL.
-         *
-         * This checksum represents the original uploaded file.
-         */
+        // Retrieve the checksum stored in PostgreSQL.
         String expectedChecksum = object.getChecksumSha256();
 
 
-        /*
-         * Calculate the checksum of the actual local file.
-         *
-         * This detects modifications or corruption after upload.
-         */
+        // Calculate the checksum of the actual local file.
         String actualChecksum = storageService.calculateChecksum(objectId);
 
 
         /*
-         * Compare the checksums.
+         * Compare both checksums.
          *
          * MessageDigest.isEqual() performs a comparison suitable
          * for cryptographic digest values.
