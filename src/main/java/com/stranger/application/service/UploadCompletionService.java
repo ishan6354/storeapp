@@ -195,7 +195,10 @@ public class UploadCompletionService {
      * @throws ObjectNotFoundException if the associated object does not exist
      * @throws ObjectStateConflictException if the upload cannot be completed
      */
-    public UploadCompletionResult complete(UUID uploadId) throws IOException {
+    public UploadCompletionResult complete(
+            UUID uploadId,
+            UUID ownerId
+    ) throws IOException {
 
         /*
          * STEP 1: Acquire completion ownership.
@@ -206,8 +209,13 @@ public class UploadCompletionService {
          * - Another operation currently owns completion.
          * - The upload has already completed.
          */
+        // Verify ownership before acquiring completion or returning
+        // an already-completed object.
         CompletionStartResult startResult =
-                sessionService.beginOrGetCompletion(uploadId);
+                sessionService.beginOrGetCompletion(
+                        uploadId,
+                        ownerId
+                );
 
 
         /*
@@ -247,7 +255,9 @@ public class UploadCompletionService {
              * This record contains information such as the original
              * filename, expected file size and current lifecycle status.
              */
-            StoredObject object = objectRepository.findById(objectId)
+            // Retrieve the object only if it belongs to the authenticated user.
+            StoredObject object = objectRepository
+                    .findByIdAndOwnerId(objectId, ownerId)
                     .orElseThrow(
                             () -> new ObjectNotFoundException(objectId)
                     );

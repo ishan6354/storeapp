@@ -44,15 +44,22 @@ public class UploadStatusService {
     private final StorageNodeProperties nodeProperties;
 
     @Transactional(readOnly = true)
-    public UploadStatusResponse getStatus(UUID uploadId) {
+    public UploadStatusResponse getStatus(
+            UUID uploadId,
+            UUID ownerId
+    ) {
 
         // Retrieve the upload session.
-        UploadSession session = sessionService.getUploadSession(uploadId);
+        // Retrieve the session only when its associated object belongs to this user.
+        UploadSession session =
+                sessionService.getOwnedUploadSession(uploadId, ownerId);
 
         UUID objectId = session.getObjectId();
 
         // Retrieve the original object metadata.
-        StoredObject object = objectRepository.findById(objectId)
+        // Retrieve object metadata only when the authenticated user owns it.
+        StoredObject object = objectRepository
+                .findByIdAndOwnerId(objectId, ownerId)
                 .orElseThrow(
                         () -> new ObjectNotFoundException(objectId)
                 );

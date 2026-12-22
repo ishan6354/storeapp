@@ -34,3 +34,5 @@ build/
 /data/
 **/test/
 /test
+# Local environment secrets
+.env

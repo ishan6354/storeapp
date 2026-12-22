@@ -146,7 +146,10 @@ public class UploadSessionService {
 
     // Retrieve a session while acquiring a shared lock for part uploading.
     @Transactional
-    public UploadSession getActiveSessionForPartUpload(UUID uploadId) {
+    public UploadSession getActiveSessionForPartUpload(
+            UUID uploadId,
+            UUID ownerId
+    ){
 
         // The lock remains held until the calling UploadPartService
         // transaction completes.
@@ -154,6 +157,9 @@ public class UploadSessionService {
                 .orElseThrow(
                         () -> new UploadSessionNotFoundException(uploadId)
                 );
+
+        // Verify ownership while the upload session lock is held.
+        requireOwnedObject(session, ownerId);
 
         if (session.getStatus() != UploadStatus.IN_PROGRESS) {
             throw new ObjectStateConflictException(
@@ -171,7 +177,10 @@ public class UploadSessionService {
 
     // Acquire completion ownership or return an already completed object.
     @Transactional
-    public CompletionStartResult beginOrGetCompletion(UUID uploadId) {
+    public CompletionStartResult beginOrGetCompletion(
+            UUID uploadId,
+            UUID ownerId
+    ) {
 
         // Acquire an exclusive lock on the upload session.
         // This serializes concurrent completion and abort requests.
@@ -181,23 +190,24 @@ public class UploadSessionService {
                         () -> new UploadSessionNotFoundException(uploadId)
                 );
 
+        // Verify ownership before allowing completion or returning
+// an already completed object.
+        StoredObject ownedObject = requireOwnedObject(session, ownerId);
+
+        // If completion already succeeded, return the existing object.
         // If completion already succeeded, return the existing object.
         if (session.getStatus() == UploadStatus.COMPLETED) {
 
-            StoredObject completedObject = objectRepository
-                    .findByIdAndStatus(
-                            session.getObjectId(),
-                            ObjectStatus.ACTIVE
-                    )
-                    .orElseThrow(
-                            () -> new IllegalStateException(
-                                    "Completed upload has no ACTIVE object."
-                            )
-                    );
+            // A completed session must have an ACTIVE object.
+            if (ownedObject.getStatus() != ObjectStatus.ACTIVE) {
+                throw new IllegalStateException(
+                        "Completed upload has no ACTIVE object."
+                );
+            }
 
             return new CompletionStartResult(
                     session,
-                    Optional.of(completedObject)
+                    Optional.of(ownedObject)
             );
         }
 
@@ -383,10 +393,34 @@ public class UploadSessionService {
     }
 
 
-    // Retrieve the part numbers successfully recorded for an upload.
-    public List<Integer> getUploadedPartNumbers(UUID uploadId) {
+    // Retrieve an upload session only when its associated object
+// belongs to the specified user.
+    @Transactional(readOnly = true)
+    public UploadSession getOwnedUploadSession(
+            UUID uploadId,
+            UUID ownerId
+    ) {
 
-        getUploadSession(uploadId);
+        UploadSession session = sessionRepository.findById(uploadId)
+                .orElseThrow(
+                        () -> new UploadSessionNotFoundException(uploadId)
+                );
+
+        requireOwnedObject(session, ownerId);
+
+        return session;
+    }
+
+
+    // Retrieve the part numbers successfully recorded for an upload.
+
+    public List<Integer> getUploadedPartNumbers(
+            UUID uploadId,
+            UUID ownerId
+    ) {
+
+        // Verify ownership before retrieving uploaded-part information.
+        getOwnedUploadSession(uploadId, ownerId);
 
         return partRepository
                 .findAllById_UploadIdOrderById_PartNumberAsc(uploadId)
@@ -398,7 +432,7 @@ public class UploadSessionService {
 
     // Prepare an upload session and its object for abort.
     @Transactional
-    public void prepareAbort(UUID uploadId) {
+    public void prepareAbort(UUID uploadId, UUID ownerId){
 
         // Acquire an exclusive lock so no part upload or completion
         // operation can modify this session simultaneously.
@@ -407,6 +441,9 @@ public class UploadSessionService {
                 .orElseThrow(
                         () -> new UploadSessionNotFoundException(uploadId)
                 );
+
+        // Verify ownership before changing the session or object.
+        StoredObject object = requireOwnedObject(session, ownerId);
 
         UploadStatus currentStatus = session.getStatus();
 
@@ -424,13 +461,6 @@ public class UploadSessionService {
                     "Cannot abort an upload while completion is in progress."
             );
         }
-
-        // Retrieve the object associated with this upload.
-        StoredObject object = objectRepository
-                .findById(session.getObjectId())
-                .orElseThrow(
-                        () -> new ObjectNotFoundException(session.getObjectId())
-                );
 
         // An already aborted or expired session can still require cleanup.
         // Therefore, we don't return early for these states.
@@ -591,5 +621,21 @@ public class UploadSessionService {
                 partRepository.deleteById(partId);
             }
         }
+    }
+    // Retrieves the object associated with a session only if the
+// authenticated user owns it.
+//
+// Returning UploadSessionNotFoundException for an ownership mismatch
+// prevents users from discovering other users' upload sessions.
+    private StoredObject requireOwnedObject(
+            UploadSession session,
+            UUID ownerId
+    ) {
+
+        return objectRepository
+                .findByIdAndOwnerId(session.getObjectId(), ownerId)
+                .orElseThrow(
+                        () -> new UploadSessionNotFoundException(session.getId())
+                );
     }
 }

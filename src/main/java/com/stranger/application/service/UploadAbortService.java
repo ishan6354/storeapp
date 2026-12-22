@@ -25,11 +25,12 @@ public class UploadAbortService {
     }
 
 
-    public void abort(UUID uploadId) throws IOException {
+    public void abort(UUID uploadId, UUID ownerId) throws IOException {
 
         // 1. Mark the session ABORTED and its object FAILED.
         // This transaction completes before physical cleanup begins.
-        sessionService.prepareAbort(uploadId);
+        // Verify ownership before changing the upload session.
+        sessionService.prepareAbort(uploadId, ownerId);
 
         // 2. Remove all temporary chunk files.
         partStorageService.deleteUpload(uploadId);

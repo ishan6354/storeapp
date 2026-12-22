@@ -44,6 +44,7 @@ services:
       NODE_ID: storage-node-1
       STORAGE_ROOT: /storage
       SERVER_PORT: 8080
+      STOREAPP_NODE_TOKEN: ${STOREAPP_NODE_TOKEN:?STOREAPP_NODE_TOKEN must be set}
     ports:
       - "8081:8080"
     volumes:
@@ -59,6 +60,7 @@ services:
       NODE_ID: storage-node-2
       STORAGE_ROOT: /storage
       SERVER_PORT: 8080
+      STOREAPP_NODE_TOKEN: ${STOREAPP_NODE_TOKEN:?STOREAPP_NODE_TOKEN must be set}
     ports:
       - "8082:8080"
     volumes:
@@ -74,6 +76,7 @@ services:
       NODE_ID: storage-node-3
       STORAGE_ROOT: /storage
       SERVER_PORT: 8080
+      STOREAPP_NODE_TOKEN: ${STOREAPP_NODE_TOKEN:?STOREAPP_NODE_TOKEN must be set}
     ports:
       - "8083:8080"
     volumes:

@@ -16,6 +16,7 @@ import com.stranger.application.exception.ChunkMissingOnNodeException;
 // on a storage node.
 import com.stranger.application.exception.ObjectDeletedOnStorageNodeException;
 
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.Resource;
 import org.springframework.http.ContentDisposition;
 import org.springframework.http.HttpEntity;
@@ -25,6 +26,7 @@ import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.util.LinkedMultiValueMap;
 import org.springframework.util.MultiValueMap;
+import org.springframework.util.StringUtils;
 import org.springframework.web.client.RestClient;
 
 import java.io.IOException;
@@ -122,34 +124,45 @@ public class StorageNodeClient {
      *
      * @param builder Spring-managed RestClient builder
      */
-    public StorageNodeClient(RestClient.Builder builder) {
+    private static final String NODE_AUTH_HEADER =
+            "X-StoreApp-Node-Token";
 
-        // STEP 1: Configure the underlying Java HTTP client.
-        //
-        // A connection attempt must complete within five seconds.
+
+    public StorageNodeClient(
+            RestClient.Builder builder,
+            @Value("${storeapp.node.shared-token}") String sharedToken
+    ) {
+
+        // Require a configured secret before the coordinator starts.
+        if (!StringUtils.hasText(sharedToken)) {
+            throw new IllegalStateException(
+                    "Storage-node shared token must be configured."
+            );
+        }
+
+        // Configure the underlying Java HTTP client.
         HttpClient httpClient = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(5))
                 .build();
 
-
-        // STEP 2: Connect the Java HTTP client to Spring's request factory.
-        //
-        // The request factory controls how RestClient sends HTTP requests.
+        // Configure Spring's HTTP request factory.
         JdkClientHttpRequestFactory requestFactory =
                 new JdkClientHttpRequestFactory(httpClient);
 
-
-        // STEP 3: Configure the maximum response-reading time.
-        //
-        // Two minutes allows larger chunk transfers to complete.
+        // Allow up to two minutes for larger chunk transfers.
         requestFactory.setReadTimeout(Duration.ofMinutes(2));
 
-
-        // STEP 4: Build the reusable RestClient.
-        //
-        // All methods in this class use this same configured client.
+        /*
+         * Build one reusable client.
+         *
+         * defaultHeader ensures that every request made through this
+         * StorageNodeClient automatically includes the authentication token.
+         *
+         * This includes health checks, uploads, downloads and deletions.
+         */
         this.restClient = builder
                 .requestFactory(requestFactory)
+                .defaultHeader(NODE_AUTH_HEADER, sharedToken)
                 .build();
     }
 

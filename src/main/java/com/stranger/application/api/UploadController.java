@@ -162,7 +162,8 @@ public class UploadController {
             @RequestHeader(
                     value = "X-Checksum-SHA256",
                     required = false
-            ) String expectedChecksum
+            ) String expectedChecksum,
+            @AuthenticationPrincipal StoreAppUserPrincipal principal
     ) throws IOException {
 
         // Let the service validate and store the uploaded part.
@@ -170,7 +171,8 @@ public class UploadController {
                 uploadId,
                 partNumber,
                 file,
-                expectedChecksum
+                expectedChecksum,
+                principal.userId()
         );
 
         // Convert the stored part into the response returned to the client.
@@ -191,15 +193,23 @@ public class UploadController {
      */
     @GetMapping("/{uploadId}")
     public ResponseEntity<UploadSessionResponse> getUploadStatus(
-            @PathVariable UUID uploadId
+            @PathVariable UUID uploadId,
+            @AuthenticationPrincipal StoreAppUserPrincipal principal
     ) {
 
         // Retrieve the upload session.
-        UploadSession session = sessionService.getUploadSession(uploadId);
+        UploadSession session =
+                sessionService.getOwnedUploadSession(
+                        uploadId,
+                        principal.userId()
+                );
 
         // Retrieve the part numbers successfully uploaded so far.
         List<Integer> uploadedPartNumbers =
-                sessionService.getUploadedPartNumbers(uploadId);
+                sessionService.getUploadedPartNumbers(
+                        uploadId,
+                        principal.userId()
+                );
 
         // Combine session information and upload progress into one response.
         UploadSessionResponse response = UploadSessionResponse.from(
@@ -224,12 +234,16 @@ public class UploadController {
      */
     @PostMapping("/{uploadId}/complete")
     public ResponseEntity<ObjectResponse> completeUpload(
-            @PathVariable UUID uploadId
+            @PathVariable UUID uploadId,
+            @AuthenticationPrincipal StoreAppUserPrincipal principal
     ) throws IOException {
 
         // Complete the upload or retrieve its previously completed object.
         UploadCompletionResult result =
-                completionService.complete(uploadId);
+                completionService.complete(
+                        uploadId,
+                        principal.userId()
+                );
 
         // Convert the completed object into its API response.
         ObjectResponse response = ObjectResponse.from(result.object());
@@ -269,11 +283,12 @@ public class UploadController {
      */
     @DeleteMapping("/{uploadId}")
     public ResponseEntity<Void> abortUpload(
-            @PathVariable UUID uploadId
+            @PathVariable UUID uploadId,
+            @AuthenticationPrincipal StoreAppUserPrincipal principal
     ) throws IOException {
 
         // Delegate cancellation and temporary-file cleanup to the service.
-        abortService.abort(uploadId);
+        abortService.abort(uploadId, principal.userId());
 
         // HTTP 204 indicates successful deletion with no response body.
         return ResponseEntity.noContent().build();
@@ -291,12 +306,16 @@ public class UploadController {
      */
     @GetMapping("/{uploadId}/status")
     public ResponseEntity<UploadStatusResponse> getUploadProgressStatus(
-            @PathVariable UUID uploadId
+            @PathVariable UUID uploadId,
+            @AuthenticationPrincipal StoreAppUserPrincipal principal
     ) {
 
         // Ask the status service to construct the latest progress information.
         UploadStatusResponse response =
-                uploadStatusService.getStatus(uploadId);
+                uploadStatusService.getStatus(
+                        uploadId,
+                        principal.userId()
+                );
 
         return ResponseEntity.ok(response);
     }

@@ -48,7 +48,8 @@ public class UploadPartService {
             UUID uploadId,
             int partNumber,
             MultipartFile file,
-            String expectedChecksum
+            String expectedChecksum,
+            UUID ownerId
     ) throws IOException {
 
         // 1. Validate the uploaded file.
@@ -58,9 +59,13 @@ public class UploadPartService {
             );
         }
 
-        // 2. Retrieve and validate the upload session.
+        // Retrieve the session while checking that the authenticated
+        // user owns the associated object.
         UploadSession session =
-                sessionService.getActiveSessionForPartUpload(uploadId);
+                sessionService.getActiveSessionForPartUpload(
+                        uploadId,
+                        ownerId
+                );
 
         // 3. Validate the part number.
         if (partNumber < 1 || partNumber > session.getTotalParts()) {

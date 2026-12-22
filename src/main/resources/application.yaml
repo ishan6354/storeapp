@@ -19,6 +19,9 @@ server:
 
 
 storeapp:
+  node:
+    # Shared secret used to authenticate coordinator-to-node requests.
+    shared-token: ${STOREAPP_NODE_TOKEN}
 
   excess-replica-cleanup:
     interval-ms: 60000
@@ -79,6 +82,8 @@ storeapp:
     interval-ms: 300000
     lease-minutes: 30
     renewal-interval-seconds: 60
+
+
 spring:
   session:
     # Expire sessions after 30 minutes of inactivity.
@@ -91,10 +96,12 @@ spring:
 
         # Save session changes when the request is completed.
         flush-mode: on-save
+
   servlet:
     multipart:
       max-file-size: 100MB
       max-request-size: 100MB
+
   datasource:
     url: jdbc:postgresql://localhost:5433/storeapp
     username: ishan
@@ -133,4 +140,3 @@ management:
     tags:
       # Attach the application name to exported metrics.
       application: storeapp
-

@@ -15,6 +15,9 @@ storeapp:
   node:
     id: ${NODE_ID:storage-node-local}
 
+    # Shared authentication secret supplied by the coordinator.
+    shared-token: ${STOREAPP_NODE_TOKEN}
+
   storage:
     root: ${STORAGE_ROOT:./data}
 
