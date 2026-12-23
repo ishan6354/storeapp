@@ -90,6 +90,14 @@ storeapp:
 
 
 spring:
+  task:
+    scheduling:
+      # Give scheduled jobs dedicated worker capacity.
+      thread-name-prefix: "storeapp-scheduler-"
+
+      # Nine scheduled jobs plus one spare thread.
+      pool:
+        size: 10
   session:
     # Expire sessions after 30 minutes of inactivity.
     timeout: 30m

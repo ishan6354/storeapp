@@ -261,4 +261,43 @@ public class SharedLinkController {
         // Return HTTP 200 with the resulting list.
         return ResponseEntity.ok(responses);
     }
+
+    // ============================================================
+    // 3. REVOKE SHARING LINK
+    // ============================================================
+
+    /**
+     * Revokes an existing sharing link.
+     *
+     * HTTP:
+     *
+     * DELETE /api/objects/{objectId}/share-links/{linkId}
+     *
+     * Returns HTTP 204 when revocation succeeds.
+     */
+    @DeleteMapping("/{linkId}")
+    public ResponseEntity<Void> revokeLink(
+
+            @PathVariable UUID objectId,
+
+            @PathVariable UUID linkId,
+
+            @AuthenticationPrincipal
+            StoreAppUserPrincipal principal
+
+    ) {
+
+        // Obtain the owner ID from the authenticated user.
+        UUID ownerId = principal.userId();
+
+        // Delegate ownership verification and revocation to the service.
+        sharedLinkService.revokeLink(
+                objectId,
+                linkId,
+                ownerId
+        );
+
+        // No response body is necessary after successful revocation.
+        return ResponseEntity.noContent().build();
+    }
 }

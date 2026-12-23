@@ -26,6 +26,11 @@ public class ObjectChunk {
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt;
 
+    // Last time a repair worker examined this logical chunk.
+    // This is separate from createdAt, which must never change.
+    @Column(name = "last_repair_checked_at")
+    private Instant lastRepairCheckedAt;
+
     public ObjectChunk(
             UUID objectId,
             int chunkNumber,

@@ -288,73 +288,82 @@ public class SharedLinkService {
     // ============================================================
 
     /**
-     * Revokes a sharing link created by the authenticated user.
+     * Revokes a sharing link using its ID and owner ID.
      *
-     * HTTP endpoint:
-     *
-     * DELETE /api/share-links/{linkId}
-     *
-     * PROCESS:
-     *
-     * 1. Find the link using its ID and creator ID.
-     * 2. If it does not exist or belongs to another user,
-     *    return a not-found error.
-     * 3. Mark the link as revoked.
-     * 4. Save the updated entity.
-     *
-     * Revocation is idempotent.
-     * Calling this method again on an already-revoked link
-     * does not change its original revokedAt timestamp.
-     *
-     * @param linkId ID of the sharing link
-     * @param ownerId ID of the authenticated user
+     * This method is retained for compatibility with existing callers.
      */
     public void revokeLink(
             UUID linkId,
             UUID ownerId
     ) {
 
-        // Validate the identifiers supplied by the caller.
         if (linkId == null || ownerId == null) {
-
             throw new InvalidRequestException(
                     "Link ID and owner ID are required."
             );
         }
 
-        /*
-         * Find the link only if it was created by this user.
-         *
-         * This prevents one user from revoking another user's link.
-         *
-         * We intentionally return the same not-found error when
-         * the link belongs to someone else.
-         */
         SharedLink sharedLink = sharedLinkRepository
                 .findByIdAndCreatedBy(linkId, ownerId)
-                .orElseThrow(() ->
-                        new ObjectNotFoundException(linkId)
-                );
+                .orElseThrow(SharedLinkNotFoundException::new);
 
-        /*
-         * Mark the link as revoked.
-         *
-         * SharedLink.revoke() preserves the original revocation
-         * timestamp if the link has already been revoked.
-         */
+        revokeAndEvict(sharedLink);
+    }
+
+
+    /**
+     * Revokes a sharing link belonging to a particular object.
+     *
+     * Verifies:
+     * 1. Link ID.
+     * 2. Object ID.
+     * 3. Authenticated owner's ID.
+     *
+     * This prevents a link belonging to another object or user
+     * from being revoked through a different URL.
+     */
+    public void revokeLink(
+            UUID objectId,
+            UUID linkId,
+            UUID ownerId
+    ) {
+
+        if (objectId == null || linkId == null || ownerId == null) {
+            throw new InvalidRequestException(
+                    "Object ID, link ID and owner ID are required."
+            );
+        }
+
+        SharedLink sharedLink = sharedLinkRepository
+                .findByIdAndObjectIdAndCreatedBy(
+                        linkId,
+                        objectId,
+                        ownerId
+                )
+                .orElseThrow(SharedLinkNotFoundException::new);
+
+        revokeAndEvict(sharedLink);
+    }
+
+
+    /**
+     * Performs the actual revocation.
+     *
+     * The entity preserves the original revokedAt timestamp
+     * when a link is revoked more than once.
+     */
+    private void revokeAndEvict(SharedLink sharedLink) {
+
+        // Mark the link as revoked.
         sharedLink.revoke();
 
-        /*
-         * Persist the updated entity.
-         *
-         * save() merges the entity if it is detached from the
-         * persistence context.
-         */
-        // Persist the revocation in PostgreSQL first.
+        // Save the updated state in PostgreSQL.
         sharedLinkRepository.save(sharedLink);
 
-// Remove the cached mapping so it cannot be reused.
-        sharedLinkCacheService.evict(sharedLink.getShortCode());
+        // Remove the cached mapping from Redis.
+        sharedLinkCacheService.evict(
+                sharedLink.getShortCode()
+        );
     }
 
     // ============================================================

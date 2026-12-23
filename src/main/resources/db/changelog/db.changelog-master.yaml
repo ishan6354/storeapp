@@ -22,3 +22,7 @@ databaseChangeLog:
   - include:
       file: changes/006-create-ai-jobs.sql
       relativeToChangelogFile: true
+
+  - include:
+      file: changes/007-add-repair-check-timestamp.sql
+      relativeToChangelogFile: true

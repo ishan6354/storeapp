@@ -25,8 +25,12 @@ public class AuthenticationManagerConfig {
         // Uses BCrypt to compare submitted passwords with stored hashes.
         authenticationProvider.setPasswordEncoder(passwordEncoder);
 
-        // Creates an AuthenticationManager that delegates authentication
-        // requests to our DAO authentication provider.
-        return new ProviderManager(authenticationProvider);
+        ProviderManager providerManager =
+                new ProviderManager(authenticationProvider);
+
+        // Ensure sensitive credentials are erased after successful authentication.
+        providerManager.setEraseCredentialsAfterAuthentication(true);
+
+        return providerManager;
     }
 }

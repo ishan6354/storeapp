@@ -251,6 +251,27 @@ public class ReplicaRepairWorker {
 
             try {
 
+
+                // Record this examination before evaluating availability.
+                // Even temporarily unavailable chunks must not monopolize
+                // the first repair batch on every scheduled execution.
+                int updatedRows = chunkRepository.markRepairChecked(
+                        chunk.getObjectId(),
+                        chunk.getChunkNumber()
+                );
+
+                // The logical chunk may have been deleted after the query ran.
+                if (updatedRows == 0) {
+                    log.debug(
+                            "Skipping repair for object {} chunk {}. "
+                                    + "The logical chunk no longer exists.",
+                            chunk.getObjectId(),
+                            chunk.getChunkNumber()
+                    );
+
+                    continue;
+                }
+
                 /*
                  * Check whether the chunk currently has a usable
                  * source replica.

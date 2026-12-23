@@ -31,4 +31,10 @@ public interface SharedLinkRepository
             UUID objectId,
             UUID createdBy
     );
+
+    Optional<SharedLink> findByIdAndObjectIdAndCreatedBy(
+            UUID id,
+            UUID objectId,
+            UUID createdBy
+    );
 }

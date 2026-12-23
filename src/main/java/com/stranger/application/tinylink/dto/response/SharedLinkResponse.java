@@ -6,13 +6,10 @@ import java.time.Instant;
 import java.util.UUID;
 
 /**
- * API response returned after creating or retrieving
- * information about a TinyLink sharing link.
+ * API response returned when creating or listing TinyLink
+ * sharing links.
  *
  * We return this DTO instead of exposing the JPA entity.
- *
- * This keeps the API response independent of the database
- * implementation.
  */
 public record SharedLinkResponse(
 
@@ -31,7 +28,10 @@ public record SharedLinkResponse(
         // Null when the link has no automatic expiration.
         Instant expiresAt,
 
-        // Relative URL that can be used to access the shared object.
+        // Null when the owner has not revoked the link.
+        Instant revokedAt,
+
+        // Relative URL used to access the shared object.
         String shareUrl
 
 ) {
@@ -39,27 +39,21 @@ public record SharedLinkResponse(
     /**
      * Converts a SharedLink entity into an API response.
      *
-     * Keeping this conversion here avoids repeating the same
-     * entity-to-response mapping inside controllers.
-     *
      * @param sharedLink persisted sharing-link entity
      * @return API response representation
      */
     public static SharedLinkResponse from(SharedLink sharedLink) {
 
         return new SharedLinkResponse(
-
                 sharedLink.getId(),
-
                 sharedLink.getObjectId(),
-
                 sharedLink.getShortCode(),
-
                 sharedLink.getCreatedAt(),
-
                 sharedLink.getExpiresAt(),
 
-                // The public endpoint will use this short code.
+                // Expose the revocation timestamp to the owner.
+                sharedLink.getRevokedAt(),
+
                 "/s/" + sharedLink.getShortCode()
         );
     }
