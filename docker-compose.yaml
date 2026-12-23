@@ -97,8 +97,14 @@ services:
       # Mount Prometheus configuration as read-only.
       - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
 
+      # Mount the dedicated scraping password as read-only.
+      - ./.secrets/prometheus-password:/etc/prometheus/prometheus-password:ro
+
     command:
       - "--config.file=/etc/prometheus/prometheus.yml"
+
+    extra_hosts:
+      host.docker.internal: "host-gateway"
 
     networks:
       - default
@@ -118,23 +124,6 @@ services:
 
     depends_on:
       - prometheus
-
-    networks:
-      - default
-  vlm:
-    build:
-      context: ./ai/vision-language-model
-    container_name: storeapp-vlm
-    restart: unless-stopped
-
-    environment:
-      MODEL_PATH: /models/paligemma
-
-    volumes:
-      - ${VLM_MODEL_PATH:?Set VLM_MODEL_PATH}:/models/paligemma:ro
-
-    ports:
-      - "127.0.0.1:8000:8000"
 
     networks:
       - default

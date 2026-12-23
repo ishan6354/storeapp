@@ -2,6 +2,7 @@ package com.stranger.application.authentication.security;
 
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.annotation.Order;
 import org.springframework.http.HttpMethod;
 
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
@@ -19,6 +20,7 @@ import jakarta.servlet.http.HttpServletResponse;
 public class SecurityConfig {
 
     @Bean
+    @Order(2)
     public SecurityFilterChain securityFilterChain(
             HttpSecurity http,
             SecurityContextRepository securityContextRepository,
@@ -82,9 +84,6 @@ public class SecurityConfig {
                                 "/actuator/health/**",
                                 "/actuator/info"
                         ).permitAll()
-
-                        // Protect Prometheus metrics from unauthenticated access.
-                        .requestMatchers("/actuator/prometheus").hasRole("ADMIN")
 
                         // Everything else requires an authenticated session.
                         .anyRequest().authenticated()

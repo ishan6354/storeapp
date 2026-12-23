@@ -38,3 +38,6 @@ build/
 .env
 # Downloaded AI model weights and artifacts
 /models/
+
+# Local monitoring secrets
+.secrets/

@@ -4,6 +4,12 @@
 
 scrape_configs:
   - job_name: "storeapp-coordinator"
+
     metrics_path: "/actuator/prometheus"
+
+    basic_auth:
+      username: "storeapp-prometheus"
+      password_file: "/etc/prometheus/prometheus-password"
+
     static_configs:
       - targets: ["host.docker.internal:8080"]
