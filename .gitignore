@@ -36,3 +36,5 @@ build/
 /test
 # Local environment secrets
 .env
+# Downloaded AI model weights and artifacts
+/models/

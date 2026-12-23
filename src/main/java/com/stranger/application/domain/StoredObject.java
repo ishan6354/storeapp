@@ -54,11 +54,31 @@ public class StoredObject {
     private Instant deletionLeaseUntil;
 
 
+
     public StoredObject(
             String originalFilename,
             String contentType,
             long sizeBytes,
             UUID ownerId
+    ) {
+        // Ordinary object uploads use local storage.
+        this(
+                originalFilename,
+                contentType,
+                sizeBytes,
+                ownerId,
+                StorageMode.LOCAL
+        );
+    }
+
+
+    // Create an object with an explicitly selected storage mode.
+    public StoredObject(
+            String originalFilename,
+            String contentType,
+            long sizeBytes,
+            UUID ownerId,
+            StorageMode storageMode
     ) {
         this.id = UUID.randomUUID();
         this.originalFilename = originalFilename;
@@ -71,6 +91,13 @@ public class StoredObject {
                 "Object owner cannot be null"
         );
 
+        // Reject an unspecified storage mode.
+        this.storageMode = java.util.Objects.requireNonNull(
+                storageMode,
+                "Object storage mode cannot be null"
+        );
+
+        // Every new object starts in the UPLOADING state.
         this.status = ObjectStatus.UPLOADING;
     }
 

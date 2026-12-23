@@ -2,7 +2,6 @@ package com.stranger.application.service;
 
 import com.stranger.application.domain.UploadSession;
 import com.stranger.application.domain.UploadStatus;
-import com.stranger.application.repository.StoredObjectRepository;
 import com.stranger.application.repository.UploadPartRepository;
 import com.stranger.application.repository.UploadSessionRepository;
 import com.stranger.application.storage.PartStorageService;
@@ -25,21 +24,17 @@ public class UploadCleanupService {
 
     private final UploadSessionRepository sessionRepository;
     private final UploadPartRepository partRepository;
-    private final StoredObjectRepository objectRepository;
-
     private final PartStorageService partStorageService;
 
 
     public UploadCleanupService(
             UploadSessionRepository sessionRepository,
             UploadPartRepository partRepository,
-            StoredObjectRepository objectRepository,
             PartStorageService partStorageService
     ) {
 
         this.sessionRepository = sessionRepository;
         this.partRepository = partRepository;
-        this.objectRepository = objectRepository;
         this.partStorageService = partStorageService;
     }
 
@@ -106,10 +101,6 @@ public class UploadCleanupService {
 
         // Remove individual chunk metadata.
         partRepository.deleteAllById_UploadId(uploadId);
-
-        // Delete the failed object.
-        // Its upload session is removed through ON DELETE CASCADE.
-        objectRepository.deleteById(session.getObjectId());
 
         return true;
     }

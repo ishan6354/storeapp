@@ -18,14 +18,22 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 
 // Spring MVC exception handling.
+import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.web.HttpMediaTypeNotAcceptableException;
+import org.springframework.web.HttpMediaTypeNotSupportedException;
+import org.springframework.web.HttpRequestMethodNotSupportedException;
+import org.springframework.web.bind.MethodArgumentNotValidException;
+import org.springframework.web.bind.MissingServletRequestParameterException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.multipart.MaxUploadSizeExceededException;
 import org.springframework.web.multipart.support.MissingServletRequestPartException;
+import org.springframework.web.servlet.resource.NoResourceFoundException;
 
 import java.io.IOException;
 import java.time.Instant;
+import java.util.stream.Collectors;
 
 
 /**
@@ -611,6 +619,217 @@ public class GlobalExceptionHandler {
         return buildResponse(
                 HttpStatus.NOT_FOUND,
                 exception.getMessage(),
+                request
+        );
+    }
+
+
+
+    // ============================================================
+// INVALID REQUEST BODY
+// ============================================================
+
+    /**
+     * Handles malformed JSON or request bodies that cannot be
+     * converted into the expected Java object.
+     *
+     * HTTP 400 BAD REQUEST
+     *
+     * Examples:
+     *
+     * - Invalid JSON syntax.
+     * - A request body containing incompatible data types.
+     * - A missing or unreadable required request body.
+     */
+    @ExceptionHandler(HttpMessageNotReadableException.class)
+    public ResponseEntity<ApiErrorResponse> handleUnreadableRequestBody(
+            HttpMessageNotReadableException exception,
+            HttpServletRequest request
+    ) {
+
+        return buildResponse(
+                HttpStatus.BAD_REQUEST,
+                "Request body is missing or contains invalid data.",
+                request
+        );
+    }
+
+
+// ============================================================
+// REQUEST BODY VALIDATION FAILURE
+// ============================================================
+
+    /**
+     * Handles validation failures produced by @Valid.
+     *
+     * HTTP 400 BAD REQUEST
+     *
+     * Examples:
+     *
+     * - Missing registration email.
+     * - Blank password.
+     * - Missing required AI job information.
+     *
+     * Validation messages are collected from the request DTO.
+     */
+    @ExceptionHandler(MethodArgumentNotValidException.class)
+    public ResponseEntity<ApiErrorResponse> handleValidationFailure(
+            MethodArgumentNotValidException exception,
+            HttpServletRequest request
+    ) {
+
+        // Collect meaningful validation messages from the invalid fields.
+        String validationMessage = exception.getBindingResult()
+                .getFieldErrors()
+                .stream()
+                .map(error ->
+                        error.getField() + ": " + error.getDefaultMessage()
+                )
+                .distinct()
+                .collect(Collectors.joining("; "));
+
+        // Provide a fallback when no field-specific message is available.
+        if (validationMessage.isBlank()) {
+            validationMessage = "Request validation failed.";
+        }
+
+        return buildResponse(
+                HttpStatus.BAD_REQUEST,
+                validationMessage,
+                request
+        );
+    }
+
+
+// ============================================================
+// UNSUPPORTED HTTP METHOD
+// ============================================================
+
+    /**
+     * Handles requests using an HTTP method that an endpoint
+     * does not support.
+     *
+     * HTTP 405 METHOD NOT ALLOWED
+     *
+     * Example:
+     *
+     * Sending DELETE to an endpoint that only supports GET.
+     */
+    @ExceptionHandler(HttpRequestMethodNotSupportedException.class)
+    public ResponseEntity<ApiErrorResponse> handleMethodNotSupported(
+            HttpRequestMethodNotSupportedException exception,
+            HttpServletRequest request
+    ) {
+
+        return buildResponse(
+                HttpStatus.METHOD_NOT_ALLOWED,
+                "The requested HTTP method is not supported for this endpoint.",
+                request
+        );
+    }
+
+
+// ============================================================
+// UNSUPPORTED REQUEST CONTENT TYPE
+// ============================================================
+
+    /**
+     * Handles requests whose Content-Type is not supported
+     * by the target endpoint.
+     *
+     * HTTP 415 UNSUPPORTED MEDIA TYPE
+     *
+     * Example:
+     *
+     * Sending text/plain to an endpoint expecting application/json.
+     */
+    @ExceptionHandler(HttpMediaTypeNotSupportedException.class)
+    public ResponseEntity<ApiErrorResponse> handleUnsupportedMediaType(
+            HttpMediaTypeNotSupportedException exception,
+            HttpServletRequest request
+    ) {
+
+        return buildResponse(
+                HttpStatus.UNSUPPORTED_MEDIA_TYPE,
+                "The request content type is not supported.",
+                request
+        );
+    }
+
+
+// ============================================================
+// UNSUPPORTED RESPONSE MEDIA TYPE
+// ============================================================
+
+    /**
+     * Handles requests requesting a response format that
+     * the endpoint cannot produce.
+     *
+     * HTTP 406 NOT ACCEPTABLE
+     */
+    @ExceptionHandler(HttpMediaTypeNotAcceptableException.class)
+    public ResponseEntity<ApiErrorResponse> handleNotAcceptable(
+            HttpMediaTypeNotAcceptableException exception,
+            HttpServletRequest request
+    ) {
+
+        return buildResponse(
+                HttpStatus.NOT_ACCEPTABLE,
+                "The requested response format is not supported.",
+                request
+        );
+    }
+
+
+// ============================================================
+// MISSING REQUEST PARAMETER
+// ============================================================
+
+    /**
+     * Handles requests that omit a required query parameter.
+     *
+     * HTTP 400 BAD REQUEST
+     *
+     * Example:
+     *
+     * An endpoint requires ?chunkNumber=1 but the parameter is absent.
+     */
+    @ExceptionHandler(MissingServletRequestParameterException.class)
+    public ResponseEntity<ApiErrorResponse> handleMissingRequestParameter(
+            MissingServletRequestParameterException exception,
+            HttpServletRequest request
+    ) {
+
+        return buildResponse(
+                HttpStatus.BAD_REQUEST,
+                "Required request parameter is missing: "
+                        + exception.getParameterName(),
+                request
+        );
+    }
+
+
+// ============================================================
+// RESOURCE NOT FOUND
+// ============================================================
+
+    /**
+     * Handles requests for resources that do not exist.
+     *
+     * HTTP 404 NOT FOUND
+     *
+     * This complements StoreApp's application-specific
+     * ObjectNotFoundException handler.
+     */
+    @ExceptionHandler(NoResourceFoundException.class)
+    public ResponseEntity<ApiErrorResponse> handleNoResourceFound(
+            NoResourceFoundException exception,
+            HttpServletRequest request
+    ) {
+
+        return buildResponse(
+                HttpStatus.NOT_FOUND,
+                "The requested resource was not found.",
                 request
         );
     }

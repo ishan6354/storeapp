@@ -3,6 +3,7 @@ package com.stranger.application.worker;
 import com.stranger.application.domain.UploadSession;
 import com.stranger.application.domain.UploadStatus;
 import com.stranger.application.repository.UploadSessionRepository;
+import com.stranger.application.service.ObjectService;
 import com.stranger.application.service.UploadCleanupService;
 import com.stranger.application.service.UploadRecoveryService;
 import com.stranger.application.service.UploadSessionService;
@@ -33,6 +34,8 @@ public class UploadCleanupWorker {
     private final UploadRecoveryService uploadRecoveryService;
 
     private final UploadCleanupService uploadCleanupService;
+
+    private final ObjectService objectService;
 
     @Value("${storeapp.upload.aborted-retention-days:7}")
     private final long abortedRetentionDays;
@@ -120,15 +123,24 @@ public class UploadCleanupWorker {
 
             try {
 
-                // The cleanup service locks the session and rechecks
-                // its status before deleting temporary data.
+                // First remove temporary upload files and part metadata.
                 uploadCleanupService.cleanupTerminalSession(
                         session.getId()
                 );
 
+                // Aborted and expired uploads may have distributed chunks
+                // left behind by an unsuccessful completion attempt.
+                if (session.getStatus() == UploadStatus.ABORTED
+                        || session.getStatus() == UploadStatus.EXPIRED) {
+
+                    // Initiate coordinated physical deletion.
+                    // Failed deletion can be retried by ObjectDeletionRecoveryWorker.
+                    objectService.deleteForRecovery(session.getObjectId());
+                }
+
             } catch (Exception exception) {
 
-                // Failed cleanup can be retried during the next cycle.
+                // Failed cleanup or deletion can be retried during the next cycle.
                 log.error(
                         "Failed to clean upload session: {}",
                         session.getId(),

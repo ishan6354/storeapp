@@ -2,12 +2,7 @@ package com.stranger.application.service;
 
 import com.stranger.application.cache.ObjectMetadataChangedEvent;
 
-import com.stranger.application.domain.ObjectStatus;
-import com.stranger.application.domain.StoredObject;
-import com.stranger.application.domain.UploadPart;
-import com.stranger.application.domain.UploadPartId;
-import com.stranger.application.domain.UploadSession;
-import com.stranger.application.domain.UploadStatus;
+import com.stranger.application.domain.*;
 
 import com.stranger.application.exception.InvalidUploadException;
 import com.stranger.application.exception.ObjectNotFoundException;
@@ -105,7 +100,8 @@ public class UploadSessionService {
                 filename,
                 contentType,
                 totalSizeBytes,
-                ownerId
+                ownerId,
+                StorageMode.DISTRIBUTED
         );
 
         // Persist the object before creating its upload session.
@@ -432,7 +428,7 @@ public class UploadSessionService {
 
     // Prepare an upload session and its object for abort.
     @Transactional
-    public void prepareAbort(UUID uploadId, UUID ownerId){
+    public UUID prepareAbort(UUID uploadId, UUID ownerId){
 
         // Acquire an exclusive lock so no part upload or completion
         // operation can modify this session simultaneously.
@@ -487,6 +483,9 @@ public class UploadSessionService {
 
             sessionRepository.saveAndFlush(session);
         }
+        // Return the associated object ID so the caller can clean up
+        // any distributed chunks belonging to this failed upload.
+        return session.getObjectId();
     }
 
 

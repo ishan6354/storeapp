@@ -60,7 +60,7 @@ CREATE TABLE ai_jobs
     request_payload TEXT NOT NULL DEFAULT '{}',
 
     -- Processing progress between 0 and 100.
-    progress_percent SMALLINT NOT NULL DEFAULT 0
+    progress_percent INTEGER NOT NULL DEFAULT 0
         CHECK (progress_percent BETWEEN 0 AND 100),
 
     -- Human-readable processing information.
