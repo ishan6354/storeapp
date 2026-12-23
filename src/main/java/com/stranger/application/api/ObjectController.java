@@ -13,6 +13,7 @@ import com.stranger.application.cache.ObjectMetadataCacheEntry;
 import com.stranger.application.domain.StoredObject;
 
 // Internal result containing the object's availability information.
+import com.stranger.application.exception.ObjectDeletionPendingException;
 import com.stranger.application.service.records.ObjectAvailabilityAssessment;
 
 // Contains the downloadable resource and its associated metadata.
@@ -26,11 +27,7 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.core.io.Resource;
 import org.springframework.data.domain.Page;
 
-import org.springframework.http.ContentDisposition;
-import org.springframework.http.HttpHeaders;
-import org.springframework.http.InvalidMediaTypeException;
-import org.springframework.http.MediaType;
-import org.springframework.http.ResponseEntity;
+import org.springframework.http.*;
 
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.DeleteMapping;
@@ -326,12 +323,24 @@ public class ObjectController {
             @AuthenticationPrincipal StoreAppUserPrincipal principal
     ) throws IOException {
 
-        // Delegate the complete deletion workflow to ObjectService.
-        objectService.delete(objectId, principal.userId());
+        try {
 
+            // Attempt the normal deletion workflow.
+            objectService.delete(objectId, principal.userId());
 
-        // Return HTTP 204 without a response body.
-        return ResponseEntity.noContent().build();
+            // Physical deletion completed on every required node.
+            return ResponseEntity.noContent().build();
+
+        } catch (ObjectDeletionPendingException exception) {
+
+            /*
+             * Physical deletion is incomplete, but the object is
+             * safely retained in DELETING state for background recovery.
+             */
+            return ResponseEntity
+                    .status(HttpStatus.ACCEPTED)
+                    .build();
+        }
     }
 
 

@@ -23,11 +23,8 @@ import java.security.DigestOutputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
-import java.util.Comparator;
-import java.util.HexFormat;
-import java.util.List;
-import java.util.UUID;
+import java.util.*;
+import java.util.stream.Collectors;
 
 
 /**
@@ -90,6 +87,7 @@ public class DistributedObjectDownloadService {
 
     private final StorageNodeClient storageNodeClient;
     private final StorageNodeProperties nodeProperties;
+    private final StorageNodeHealthMonitor healthMonitor;
     /**
      * Reconstructs and downloads a complete distributed object.
      *
@@ -135,6 +133,13 @@ public class DistributedObjectDownloadService {
             );
         }
 
+        // Read the current health snapshot once for this download.
+        // Reusing it avoids unnecessary Redis lookups for every chunk.
+        Set<String> healthyNodeIds = healthMonitor.getAvailableNodes()
+                .stream()
+                .map(StorageNodeProperties.Node::id)
+                .collect(Collectors.toUnmodifiableSet());
+
         // Create a temporary directory for the assembled object.
         Path temporaryDirectory =
                 Files.createTempDirectory("storapp-download-");
@@ -177,7 +182,8 @@ public class DistributedObjectDownloadService {
                     Path verifiedChunk = downloadVerifiedChunk(
                             objectId,
                             chunk,
-                            temporaryDirectory
+                            temporaryDirectory,
+                            healthyNodeIds
                     );
 
                     // Append the verified chunk to the final object.
@@ -277,7 +283,8 @@ public class DistributedObjectDownloadService {
     private Path downloadVerifiedChunk(
             UUID objectId,
             ObjectChunk chunk,
-            Path temporaryDirectory
+            Path temporaryDirectory,
+            Set<String> healthyNodeIds
     ) throws IOException {
 
         int chunkNumber = chunk.getId().getChunkNumber();
@@ -293,9 +300,20 @@ public class DistributedObjectDownloadService {
                                 replica.getStatus() == ChunkReplicaStatus.AVAILABLE
                         )
                         .sorted(
-                                Comparator.comparing(
-                                        replica -> replica.getId().getNodeId()
-                                )
+                                Comparator
+                                        // Healthy nodes receive priority.
+                                        // false sorts before true.
+                                        .comparing((ObjectChunkReplica replica) ->
+                                                !healthyNodeIds.contains(
+                                                        replica.getId().getNodeId()
+                                                )
+                                        )
+
+                                        // Preserve deterministic ordering among nodes
+                                        // having the same health classification.
+                                        .thenComparing(
+                                                replica -> replica.getId().getNodeId()
+                                        )
                         )
                         .toList();
 

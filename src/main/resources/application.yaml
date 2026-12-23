@@ -45,8 +45,13 @@ storeapp:
   replication-factor: 2
 
   storage:
-    root: ./data/objects
-    upload-root: ./data/uploads
+    # Shared filesystem directory for complete LOCAL objects.
+    # Every coordinator must use the same shared directory.
+    root: ${STOREAPP_SHARED_OBJECTS_PATH:./data/objects}
+
+    # Shared filesystem directory for resumable upload parts.
+    # Every coordinator must use the same shared directory.
+    upload-root: ${STOREAPP_SHARED_UPLOADS_PATH:./data/uploads}
 
   node-monitor:
     interval-ms: 10000

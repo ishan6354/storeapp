@@ -68,12 +68,7 @@ public class DistributedChunkMetadataService {
     private final StorageNodeProperties nodeProperties;
     private final StoredObjectRepository objectRepository;
 
-    // Prevent multiple coordinators from repeatedly starting verification
-// for the same replica within a short period.
-    @Value("${storeapp.verification.claim-cooldown-ms:300000}")
-    private long verificationClaimCooldownMs;
-
-    // Maximum time a coordinator can own a replica verification lease.
+   // Maximum time a coordinator can own a replica verification lease.
     @Value("${storeapp.verification.lease-minutes:30}")
     private long verificationLeaseMinutes;
 

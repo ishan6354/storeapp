@@ -410,14 +410,37 @@ public class UploadSessionService {
 
     // Retrieve the part numbers successfully recorded for an upload.
 
+
+    /**
+     * Retrieve the part numbers successfully recorded for an upload.
+     *
+     * Completed uploads no longer require their individual part records
+     * because the cleanup worker removes temporary upload metadata.
+     *
+     * Since completion is only allowed after all parts are received,
+     * we can reconstruct the complete part-number list from totalParts.
+     */
+    @Transactional(readOnly = true)
     public List<Integer> getUploadedPartNumbers(
             UUID uploadId,
             UUID ownerId
     ) {
 
-        // Verify ownership before retrieving uploaded-part information.
-        getOwnedUploadSession(uploadId, ownerId);
+        // Retrieve the session and verify that the authenticated user owns it.
+        UploadSession session = getOwnedUploadSession(uploadId, ownerId);
 
+        // A completed upload has successfully received every required part.
+        // Its individual part records may already have been cleaned up.
+        if (session.getStatus() == UploadStatus.COMPLETED) {
+
+            return java.util.stream.IntStream
+                    .rangeClosed(1, session.getTotalParts())
+                    .boxed()
+                    .toList();
+        }
+
+        // Active and other non-completed sessions still use their
+        // persisted part records as the source of truth.
         return partRepository
                 .findAllById_UploadIdOrderById_PartNumberAsc(uploadId)
                 .stream()

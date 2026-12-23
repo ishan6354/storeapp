@@ -10,12 +10,7 @@ import com.stranger.application.domain.StorageMode;
 import com.stranger.application.domain.StoredObject;
 
 // Application-specific exceptions.
-import com.stranger.application.exception.InvalidRequestException;
-import com.stranger.application.exception.InvalidUploadException;
-import com.stranger.application.exception.ObjectIntegrityException;
-import com.stranger.application.exception.ObjectNotFoundException;
-import com.stranger.application.exception.ObjectStateConflictException;
-import com.stranger.application.exception.ObjectUnavailableException;
+import com.stranger.application.exception.*;
 
 // Records application metrics.
 import com.stranger.application.metrics.StoreAppMetrics;
@@ -731,9 +726,27 @@ public class ObjectService {
 
                     } else if (object.getStorageMode() == StorageMode.DISTRIBUTED) {
 
-                        distributedObjectDeletionService
-                                .deleteObjectFromAllNodes(objectId);
+                        try {
 
+                            // Attempt physical deletion on every configured storage node.
+                            distributedObjectDeletionService
+                                    .deleteObjectFromAllNodes(objectId);
+
+                        } catch (IOException exception) {
+
+                            /*
+                             * Physical deletion is incomplete.
+                             *
+                             * Keep the object in DELETING state so that the recovery
+                             * worker can retry once the unavailable node returns.
+                             *
+                             * The surrounding finally block still releases the lease.
+                             */
+                            throw new ObjectDeletionPendingException(
+                                    objectId,
+                                    exception
+                            );
+                        }
                     } else {
 
                         throw new IllegalStateException(

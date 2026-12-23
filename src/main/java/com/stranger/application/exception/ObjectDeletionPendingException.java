@@ -1,0 +1,25 @@
+package com.stranger.application.exception;
+
+import java.io.IOException;
+import java.util.UUID;
+
+/**
+ * Indicates that distributed deletion has started but could not
+ * finish because one or more storage nodes failed.
+ *
+ * The object remains in the DELETING state.
+ * The scheduled recovery worker will retry the operation.
+ */
+public class ObjectDeletionPendingException extends IOException {
+
+    public ObjectDeletionPendingException(
+            UUID objectId,
+            IOException cause
+    ) {
+        super(
+                "Deletion of object " + objectId
+                        + " is pending. The recovery worker will retry it.",
+                cause
+        );
+    }
+}
