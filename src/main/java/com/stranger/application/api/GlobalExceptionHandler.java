@@ -592,6 +592,30 @@ public class GlobalExceptionHandler {
     }
 
 
+
+    // ============================================================
+// AI JOB NOT FOUND
+// ============================================================
+
+    /**
+     * Handles requests referring to a missing or inaccessible AI job.
+     *
+     * HTTP 404 NOT FOUND
+     */
+    @ExceptionHandler(AiJobNotFoundException.class)
+    public ResponseEntity<ApiErrorResponse> handleAiJobNotFound(
+            AiJobNotFoundException exception,
+            HttpServletRequest request
+    ) {
+
+        return buildResponse(
+                HttpStatus.NOT_FOUND,
+                exception.getMessage(),
+                request
+        );
+    }
+
+
     // ============================================================
     // SHARED ERROR RESPONSE BUILDER
     // ============================================================

@@ -18,3 +18,7 @@ databaseChangeLog:
   - include:
       file: changes/005-create-shared-links.sql
       relativeToChangelogFile: true
+
+  - include:
+      file: changes/006-create-ai-jobs.sql
+      relativeToChangelogFile: true

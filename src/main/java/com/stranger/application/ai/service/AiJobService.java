@@ -1,0 +1,859 @@
+package com.stranger.application.ai.service;
+
+import com.stranger.application.ai.domain.AiJob;
+import com.stranger.application.ai.domain.AiJobStatus;
+import com.stranger.application.ai.domain.AiJobType;
+import com.stranger.application.ai.repository.AiJobRepository;
+
+import com.stranger.application.domain.ObjectStatus;
+
+import com.stranger.application.exception.AiJobNotFoundException;
+import com.stranger.application.exception.InvalidRequestException;
+import com.stranger.application.exception.ObjectNotFoundException;
+import com.stranger.application.exception.ObjectStateConflictException;
+
+import com.stranger.application.repository.StoredObjectRepository;
+
+import com.stranger.application.websocket.dto.AiJobProgressEvent;
+import com.stranger.application.websocket.dto.AiJobProgressEventType;
+
+import lombok.RequiredArgsConstructor;
+
+import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.time.Instant;
+import java.util.Optional;
+import java.util.UUID;
+
+
+/**
+ * Central business-logic service for StoreApp AI jobs.
+ *
+ * This service manages the lifecycle of AI operations.
+ *
+ * Supported integrations:
+ *
+ * 1. Vision-Language Model.
+ * 2. Retrieval-Augmented Generation.
+ * 3. Stable Diffusion.
+ *
+ * RESPONSIBILITIES:
+ *
+ * - Create AI jobs.
+ * - Validate input object ownership.
+ * - Retrieve jobs belonging to users.
+ * - List paginated job history.
+ * - Cancel jobs.
+ * - Start processing.
+ * - Update progress.
+ * - Complete jobs.
+ * - Record failures.
+ * - Schedule retries.
+ * - Publish AI job lifecycle notifications.
+ *
+ * Actual AI inference will be performed by separate workers
+ * communicating with the local model services.
+ */
+@Service
+@RequiredArgsConstructor
+public class AiJobService {
+
+
+    // ============================================================
+    // CONFIGURATION
+    // ============================================================
+
+    // Default maximum number of processing attempts.
+    private static final int DEFAULT_MAX_ATTEMPTS = 3;
+
+    // Prevent excessively large job-history queries.
+    private static final int MAX_PAGE_SIZE = 100;
+
+
+    // ============================================================
+    // DEPENDENCIES
+    // ============================================================
+
+    // Handles persistence of AI job records.
+    private final AiJobRepository aiJobRepository;
+
+    // Reuses StoreApp's existing object metadata and ownership checks.
+    private final StoredObjectRepository objectRepository;
+
+    // Publishes application events for AI job lifecycle notifications.
+    private final ApplicationEventPublisher eventPublisher;
+
+
+    // ============================================================
+    // 1. CREATE AI JOB
+    // ============================================================
+
+    /**
+     * Creates a new AI processing job.
+     *
+     * The job starts in QUEUED status.
+     *
+     * Input validation:
+     *
+     * IMAGE_ANALYSIS:
+     * Requires an ACTIVE image object owned by the user.
+     *
+     * DOCUMENT_INDEXING:
+     * Requires an ACTIVE document object owned by the user.
+     *
+     * RAG_QUESTION:
+     * Uses the user's previously indexed documents.
+     *
+     * IMAGE_GENERATION:
+     * Does not require an input object.
+     *
+     * @param ownerId authenticated user's ID
+     * @param jobType requested AI operation
+     * @param inputObjectId optional input object ID
+     * @param requestPayload serialized operation parameters
+     * @return newly created AI job
+     */
+    @Transactional
+    public AiJob createJob(
+            UUID ownerId,
+            AiJobType jobType,
+            UUID inputObjectId,
+            String requestPayload
+    ) {
+
+        // --------------------------------------------------------
+        // STEP 1: VALIDATE REQUEST IDENTIFIERS
+        // --------------------------------------------------------
+
+        if (ownerId == null) {
+
+            throw new InvalidRequestException(
+                    "AI job owner is required."
+            );
+        }
+
+        if (jobType == null) {
+
+            throw new InvalidRequestException(
+                    "AI job type is required."
+            );
+        }
+
+
+        // --------------------------------------------------------
+        // STEP 2: VALIDATE REQUIRED INPUT OBJECTS
+        // --------------------------------------------------------
+
+        if (requiresInputObject(jobType) && inputObjectId == null) {
+
+            throw new InvalidRequestException(
+                    "This AI operation requires an input object."
+            );
+        }
+
+
+        /*
+         * If an input object was provided, verify:
+         *
+         * 1. It exists.
+         * 2. It belongs to the requesting user.
+         * 3. Its status is ACTIVE.
+         *
+         * This prevents users from submitting another user's
+         * file to an AI model.
+         */
+        if (inputObjectId != null) {
+
+            var inputObject = objectRepository
+                    .findByIdAndOwnerIdAndStatus(
+                            inputObjectId,
+                            ownerId,
+                            ObjectStatus.ACTIVE
+                    )
+                    .orElseThrow(() ->
+                            new ObjectNotFoundException(inputObjectId)
+                    );
+
+
+            // IMAGE_ANALYSIS must receive an image.
+            if (jobType == AiJobType.IMAGE_ANALYSIS) {
+
+                String contentType = inputObject.getContentType();
+
+                if (contentType == null
+                        || !contentType.toLowerCase()
+                        .startsWith("image/")) {
+
+                    throw new InvalidRequestException(
+                            "IMAGE_ANALYSIS requires an image file."
+                    );
+                }
+            }
+        }
+
+
+        // --------------------------------------------------------
+        // STEP 3: CREATE THE AI JOB ENTITY
+        // --------------------------------------------------------
+
+        AiJob aiJob = new AiJob(
+                ownerId,
+                jobType,
+                inputObjectId,
+                requestPayload,
+                DEFAULT_MAX_ATTEMPTS
+        );
+
+
+        // --------------------------------------------------------
+        // STEP 4: PERSIST THE JOB
+        // --------------------------------------------------------
+
+        AiJob savedJob = aiJobRepository.save(aiJob);
+
+
+        // --------------------------------------------------------
+        // STEP 5: REGISTER THE QUEUED NOTIFICATION
+        // --------------------------------------------------------
+
+        // The event listener publishes this notification after commit.
+        publishProgressEvent(
+                savedJob,
+                AiJobProgressEventType.JOB_QUEUED
+        );
+
+        return savedJob;
+    }
+
+
+    // ============================================================
+    // 2. DETERMINE WHETHER AN INPUT OBJECT IS REQUIRED
+    // ============================================================
+
+    /**
+     * Determines which operations require an existing input object.
+     */
+    private boolean requiresInputObject(AiJobType jobType) {
+
+        return jobType == AiJobType.IMAGE_ANALYSIS
+                || jobType == AiJobType.DOCUMENT_INDEXING;
+    }
+
+
+    // ============================================================
+    // 3. RETRIEVE AN AI JOB
+    // ============================================================
+
+    /**
+     * Retrieves a job only when it belongs to the requesting user.
+     *
+     * @param jobId requested job ID
+     * @param ownerId authenticated user's ID
+     * @return matching AI job
+     */
+    @Transactional(readOnly = true)
+    public AiJob getJob(
+            UUID jobId,
+            UUID ownerId
+    ) {
+
+        validateIdentifiers(jobId, ownerId);
+
+        return aiJobRepository
+                .findByIdAndOwnerId(jobId, ownerId)
+                .orElseThrow(() ->
+                        new AiJobNotFoundException(jobId)
+                );
+    }
+
+
+    // ============================================================
+    // 4. LIST USER'S AI JOBS
+    // ============================================================
+
+    /**
+     * Retrieves paginated AI job history.
+     *
+     * Newest jobs appear first.
+     *
+     * @param ownerId authenticated user's ID
+     * @param pageNumber requested page, starting at zero
+     * @param pageSize maximum records per page
+     * @return paginated AI jobs
+     */
+    @Transactional(readOnly = true)
+    public Page<AiJob> listJobs(
+            UUID ownerId,
+            int pageNumber,
+            int pageSize
+    ) {
+
+        if (ownerId == null) {
+
+            throw new InvalidRequestException(
+                    "User ID is required."
+            );
+        }
+
+        // Validate pagination arguments.
+        if (pageNumber < 0) {
+
+            throw new InvalidRequestException(
+                    "Page number cannot be negative."
+            );
+        }
+
+        if (pageSize < 1 || pageSize > MAX_PAGE_SIZE) {
+
+            throw new InvalidRequestException(
+                    "Page size must be between 1 and "
+                            + MAX_PAGE_SIZE + "."
+            );
+        }
+
+        return aiJobRepository
+                .findAllByOwnerIdOrderByCreatedAtDesc(
+                        ownerId,
+                        PageRequest.of(pageNumber, pageSize)
+                );
+    }
+
+
+    // ============================================================
+    // 5. COUNT USER'S JOBS
+    // ============================================================
+
+    /**
+     * Counts jobs belonging to a user with a particular status.
+     *
+     * @param ownerId authenticated user's ID
+     * @param status requested job status
+     * @return matching job count
+     */
+    @Transactional(readOnly = true)
+    public long countJobs(
+            UUID ownerId,
+            AiJobStatus status
+    ) {
+
+        if (ownerId == null || status == null) {
+
+            throw new InvalidRequestException(
+                    "User ID and job status are required."
+            );
+        }
+
+        return aiJobRepository.countByOwnerIdAndStatus(
+                ownerId,
+                status
+        );
+    }
+
+
+    // ============================================================
+    // 6. CANCEL AI JOB
+    // ============================================================
+
+    /**
+     * Cancels a job belonging to the requesting user.
+     *
+     * Only QUEUED and RUNNING jobs can be cancelled.
+     *
+     * @param jobId AI job ID
+     * @param ownerId authenticated user's ID
+     * @return updated AI job
+     */
+    @Transactional
+    public AiJob cancelJob(
+            UUID jobId,
+            UUID ownerId
+    ) {
+
+        AiJob job = getOwnedJob(jobId, ownerId);
+
+        AiJob updatedJob;
+
+        try {
+
+            // Let the entity enforce cancellation rules.
+            job.cancel();
+
+            updatedJob = aiJobRepository.save(job);
+
+        } catch (IllegalStateException exception) {
+
+            throw new ObjectStateConflictException(
+                    "This AI job cannot be cancelled in its current state."
+            );
+        }
+
+
+        // Register cancellation notification after the state change.
+        publishProgressEvent(
+                updatedJob,
+                AiJobProgressEventType.JOB_CANCELLED
+        );
+
+        return updatedJob;
+    }
+
+
+    // ============================================================
+    // 7. FIND NEXT QUEUED JOB
+    // ============================================================
+
+    /**
+     * Finds the oldest AI job ready for processing.
+     *
+     * This will be used by the single AI worker.
+     *
+     * @return next available job, if present
+     */
+    @Transactional(readOnly = true)
+    public Optional<AiJob> findNextQueuedJob() {
+
+        return aiJobRepository
+                .findFirstByStatusAndAvailableAtLessThanEqualOrderByCreatedAtAsc(
+                        AiJobStatus.QUEUED,
+                        Instant.now()
+                );
+    }
+
+
+    // ============================================================
+    // 8. START PROCESSING
+    // ============================================================
+
+    /**
+     * Marks a queued job as RUNNING.
+     *
+     * Called by the AI dispatcher before invoking a model.
+     *
+     * @param jobId AI job ID
+     * @return updated job
+     */
+    @Transactional
+    public AiJob startJob(UUID jobId) {
+
+        AiJob job = getJobOrThrow(jobId);
+
+        AiJob updatedJob;
+
+        try {
+
+            // Transition the job from QUEUED to RUNNING.
+            job.markRunning();
+
+            updatedJob = aiJobRepository.save(job);
+
+        } catch (IllegalStateException exception) {
+
+            throw new ObjectStateConflictException(
+                    "AI job cannot be started in its current state."
+            );
+        }
+
+
+        // Register processing-started notification.
+        publishProgressEvent(
+                updatedJob,
+                AiJobProgressEventType.PROCESSING_STARTED
+        );
+
+        return updatedJob;
+    }
+
+
+    // ============================================================
+    // 9. UPDATE PROCESSING PROGRESS
+    // ============================================================
+
+    /**
+     * Updates the progress of a running AI job.
+     *
+     * Example:
+     *
+     * 20% - Loading model.
+     * 50% - Processing image.
+     * 80% - Generating response.
+     *
+     * @param jobId AI job ID
+     * @param progressPercent progress between 0 and 100
+     * @param statusMessage current processing stage
+     * @return updated job
+     */
+    @Transactional
+    public AiJob updateProgress(
+            UUID jobId,
+            int progressPercent,
+            String statusMessage
+    ) {
+
+        if (progressPercent < 0 || progressPercent > 100) {
+
+            throw new InvalidRequestException(
+                    "Progress must be between 0 and 100."
+            );
+        }
+
+        if (statusMessage != null && statusMessage.length() > 500) {
+
+            throw new InvalidRequestException(
+                    "Status message cannot exceed 500 characters."
+            );
+        }
+
+        AiJob job = getJobOrThrow(jobId);
+
+        AiJob updatedJob;
+
+        try {
+
+            // Update the current processing percentage and message.
+            job.updateProgress(
+                    progressPercent,
+                    statusMessage
+            );
+
+            updatedJob = aiJobRepository.save(job);
+
+        } catch (IllegalStateException exception) {
+
+            throw new ObjectStateConflictException(
+                    "AI job is not currently running."
+            );
+
+        } catch (IllegalArgumentException exception) {
+
+            throw new InvalidRequestException(
+                    exception.getMessage()
+            );
+        }
+
+
+        // Register progress notification.
+        publishProgressEvent(
+                updatedJob,
+                AiJobProgressEventType.PROGRESS_UPDATED
+        );
+
+        return updatedJob;
+    }
+
+
+    // ============================================================
+    // 10. COMPLETE AI JOB
+    // ============================================================
+
+    /**
+     * Marks a running job as successfully completed.
+     *
+     * If an output object ID is supplied, it must belong to
+     * the same user and be ACTIVE.
+     *
+     * IMAGE_GENERATION must produce a stored output object.
+     *
+     * @param jobId AI job ID
+     * @param outputObjectId generated StoreApp object ID
+     * @param resultPayload textual or structured AI result
+     * @return completed job
+     */
+    @Transactional
+    public AiJob completeJob(
+            UUID jobId,
+            UUID outputObjectId,
+            String resultPayload
+    ) {
+
+        AiJob job = getJobOrThrow(jobId);
+
+        // Image generation must produce an actual stored output object.
+        if (job.getJobType() == AiJobType.IMAGE_GENERATION
+                && outputObjectId == null) {
+
+            throw new InvalidRequestException(
+                    "Image generation requires an output object."
+            );
+        }
+
+        // Validate ownership of the generated object.
+        if (outputObjectId != null) {
+
+            objectRepository.findByIdAndOwnerIdAndStatus(
+                    outputObjectId,
+                    job.getOwnerId(),
+                    ObjectStatus.ACTIVE
+            ).orElseThrow(() ->
+                    new ObjectNotFoundException(outputObjectId)
+            );
+        }
+
+        AiJob updatedJob;
+
+        try {
+
+            // Mark the job as successfully completed.
+            job.complete(
+                    outputObjectId,
+                    resultPayload
+            );
+
+            updatedJob = aiJobRepository.save(job);
+
+        } catch (IllegalStateException exception) {
+
+            throw new ObjectStateConflictException(
+                    "AI job cannot be completed in its current state."
+            );
+
+        } catch (IllegalArgumentException exception) {
+
+            throw new InvalidRequestException(
+                    exception.getMessage()
+            );
+        }
+
+
+        // Register completion notification.
+        publishProgressEvent(
+                updatedJob,
+                AiJobProgressEventType.JOB_COMPLETED
+        );
+
+        return updatedJob;
+    }
+
+
+    // ============================================================
+    // 11. MARK AI JOB AS FAILED
+    // ============================================================
+
+    /**
+     * Records a failed processing attempt.
+     *
+     * This does not automatically retry the job.
+     * Retry scheduling is handled separately.
+     *
+     * @param jobId AI job ID
+     * @param errorCode machine-readable error identifier
+     * @param errorMessage sanitized error message
+     * @return failed job
+     */
+    @Transactional
+    public AiJob failJob(
+            UUID jobId,
+            String errorCode,
+            String errorMessage
+    ) {
+
+        if (errorCode != null && errorCode.length() > 100) {
+
+            throw new InvalidRequestException(
+                    "Error code cannot exceed 100 characters."
+            );
+        }
+
+        if (errorMessage != null && errorMessage.length() > 1000) {
+
+            throw new InvalidRequestException(
+                    "Error message cannot exceed 1000 characters."
+            );
+        }
+
+        AiJob job = getJobOrThrow(jobId);
+
+        AiJob updatedJob;
+
+        try {
+
+            // Record the failure information on the job.
+            job.fail(
+                    errorCode,
+                    errorMessage
+            );
+
+            updatedJob = aiJobRepository.save(job);
+
+        } catch (IllegalStateException exception) {
+
+            throw new ObjectStateConflictException(
+                    "AI job cannot be marked as failed in its current state."
+            );
+        }
+
+
+        // Register failure notification.
+        publishProgressEvent(
+                updatedJob,
+                AiJobProgressEventType.JOB_FAILED
+        );
+
+        return updatedJob;
+    }
+
+
+    // ============================================================
+    // 12. SCHEDULE RETRY
+    // ============================================================
+
+    /**
+     * Schedules another processing attempt after failure.
+     *
+     * The job returns to QUEUED status.
+     *
+     * The worker can retrieve it once availableAt is reached.
+     *
+     * @param jobId AI job ID
+     * @param retryAt earliest retry time
+     * @return updated job
+     */
+    @Transactional
+    public AiJob scheduleRetry(
+            UUID jobId,
+            Instant retryAt
+    ) {
+
+        if (retryAt == null) {
+
+            throw new InvalidRequestException(
+                    "Retry timestamp is required."
+            );
+        }
+
+        AiJob job = getJobOrThrow(jobId);
+
+        AiJob updatedJob;
+
+        try {
+
+            // Return the failed job to QUEUED with its new retry time.
+            job.scheduleRetry(retryAt);
+
+            updatedJob = aiJobRepository.save(job);
+
+        } catch (IllegalStateException exception) {
+
+            throw new ObjectStateConflictException(
+                    "AI job cannot be retried in its current state."
+            );
+
+        } catch (IllegalArgumentException exception) {
+
+            throw new InvalidRequestException(
+                    exception.getMessage()
+            );
+        }
+
+
+        // Register retry-scheduled notification.
+        publishProgressEvent(
+                updatedJob,
+                AiJobProgressEventType.RETRY_SCHEDULED
+        );
+
+        return updatedJob;
+    }
+
+
+    // ============================================================
+    // 13. INTERNAL JOB RETRIEVAL
+    // ============================================================
+
+    /**
+     * Retrieves a job for internal worker operations.
+     *
+     * This method is not intended for direct controller exposure.
+     *
+     * @param jobId AI job ID
+     * @return matching AI job
+     */
+    private AiJob getJobOrThrow(UUID jobId) {
+
+        if (jobId == null) {
+
+            throw new InvalidRequestException(
+                    "AI job ID is required."
+            );
+        }
+
+        return aiJobRepository.findById(jobId)
+                .orElseThrow(() ->
+                        new AiJobNotFoundException(jobId)
+                );
+    }
+
+
+    // ============================================================
+    // 14. USER-OWNED JOB RETRIEVAL
+    // ============================================================
+
+    /**
+     * Retrieves a job only when it belongs to the specified user.
+     */
+    private AiJob getOwnedJob(
+            UUID jobId,
+            UUID ownerId
+    ) {
+
+        validateIdentifiers(jobId, ownerId);
+
+        return aiJobRepository
+                .findByIdAndOwnerId(jobId, ownerId)
+                .orElseThrow(() ->
+                        new AiJobNotFoundException(jobId)
+                );
+    }
+
+
+    // ============================================================
+    // 15. VALIDATE IDENTIFIERS
+    // ============================================================
+
+    private void validateIdentifiers(
+            UUID jobId,
+            UUID ownerId
+    ) {
+
+        if (jobId == null || ownerId == null) {
+
+            throw new InvalidRequestException(
+                    "AI job ID and owner ID are required."
+            );
+        }
+    }
+
+
+    // ============================================================
+    // 16. PUBLISH AI JOB PROGRESS EVENTS
+    // ============================================================
+
+    /**
+     * Registers an AI job progress event with Spring.
+     *
+     * AiJobProgressEventListener receives this event after the
+     * current database transaction commits successfully.
+     *
+     * The listener then publishes it through Redis Pub/Sub.
+     *
+     * @param job updated AI job
+     * @param eventType lifecycle event type
+     */
+    private void publishProgressEvent(
+            AiJob job,
+            AiJobProgressEventType eventType
+    ) {
+
+        // Build an immutable event from the updated job state.
+        AiJobProgressEvent event = AiJobProgressEvent.from(
+                job,
+                eventType
+        );
+
+        // Register the event with Spring's application event system.
+        eventPublisher.publishEvent(event);
+    }
+}

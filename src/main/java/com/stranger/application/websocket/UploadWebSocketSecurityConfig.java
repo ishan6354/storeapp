@@ -18,15 +18,23 @@ import org.springframework.security.messaging.access.intercept.MessageMatcherDel
  *
  * Authentication is inherited from the existing HTTP session.
  *
- * Subscription authorization is handled by
- * UploadSessionSubscriptionAuthorizationManager.
+ * Subscription authorization:
+ *
+ * 1. Upload subscriptions are checked against upload ownership.
+ * 2. AI job subscriptions are checked against AI job ownership.
+ *
+ * Clients cannot publish directly to broker destinations.
  */
 @Configuration
 @EnableWebSocketSecurity
 @RequiredArgsConstructor
 public class UploadWebSocketSecurityConfig {
 
+    // Existing upload ownership authorization.
     private final UploadSessionSubscriptionAuthorizationManager uploadAuthorizationManager;
+
+    // New AI job ownership authorization.
+    private final AiJobSubscriptionAuthorizationManager aiJobAuthorizationManager;
 
 
     /**
@@ -39,22 +47,24 @@ public class UploadWebSocketSecurityConfig {
 
         messages
 
-                // Require authentication for messages without a destination,
-                // including connection-related STOMP messages.
+                // Require authentication for connection-related messages.
                 .nullDestMatcher().authenticated()
 
-                // Allow subscriptions only when the authenticated user
-                // owns the upload identified in the destination.
+                // Allow subscriptions only when the user owns the upload.
                 .simpSubscribeDestMatchers("/topic/uploads/{uploadId}")
                 .access(uploadAuthorizationManager)
+
+                // Allow subscriptions only when the user owns the AI job.
+                .simpSubscribeDestMatchers("/topic/ai-jobs/{jobId}")
+                .access(aiJobAuthorizationManager)
 
                 // Clients must never publish directly to broker destinations.
                 .simpTypeMatchers(SimpMessageType.MESSAGE).denyAll()
 
-                // Reject subscriptions to every other topic.
+                // Reject every other subscription.
                 .simpSubscribeDestMatchers("/topic/**").denyAll()
 
-                // Deny anything not explicitly permitted above.
+                // Reject anything not explicitly permitted above.
                 .anyMessage().denyAll();
 
         return messages.build();
