@@ -6,14 +6,11 @@ import com.stranger.application.api.dto.ChunkDistributionState;
 import com.stranger.application.api.dto.response.ChunkProgressResponse;
 import com.stranger.application.api.dto.response.ReplicaProgressResponse;
 import com.stranger.application.api.dto.response.UploadStatusResponse;
-import com.stranger.application.domain.ChunkReplicaStatus;
-import com.stranger.application.domain.ObjectChunkReplica;
-import com.stranger.application.domain.StoredObject;
-import com.stranger.application.domain.UploadPart;
-import com.stranger.application.domain.UploadSession;
+import com.stranger.application.domain.*;
 
 import com.stranger.application.exception.ObjectNotFoundException;
 import com.stranger.application.repository.ObjectChunkReplicaRepository;
+import com.stranger.application.repository.ObjectChunkRepository;
 import com.stranger.application.repository.StoredObjectRepository;
 import com.stranger.application.repository.UploadPartRepository;
 
@@ -43,6 +40,8 @@ public class UploadStatusService {
 
     private final StorageNodeProperties nodeProperties;
 
+    private final ObjectChunkRepository chunkRepository;
+
     @Transactional(readOnly = true)
     public UploadStatusResponse getStatus(
             UUID uploadId,
@@ -64,11 +63,19 @@ public class UploadStatusService {
                         () -> new ObjectNotFoundException(objectId)
                 );
 
-        // Retrieve every successfully received upload part.
+        // Retrieve uploaded-part records for unfinished sessions.
         List<UploadPart> uploadedParts =
                 partRepository.findAllById_UploadIdOrderById_PartNumberAsc(
                         uploadId
                 );
+
+        // Completed sessions may have had their upload-part records removed.
+        // Their logical chunk metadata remains in PostgreSQL.
+        List<ObjectChunk> completedChunks =
+                session.getStatus() == UploadStatus.COMPLETED
+                        ? chunkRepository
+                        .findAllById_ObjectIdOrderById_ChunkNumberAsc(objectId)
+                        : List.of();
 
         // Retrieve the physical replicas already recorded for this object.
         List<ObjectChunkReplica> replicas =
@@ -86,15 +93,42 @@ public class UploadStatusService {
         // Index uploaded parts by their part number.
         Map<Integer, UploadPart> partsByNumber = new HashMap<>();
 
+        // Index completed logical chunks by their original part number.
+        Map<Integer, ObjectChunk> completedChunksByNumber = new HashMap<>();
+
+        for (ObjectChunk chunk : completedChunks) {
+
+            completedChunksByNumber.put(
+                    chunk.getId().getChunkNumber(),
+                    chunk
+            );
+        }
+
         for (UploadPart part : uploadedParts) {
             partsByNumber.put(part.getPartNumber(), part);
         }
 
-        long receivedBytes = uploadedParts.stream()
-                .mapToLong(UploadPart::getSizeBytes)
-                .sum();
+        long receivedBytes;
+        int receivedParts;
 
-        int receivedParts = uploadedParts.size();
+        if (session.getStatus() == UploadStatus.COMPLETED) {
+
+            // Logical chunk metadata survives upload-part cleanup.
+            receivedBytes = completedChunks.stream()
+                    .mapToLong(ObjectChunk::getSizeBytes)
+                    .sum();
+
+            receivedParts = completedChunks.size();
+
+        } else {
+
+            // For unfinished uploads, part records remain authoritative.
+            receivedBytes = uploadedParts.stream()
+                    .mapToLong(UploadPart::getSizeBytes)
+                    .sum();
+
+            receivedParts = uploadedParts.size();
+        }
 
         int totalParts = session.getTotalParts();
 
@@ -108,6 +142,8 @@ public class UploadStatusService {
         for (int partNumber = 1; partNumber <= totalParts; partNumber++) {
 
             UploadPart uploadedPart = partsByNumber.get(partNumber);
+            ObjectChunk completedChunk =
+                    completedChunksByNumber.get(partNumber);
 
             List<ObjectChunkReplica> chunkReplicas =
                     replicasByChunk.getOrDefault(
@@ -116,7 +152,7 @@ public class UploadStatusService {
                     );
 
             // A part that has not been received cannot be distributed.
-            if (uploadedPart == null) {
+            if (uploadedPart == null && completedChunk == null) {
 
                 chunkProgress.add(
                         new ChunkProgressResponse(
@@ -183,12 +219,17 @@ public class UploadStatusService {
                                     )
                             )
                             .toList();
+            // Prefer the original upload-part metadata when available.
+            // After cleanup, use the persisted logical chunk metadata.
+            long partSizeBytes = uploadedPart != null
+                    ? uploadedPart.getSizeBytes()
+                    : completedChunk.getSizeBytes();
 
             chunkProgress.add(
                     new ChunkProgressResponse(
                             partNumber,
                             true,
-                            uploadedPart.getSizeBytes(),
+                            partSizeBytes,
                             successfulReplicas,
                             requiredReplicas,
                             distributionState,

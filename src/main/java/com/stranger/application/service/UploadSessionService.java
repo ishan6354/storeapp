@@ -37,6 +37,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.stream.IntStream;
 
 
 @Service
@@ -408,17 +409,15 @@ public class UploadSessionService {
     }
 
 
-    // Retrieve the part numbers successfully recorded for an upload.
-
 
     /**
-     * Retrieve the part numbers successfully recorded for an upload.
+     * Retrieves the part numbers successfully uploaded for a session.
      *
-     * Completed uploads no longer require their individual part records
-     * because the cleanup worker removes temporary upload metadata.
+     * Completed uploads retain their session history after temporary
+     * part records have been removed by the cleanup worker.
      *
-     * Since completion is only allowed after all parts are received,
-     * we can reconstruct the complete part-number list from totalParts.
+     * Since completion validates every expected part, their numbers
+     * can safely be reconstructed from the session's totalParts value.
      */
     @Transactional(readOnly = true)
     public List<Integer> getUploadedPartNumbers(
@@ -426,21 +425,19 @@ public class UploadSessionService {
             UUID ownerId
     ) {
 
-        // Retrieve the session and verify that the authenticated user owns it.
+        // Retrieve the session and verify that the user owns its object.
         UploadSession session = getOwnedUploadSession(uploadId, ownerId);
 
-        // A completed upload has successfully received every required part.
-        // Its individual part records may already have been cleaned up.
+        // Completed uploads have received every expected part.
         if (session.getStatus() == UploadStatus.COMPLETED) {
 
-            return java.util.stream.IntStream
+            return IntStream
                     .rangeClosed(1, session.getTotalParts())
                     .boxed()
                     .toList();
         }
 
-        // Active and other non-completed sessions still use their
-        // persisted part records as the source of truth.
+        // For unfinished uploads, PostgreSQL remains the source of truth.
         return partRepository
                 .findAllById_UploadIdOrderById_PartNumberAsc(uploadId)
                 .stream()
