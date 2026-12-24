@@ -42,13 +42,52 @@ public interface ObjectChunkReplicaRepository
             @Param("nodeId") String nodeId
     );
 
-    // Find repair claims whose ownership periods have expired.
-// The limit prevents retrieving too many records at once.
-    List<ObjectChunkReplica>
-    findAllByStatusAndRepairLeaseUntilBeforeOrderByRepairLeaseUntilAsc(
-            ChunkReplicaStatus status,
-            Instant repairLeaseUntil,
-            Pageable pageable
+    /**
+     * Finds abandoned PENDING replicas that can safely be recovered.
+     *
+     * There are two eligible cases:
+     *
+     * 1. A repair lease has expired.
+     * 2. A replica has no repair lease, but its parent object is already
+     *    ACTIVE and DISTRIBUTED.
+     *
+     * The second case handles replicas left behind when a coordinator
+     * crashes during upload completion and a subsequent retry uses
+     * different storage nodes.
+     *
+     * We deliberately exclude objects that are still UPLOADING.
+     * Their initial replica-storage operations may still be running.
+     *
+     * Results are bounded and ordered deterministically.
+     */
+    @Query(value = """
+    SELECT r.*
+    FROM object_chunk_replicas r
+
+    JOIN objects o
+        ON o.id = r.object_id
+
+    WHERE r.status = 'PENDING'
+
+      AND o.status = 'ACTIVE'
+      AND o.storage_mode = 'DISTRIBUTED'
+
+      AND (
+          r.repair_lease_until IS NULL
+          OR r.repair_lease_until <= :now
+      )
+
+    ORDER BY
+        COALESCE(r.repair_lease_until, r.updated_at) ASC,
+        r.object_id ASC,
+        r.chunk_number ASC,
+        r.node_id ASC
+
+    LIMIT :batchSize
+    """, nativeQuery = true)
+    List<ObjectChunkReplica> findAbandonedPendingReplicas(
+            @Param("now") Instant now,
+            @Param("batchSize") int batchSize
     );
 
     @Query(value = """

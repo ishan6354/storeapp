@@ -989,32 +989,105 @@ public class DistributedChunkMetadataService {
         return replica;
     }
 
+    /**
+     * Recovers abandoned replica operations.
+     *
+     * This method handles:
+     *
+     * 1. PENDING replicas whose repair leases have expired.
+     * 2. PENDING replicas with NULL repair leases whose parent objects
+     *    have already reached ACTIVE and DISTRIBUTED status.
+     *
+     * The second case handles abandoned replica records left behind
+     * after a coordinator crashes during upload completion.
+     *
+     * IMPORTANT:
+     *
+     * We acquire locks in this order:
+     *
+     * Object -> Chunk -> Replica
+     *
+     * This matches the normal replica-repair claim workflow.
+     *
+     * A replica is marked FAILED rather than AVAILABLE because its
+     * physical contents have not been confirmed.
+     *
+     * A subsequent repair attempt can then claim the FAILED replica.
+     *
+     * @param batchSize maximum number of candidates processed
+     * @return number of recovered replicas
+     */
     @Transactional
     public int recoverExpiredRepairClaims(int batchSize) {
 
+        // Reject invalid batch sizes.
         if (batchSize < 1) {
             throw new IllegalArgumentException(
                     "Batch size must be greater than zero."
             );
         }
 
-        // Find a bounded number of PENDING replicas whose leases have expired.
-        List<ObjectChunkReplica> expiredReplicas =
-                replicaRepository
-                        .findAllByStatusAndRepairLeaseUntilBeforeOrderByRepairLeaseUntilAsc(
-                                ChunkReplicaStatus.PENDING,
-                                Instant.now(),
-                                PageRequest.of(0, batchSize)
-                        );
+        // Capture one timestamp for the initial candidate query.
+        Instant now = Instant.now();
+
+        /*
+         * Retrieve expired repair claims and abandoned NULL-lease
+         * replicas belonging to completed distributed objects.
+         */
+        List<ObjectChunkReplica> abandonedReplicas =
+                replicaRepository.findAbandonedPendingReplicas(
+                        now,
+                        batchSize
+                );
 
         int recoveredCount = 0;
 
-        for (ObjectChunkReplica candidate : expiredReplicas) {
+        for (ObjectChunkReplica candidate : abandonedReplicas) {
 
             ObjectChunkReplicaId id = candidate.getId();
 
-            // Acquire an exclusive lock before changing the replica.
-            // Another coordinator might already have renewed its lease.
+            /*
+             * STEP 1: Lock the parent object.
+             *
+             * Repair operations and deletion operations both coordinate
+             * through this object-level lock.
+             */
+            StoredObject object = objectRepository
+                    .findForDeletion(id.getObjectId())
+                    .orElse(null);
+
+            // Ignore deleted or otherwise unavailable objects.
+            if (object == null) {
+                continue;
+            }
+
+            /*
+             * Only completed distributed objects can contain abandoned
+             * initial replica records that are safe to recover.
+             */
+            if (object.getStatus() != ObjectStatus.ACTIVE
+                    || object.getStorageMode() != StorageMode.DISTRIBUTED) {
+                continue;
+            }
+
+            /*
+             * STEP 2: Lock the logical chunk.
+             *
+             * This preserves the same lock order used by repair claims.
+             */
+            if (chunkRepository.findForRepair(
+                    id.getObjectId(),
+                    id.getChunkNumber()
+            ).isEmpty()) {
+                continue;
+            }
+
+            /*
+             * STEP 3: Lock the physical replica.
+             *
+             * Another coordinator may have renewed its lease or completed
+             * the operation since the initial candidate query.
+             */
             ObjectChunkReplica replica = replicaRepository
                     .findForRepairUpdate(
                             id.getObjectId(),
@@ -1027,21 +1100,36 @@ public class DistributedChunkMetadataService {
                 continue;
             }
 
-            Instant now = Instant.now();
+            Instant currentTime = Instant.now();
 
-            // Recheck ownership after acquiring the lock.
+            // The replica must still be PENDING.
             if (replica.getStatus() != ChunkReplicaStatus.PENDING) {
                 continue;
             }
 
-            // A concurrent coordinator may have renewed the lease.
-            if (replica.getRepairLeaseUntil() == null
-                    || replica.getRepairLeaseUntil().isAfter(now)) {
+            /*
+             * A concurrent coordinator might have renewed the repair lease
+             * after the initial candidate query.
+             *
+             * Never recover a replica with an active lease.
+             *
+             * A NULL lease is also eligible here because the parent object
+             * has been rechecked and is ACTIVE and DISTRIBUTED.
+             */
+            Instant leaseUntil = replica.getRepairLeaseUntil();
+
+            if (leaseUntil != null && leaseUntil.isAfter(currentTime)) {
                 continue;
             }
 
-            // The old repair claim has expired.
-            // Mark it FAILED so another repair attempt can claim it.
+            /*
+             * The replica is now confirmed to be abandoned:
+             *
+             * - Its lease has expired, or
+             * - It has no lease and belongs to a completed distributed object.
+             *
+             * Mark it FAILED so that a future repair can claim it.
+             */
             replica.markFailed();
 
             replicaRepository.save(replica);
@@ -1049,7 +1137,7 @@ public class DistributedChunkMetadataService {
             recoveredCount++;
         }
 
-        // Persist all recovered claims before committing the transaction.
+        // Persist all state changes before the transaction commits.
         replicaRepository.flush();
 
         return recoveredCount;

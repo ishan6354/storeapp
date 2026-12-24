@@ -15,6 +15,7 @@ import org.slf4j.LoggerFactory;
 
 // HTTP status codes and response objects.
 import org.springframework.http.HttpStatus;
+import org.springframework.http.HttpStatusCode;
 import org.springframework.http.ResponseEntity;
 
 // Spring MVC exception handling.
@@ -29,6 +30,7 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.multipart.MaxUploadSizeExceededException;
 import org.springframework.web.multipart.support.MissingServletRequestPartException;
+import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.servlet.resource.NoResourceFoundException;
 
 import java.io.IOException;
@@ -152,6 +154,54 @@ public class GlobalExceptionHandler {
         return buildResponse(
                 HttpStatus.BAD_GATEWAY,
                 exception.getMessage(),
+                request
+        );
+    }
+
+    // ============================================================
+// SPRING RESPONSE STATUS EXCEPTION
+// ============================================================
+
+    /**
+     * Preserves HTTP statuses explicitly raised by application code.
+     *
+     * Examples:
+     *
+     * Incorrect login:
+     * HTTP 401 UNAUTHORIZED
+     *
+     * Duplicate registration:
+     * HTTP 409 CONFLICT
+     *
+     * Invalid registration password:
+     * HTTP 400 BAD REQUEST
+     *
+     * Without this handler, ResponseStatusException could be caught
+     * by the generic Exception handler and incorrectly converted to 500.
+     */
+    @ExceptionHandler(ResponseStatusException.class)
+    public ResponseEntity<ApiErrorResponse> handleResponseStatusException(
+            ResponseStatusException exception,
+            HttpServletRequest request
+    ) {
+
+        // Preserve the original HTTP status selected by the application.
+        HttpStatusCode status = exception.getStatusCode();
+
+        // Preserve the original reason intended for the client.
+        String message = exception.getReason();
+
+        // Provide a fallback when no reason was supplied.
+        if (message == null || message.isBlank()) {
+
+            message = status instanceof HttpStatus httpStatus
+                    ? httpStatus.getReasonPhrase()
+                    : "Request failed.";
+        }
+
+        return buildResponse(
+                status,
+                message,
                 request
         );
     }
@@ -842,45 +892,32 @@ public class GlobalExceptionHandler {
     /**
      * Creates the standard API error response.
      *
-     * All exception handlers use this method so that every error
-     * follows the same response structure.
-     *
-     * Centralizing response creation prevents duplication and makes
-     * future changes to ApiErrorResponse easier.
-     *
-     * @param status HTTP status to return
-     * @param message explanation intended for the API client
-     * @param request original HTTP request
-     * @return standardized HTTP error response
+     * Accepts HttpStatusCode so that both standard HTTP statuses
+     * and custom HTTP status codes can be preserved.
      */
     private ResponseEntity<ApiErrorResponse> buildResponse(
-            HttpStatus status,
+            HttpStatusCode status,
             String message,
             HttpServletRequest request
     ) {
 
-        // Capture the time at which the error response is generated.
+        // Resolve the standard HTTP description when available.
+        String error = status instanceof HttpStatus httpStatus
+                ? httpStatus.getReasonPhrase()
+                : "HTTP " + status.value();
+
         ApiErrorResponse response = new ApiErrorResponse(
                 Instant.now(),
-
-                // Numeric HTTP status, for example 404 or 500.
                 status.value(),
-
-                // Standard HTTP description, for example NOT_FOUND.
-                status.getReasonPhrase(),
-
-                // Error message intended for the client.
+                error,
                 message,
-
-                // Request path where the error occurred.
                 request.getRequestURI()
         );
 
-
-        // Return the response with its matching HTTP status code.
         return ResponseEntity
                 .status(status)
                 .body(response);
     }
+
 
 }
