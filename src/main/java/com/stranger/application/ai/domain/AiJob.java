@@ -176,6 +176,18 @@ public class AiJob {
     @Column(name = "version", nullable = false)
     private Long version;
 
+    // ============================================================
+    // WORKER LEASE
+    // ============================================================
+
+    // Unique token belonging to the worker processing this job.
+    @Column(name = "lease_token")
+    private UUID leaseToken;
+
+    // Time until which the current worker owns the job.
+    @Column(name = "lease_expires_at")
+    private Instant leaseExpiresAt;
+
 
     // ============================================================
     // CONSTRUCTOR
@@ -249,15 +261,59 @@ public class AiJob {
      *
      * A job cannot start before its availableAt timestamp.
      */
+    /**
+     * Marks a queued job as running without assigning a lease.
+     *
+     * Retained for compatibility with existing lifecycle operations.
+     *
+     * Background workers should use the overload that assigns
+     * a lease token and expiration timestamp.
+     */
     public void markRunning() {
+
+        markRunning(null, null);
+    }
+
+
+    /**
+     * Marks a queued job as running and assigns worker ownership.
+     *
+     * The lease token identifies the worker.
+     *
+     * The expiration timestamp determines when another worker
+     * can recover an abandoned job.
+     *
+     * @param leaseToken unique worker ownership token
+     * @param leaseExpiresAt lease expiration timestamp
+     */
+    public void markRunning(
+            UUID leaseToken,
+            Instant leaseExpiresAt
+    ) {
 
         requireStatus(AiJobStatus.QUEUED);
 
-        // Capture the current time for validation and timestamps.
+        // Both values must be supplied together.
+        if ((leaseToken == null) != (leaseExpiresAt == null)) {
+
+            throw new IllegalArgumentException(
+                    "Lease token and expiration must be supplied together."
+            );
+        }
+
+        if (leaseToken != null
+                && !leaseExpiresAt.isAfter(Instant.now())) {
+
+            throw new IllegalArgumentException(
+                    "Worker lease must expire in the future."
+            );
+        }
+
         Instant now = Instant.now();
 
-        // Prevent processing before the scheduled availability time.
+        // Do not process a job before its scheduled availability time.
         if (availableAt.isAfter(now)) {
+
             throw new IllegalStateException(
                     "AI job is not yet available for processing."
             );
@@ -265,6 +321,7 @@ public class AiJob {
 
         // Do not exceed the configured retry limit.
         if (attemptCount >= maxAttempts) {
+
             throw new IllegalStateException(
                     "Maximum processing attempts exceeded."
             );
@@ -272,19 +329,89 @@ public class AiJob {
 
         this.status = AiJobStatus.RUNNING;
 
-        // Count this processing attempt.
         this.attemptCount++;
 
-        // Preserve the first processing timestamp.
         if (this.startedAt == null) {
             this.startedAt = now;
         }
 
         this.statusMessage = "Processing started";
 
-        // Clear errors from the previous attempt.
+        // Clear errors from previous attempts.
         this.errorCode = null;
         this.errorMessage = null;
+
+        // Assign ownership to the current worker.
+        this.leaseToken = leaseToken;
+        this.leaseExpiresAt = leaseExpiresAt;
+    }
+
+    // ============================================================
+// LEASE OWNERSHIP AND RENEWAL
+// ============================================================
+
+    /**
+     * Checks whether the supplied worker still owns this job.
+     *
+     * An expired lease is considered lost even when no recovery
+     * worker has claimed the job yet.
+     */
+    public boolean isLeaseOwnedBy(
+            UUID expectedToken,
+            Instant now
+    ) {
+
+        return status == AiJobStatus.RUNNING
+                && expectedToken != null
+                && expectedToken.equals(leaseToken)
+                && leaseExpiresAt != null
+                && leaseExpiresAt.isAfter(now);
+    }
+
+
+    /**
+     * Renews the current worker lease.
+     *
+     * A worker cannot renew a lease that has already expired
+     * or belongs to another worker.
+     *
+     * @return true when renewal succeeds
+     */
+    public boolean renewLease(
+            UUID expectedToken,
+            Instant now,
+            Instant newLeaseExpiresAt
+    ) {
+
+        if (!isLeaseOwnedBy(expectedToken, now)) {
+            return false;
+        }
+
+        Objects.requireNonNull(
+                newLeaseExpiresAt,
+                "New lease expiration cannot be null."
+        );
+
+        if (!newLeaseExpiresAt.isAfter(now)) {
+
+            throw new IllegalArgumentException(
+                    "New lease expiration must be in the future."
+            );
+        }
+
+        this.leaseExpiresAt = newLeaseExpiresAt;
+
+        return true;
+    }
+
+
+    /**
+     * Removes worker ownership when a job leaves RUNNING state.
+     */
+    private void clearLease() {
+
+        this.leaseToken = null;
+        this.leaseExpiresAt = null;
     }
 
 
@@ -351,6 +478,8 @@ public class AiJob {
         this.statusMessage = "Processing completed";
 
         this.completedAt = Instant.now();
+
+        clearLease();
     }
 
 
@@ -371,6 +500,8 @@ public class AiJob {
         this.errorMessage = errorMessage;
 
         this.statusMessage = "Processing failed";
+
+        clearLease();
     }
 
 
@@ -403,6 +534,8 @@ public class AiJob {
 
         this.status = AiJobStatus.QUEUED;
 
+        clearLease();
+
         this.availableAt = retryAt;
 
         // Reset progress for the next attempt.
@@ -433,6 +566,8 @@ public class AiJob {
         this.cancelledAt = Instant.now();
 
         this.statusMessage = "Job cancelled";
+
+        clearLease();
     }
 
 

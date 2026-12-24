@@ -20,6 +20,28 @@ server:
 
 storeapp:
 
+  ai:
+
+    jobs:
+      # A worker must renew its lease before this duration expires.
+      lease-duration-seconds: 120
+
+
+    vlm:
+      # FastAPI service address.
+      base-url: ${STOREAPP_VLM_BASE_URL:http://localhost:8000}
+
+      # Maximum time allowed to establish a connection.
+      connect-timeout: 5s
+
+      # PaliGemma inference can take considerably longer
+      # than an ordinary HTTP request.
+      read-timeout: 180s
+
+      worker:
+        enabled: true
+        poll-delay-ms: 2000
+
   tinylink:
     short-code-length: 10
 

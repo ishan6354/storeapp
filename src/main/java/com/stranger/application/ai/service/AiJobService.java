@@ -19,6 +19,7 @@ import com.stranger.application.websocket.dto.AiJobProgressEventType;
 
 import lombok.RequiredArgsConstructor;
 
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
@@ -86,6 +87,18 @@ public class AiJobService {
 
     // Publishes application events for AI job lifecycle notifications.
     private final ApplicationEventPublisher eventPublisher;
+
+    /**
+     * Maximum time a worker can hold a job without renewing its lease.
+     */
+    /**
+     * Maximum time a worker can hold a job without renewing its lease.
+     *
+     * The initial value also supports tests that construct AiJobService
+     * directly instead of letting Spring inject its configuration.
+     */
+    @Value("${storeapp.ai.jobs.lease-duration-seconds:120}")
+    private long aiJobLeaseDurationSeconds = 120L;
 
 
     // ============================================================
@@ -855,5 +868,151 @@ public class AiJobService {
 
         // Register the event with Spring's application event system.
         eventPublisher.publishEvent(event);
+    }
+
+    // ============================================================
+    // FIND NEXT QUEUED JOB BY TYPE
+    // ============================================================
+
+    /**
+     * Retrieves the oldest available job matching the requested type.
+     *
+     * This prevents one AI worker from accidentally picking up
+     * jobs belonging to another AI integration.
+     *
+     * @param jobType type of job this worker supports
+     * @return next available matching job
+     */
+    @Transactional(readOnly = true)
+    public Optional<AiJob> findNextQueuedJob(AiJobType jobType) {
+
+        if (jobType == null) {
+            throw new InvalidRequestException(
+                    "AI job type is required."
+            );
+        }
+
+        return aiJobRepository
+                .findFirstByJobTypeAndStatusAndAvailableAtLessThanEqualOrderByCreatedAtAsc(
+                        jobType,
+                        AiJobStatus.QUEUED,
+                        Instant.now()
+                );
+    }
+
+    // ============================================================
+// ATOMICALLY CLAIM NEXT QUEUED JOB
+// ============================================================
+
+    /**
+     * Retrieves and starts the next available job of a specific type.
+     *
+     * The repository locks the selected PostgreSQL row using
+     * FOR UPDATE SKIP LOCKED.
+     *
+     * This prevents multiple StoreApp instances from claiming
+     * the same job simultaneously.
+     *
+     * The database lock is released when this transaction commits.
+     *
+     * @param jobType type of job supported by this worker
+     * @return claimed and running job, if one exists
+     */
+    @Transactional
+    public Optional<AiJob> claimNextQueuedJob(AiJobType jobType) {
+
+        // A non-positive duration would create an invalid lease.
+        if (aiJobLeaseDurationSeconds <= 0) {
+            throw new IllegalStateException(
+                    "AI job lease duration must be greater than zero."
+            );
+        }
+
+        // Use one timestamp for both the database query and lease calculation.
+        Instant claimTime = Instant.now();
+
+        return aiJobRepository.claimNextAvailableJob(
+                jobType.name(),
+                AiJobStatus.QUEUED.name(),
+                claimTime
+        ).map(job -> {
+
+            // Give this particular claim a unique ownership token.
+            UUID leaseToken = UUID.randomUUID();
+
+            // The worker must renew this lease before it expires.
+            Instant leaseExpiresAt = claimTime.plusSeconds(
+                    aiJobLeaseDurationSeconds
+            );
+
+            // Transition the job to RUNNING and attach its lease.
+            job.markRunning(leaseToken, leaseExpiresAt);
+
+            // Persist the status and lease within the same transaction.
+            AiJob claimedJob = aiJobRepository.save(job);
+
+            /*
+             * IMPORTANT:
+             * Keep your existing PROCESSING_STARTED event publication here.
+             * Do not remove or change its event type or payload.
+             */
+
+            return claimedJob;
+        });
+    }
+
+    /**
+     * Renews the lease belonging to the worker currently processing a job.
+     *
+     * A lease can only be renewed when:
+     * 1. The job is still RUNNING.
+     * 2. The supplied token matches the job's current lease token.
+     * 3. The existing lease has not expired.
+     *
+     * @param jobId the AI job identifier
+     * @param leaseToken the token assigned when the job was claimed
+     * @return true when the lease was successfully renewed
+     */
+    @Transactional
+    public boolean renewLease(UUID jobId, UUID leaseToken) {
+
+        // A missing identifier or token cannot establish lease ownership.
+        if (jobId == null || leaseToken == null) {
+            return false;
+        }
+
+        if (aiJobLeaseDurationSeconds <= 0) {
+            throw new IllegalStateException(
+                    "AI job lease duration must be greater than zero."
+            );
+        }
+
+        Instant now = Instant.now();
+
+        return aiJobRepository.findById(jobId)
+                .map(job -> {
+
+                    // Calculate the next expiration time.
+                    Instant newLeaseExpiresAt = now.plusSeconds(
+                            aiJobLeaseDurationSeconds
+                    );
+
+                    // The entity validates the current status, token and expiry.
+                    boolean renewed = job.renewLease(
+                            leaseToken,
+                            now,
+                            newLeaseExpiresAt
+                    );
+
+                    if (!renewed) {
+                        return false;
+                    }
+
+                    // Persist the updated lease expiration.
+                    aiJobRepository.save(job);
+
+                    return true;
+                })
+                .orElse(false);
     }
 }
