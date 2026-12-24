@@ -171,6 +171,17 @@ public class DistributedChunkMetadataService {
             UUID leaseToken
     ) {
 
+        // Lock the parent object.
+        if (lockObjectForReplicaFinalization(objectId) == null) {
+            return false;
+        }
+
+        // Lock the logical chunk.
+        if (chunkRepository.findForRepair(objectId, chunkNumber).isEmpty()) {
+            return false;
+        }
+
+        // Lock the replica.
         ObjectChunkReplica replica = replicaRepository
                 .findForRepairUpdate(objectId, chunkNumber, nodeId)
                 .orElse(null);
@@ -179,16 +190,19 @@ public class DistributedChunkMetadataService {
             return false;
         }
 
+        // Only AVAILABLE replicas can be verified.
         if (replica.getStatus() != ChunkReplicaStatus.AVAILABLE) {
             return false;
         }
 
-        // Only the current lease owner can record successful verification.
+        // Verify that the current coordinator owns the lease.
         if (!replica.ownsVerificationLease(leaseToken, Instant.now())) {
             return false;
         }
 
         replica.markVerified();
+
+        replicaRepository.saveAndFlush(replica);
 
         return true;
     }
@@ -460,31 +474,39 @@ public class DistributedChunkMetadataService {
             UUID leaseToken
     ) {
 
-        // Acquire an exclusive lock on the replica.
-        ObjectChunkReplica replica = replicaRepository.findForRepairUpdate(
-                        objectId,
-                        chunkNumber,
-                        nodeId
-                )
+        // Lock the parent object first.
+        if (lockObjectForReplicaFinalization(objectId) == null) {
+            return;
+        }
+
+        // Lock the logical chunk.
+        if (chunkRepository.findForRepair(objectId, chunkNumber).isEmpty()) {
+            return;
+        }
+
+        // Lock the replica.
+        ObjectChunkReplica replica = replicaRepository
+                .findForRepairUpdate(objectId, chunkNumber, nodeId)
                 .orElse(null);
 
         if (replica == null) {
             return;
         }
 
-        // Verify that this operation still owns the repair.
+        Instant now = Instant.now();
+
+        // Only the current repair owner can finalize the failure.
         if (replica.getStatus() != ChunkReplicaStatus.PENDING
-                || !leaseToken.equals(replica.getRepairLeaseToken())) {
+                || !Objects.equals(
+                leaseToken,
+                replica.getRepairLeaseToken()
+        )
+                || replica.getRepairLeaseUntil() == null
+                || !replica.getRepairLeaseUntil().isAfter(now)) {
+
             return;
         }
 
-        // An expired owner cannot modify the repair state.
-        if (replica.getRepairLeaseUntil() == null
-                || !replica.getRepairLeaseUntil().isAfter(Instant.now())) {
-            return;
-        }
-
-        // Only the current, unexpired owner can mark this attempt as failed.
         replica.markFailed();
 
         replicaRepository.saveAndFlush(replica);
@@ -499,31 +521,40 @@ public class DistributedChunkMetadataService {
             UUID leaseToken
     ) {
 
-        // Lock the replica before changing its status.
-        ObjectChunkReplica replica = replicaRepository.findForRepairUpdate(
-                        objectId,
-                        chunkNumber,
-                        nodeId
-                )
+        // Lock the parent object first.
+        if (lockObjectForReplicaFinalization(objectId) == null) {
+            return false;
+        }
+
+        // Lock the logical chunk.
+        if (chunkRepository.findForRepair(objectId, chunkNumber).isEmpty()) {
+            return false;
+        }
+
+        // Lock the individual replica.
+        ObjectChunkReplica replica = replicaRepository
+                .findForRepairUpdate(objectId, chunkNumber, nodeId)
                 .orElse(null);
 
         if (replica == null) {
             return false;
         }
 
-        // Only the current repair owner can mark this replica CORRUPT.
+        Instant now = Instant.now();
+
+        // Verify current ownership and lease expiration.
         if (replica.getStatus() != ChunkReplicaStatus.PENDING
-                || !leaseToken.equals(replica.getRepairLeaseToken())) {
+                || !Objects.equals(
+                leaseToken,
+                replica.getRepairLeaseToken()
+        )
+                || replica.getRepairLeaseUntil() == null
+                || !replica.getRepairLeaseUntil().isAfter(now)) {
+
             return false;
         }
 
-        // An expired repair owner cannot modify the replica.
-        if (replica.getRepairLeaseUntil() == null
-                || !replica.getRepairLeaseUntil().isAfter(Instant.now())) {
-            return false;
-        }
-
-        // Transition into the existing corrupt-replica cleanup lifecycle.
+        // Transition into the corrupt-replica cleanup lifecycle.
         replica.markCorrupt();
 
         replicaRepository.saveAndFlush(replica);
@@ -541,7 +572,17 @@ public class DistributedChunkMetadataService {
             UUID leaseToken
     ) {
 
-        // Lock the replica before changing its status.
+        // Lock the parent object.
+        if (lockObjectForReplicaFinalization(objectId) == null) {
+            return false;
+        }
+
+        // Lock the logical chunk.
+        if (chunkRepository.findForRepair(objectId, chunkNumber).isEmpty()) {
+            return false;
+        }
+
+        // Lock the individual replica.
         ObjectChunkReplica replica = replicaRepository
                 .findForRepairUpdate(objectId, chunkNumber, nodeId)
                 .orElse(null);
@@ -554,13 +595,15 @@ public class DistributedChunkMetadataService {
             return false;
         }
 
-        // Verify that this coordinator still owns an unexpired cleanup lease.
+        // Verify current cleanup ownership.
         if (!replica.ownsCleanup(leaseToken, Instant.now())) {
             return false;
         }
 
-        // Record that the corrupted physical file has been removed.
+        // Record successful physical cleanup.
         replica.markMissing();
+
+        replicaRepository.saveAndFlush(replica);
 
         return true;
     }
@@ -792,7 +835,7 @@ public class DistributedChunkMetadataService {
             UUID leaseToken
     ) {
         // Lock the parent object to coordinate with object deletion.
-        if (objectRepository.findForDeletion(objectId).isEmpty()) {
+        if (lockObjectForReplicaFinalization(objectId) == null) {
             return;
         }
 
@@ -839,7 +882,38 @@ public class DistributedChunkMetadataService {
             UUID leaseToken
     ) {
 
-        // Lock the replica before releasing its lease.
+        /*
+         * STEP 1: Lock the parent object.
+         *
+         * We deliberately do not require the object to be ACTIVE.
+         *
+         * Releasing an existing cleanup lease must remain possible
+         * even when deletion has started.
+         */
+        StoredObject object = objectRepository
+                .findForDeletion(objectId)
+                .orElse(null);
+
+        if (object == null) {
+            return;
+        }
+
+
+        /*
+         * STEP 2: Lock the logical chunk.
+         *
+         * Maintain the established locking order:
+         *
+         * OBJECT -> CHUNK -> REPLICA
+         */
+        if (chunkRepository.findForRepair(objectId, chunkNumber).isEmpty()) {
+            return;
+        }
+
+
+        /*
+         * STEP 3: Lock the individual replica.
+         */
         ObjectChunkReplica replica = replicaRepository
                 .findForRepairUpdate(objectId, chunkNumber, nodeId)
                 .orElse(null);
@@ -848,14 +922,26 @@ public class DistributedChunkMetadataService {
             return;
         }
 
-        // Only release the lease if this operation still owns its token.
-        if (leaseToken != null
-                && leaseToken.equals(replica.getCleanupLeaseToken())) {
 
-            replica.releaseCleanup();
-
-            replicaRepository.saveAndFlush(replica);
+        /*
+         * STEP 4: Verify ownership.
+         *
+         * Never release a cleanup lease belonging to another coordinator.
+         */
+        if (leaseToken == null
+                || !leaseToken.equals(replica.getCleanupLeaseToken())) {
+            return;
         }
+
+
+        /*
+         * STEP 5: Release this coordinator's cleanup lease.
+         */
+        replica.releaseCleanup();
+
+
+        // Persist the updated cleanup ownership state.
+        replicaRepository.saveAndFlush(replica);
     }
 
     @Transactional
@@ -866,6 +952,41 @@ public class DistributedChunkMetadataService {
             UUID leaseToken
     ) {
 
+        /*
+         * STEP 1: Validate the supplied ownership token.
+         */
+        if (leaseToken == null) {
+            return false;
+        }
+
+
+        /*
+         * STEP 2: Lock the parent object.
+         *
+         * Do not reject DELETING objects here.
+         *
+         * Lease release is necessary even when deletion is underway.
+         */
+        StoredObject object = objectRepository
+                .findForDeletion(objectId)
+                .orElse(null);
+
+        if (object == null) {
+            return false;
+        }
+
+
+        /*
+         * STEP 3: Lock the logical chunk.
+         */
+        if (chunkRepository.findForRepair(objectId, chunkNumber).isEmpty()) {
+            return false;
+        }
+
+
+        /*
+         * STEP 4: Lock the individual replica.
+         */
         ObjectChunkReplica replica = replicaRepository
                 .findForRepairUpdate(objectId, chunkNumber, nodeId)
                 .orElse(null);
@@ -874,12 +995,25 @@ public class DistributedChunkMetadataService {
             return false;
         }
 
-        // Never release another coordinator's lease.
+
+        /*
+         * STEP 5: Verify ownership.
+         *
+         * A coordinator cannot release another coordinator's lease.
+         */
         if (!leaseToken.equals(replica.getCleanupLeaseToken())) {
             return false;
         }
 
+
+        /*
+         * STEP 6: Release the cleanup lease.
+         */
         replica.releaseCleanup();
+
+
+        // Persist the updated ownership state.
+        replicaRepository.saveAndFlush(replica);
 
         return true;
     }
@@ -895,7 +1029,8 @@ public class DistributedChunkMetadataService {
      */
 
     @Transactional
-    public void renewRepairLease(
+    public void
+    renewRepairLease(
             UUID objectId,
             int chunkNumber,
             String nodeId,
@@ -1050,7 +1185,6 @@ public class DistributedChunkMetadataService {
         replicaRepository.saveAndFlush(replica);
     }
 
-    // Verify that the calling repair operation still owns the replica.
     private ObjectChunkReplica getOwnedRepair(
             UUID objectId,
             int chunkNumber,
@@ -1058,12 +1192,33 @@ public class DistributedChunkMetadataService {
             UUID leaseToken
     ) {
 
-        ObjectChunkReplicaId replicaId = new ObjectChunkReplicaId(
-                objectId,
-                chunkNumber,
-                nodeId
-        );
+        /*
+         * STEP 1: Lock the parent object.
+         *
+         * This coordinates repair finalization with deletion.
+         */
+        if (lockObjectForReplicaFinalization(objectId) == null) {
 
+            throw new ObjectStateConflictException(
+                    "Cannot finalize repair because deletion owns the object."
+            );
+        }
+
+
+        /*
+         * STEP 2: Lock the logical chunk.
+         */
+        if (chunkRepository.findForRepair(objectId, chunkNumber).isEmpty()) {
+
+            throw new ObjectStateConflictException(
+                    "The logical chunk is no longer available."
+            );
+        }
+
+
+        /*
+         * STEP 3: Lock the individual replica.
+         */
         ObjectChunkReplica replica = replicaRepository.findForRepairUpdate(
                         objectId,
                         chunkNumber,
@@ -1072,23 +1227,33 @@ public class DistributedChunkMetadataService {
                 .orElseThrow(() -> new IllegalStateException(
                         "Repair replica metadata was not found."
                 ));
-        // Check that the replica is pending and the token matches.
+
+
+        Instant now = Instant.now();
+
+
+        // STEP 4: Verify repair ownership.
         if (replica.getStatus() != ChunkReplicaStatus.PENDING
-                || !leaseToken.equals(replica.getRepairLeaseToken())) {
+                || !Objects.equals(
+                leaseToken,
+                replica.getRepairLeaseToken()
+        )) {
 
             throw new ObjectStateConflictException(
                     "This repair operation no longer owns the replica."
             );
         }
 
-        // An expired operation cannot finalize its repair.
+
+        // STEP 5: Reject expired repair ownership.
         if (replica.getRepairLeaseUntil() == null
-                || !replica.getRepairLeaseUntil().isAfter(Instant.now())) {
+                || !replica.getRepairLeaseUntil().isAfter(now)) {
 
             throw new ObjectStateConflictException(
                     "The repair lease has expired."
             );
         }
+
 
         return replica;
     }
@@ -1272,7 +1437,7 @@ public class DistributedChunkMetadataService {
                 .orElse(null);
 
         // Ignore verification results if the object is no longer active.
-        if (object == null || object.getStatus() != ObjectStatus.ACTIVE) {
+        if (lockObjectForReplicaFinalization(objectId) == null) {
             return false;
         }
 
@@ -1319,7 +1484,7 @@ public class DistributedChunkMetadataService {
                 .orElse(null);
 
         // Ignore verification results if the object is no longer active.
-        if (object == null || object.getStatus() != ObjectStatus.ACTIVE) {
+        if (lockObjectForReplicaFinalization(objectId) == null) {
             return false;
         }
 
@@ -1644,5 +1809,53 @@ public class DistributedChunkMetadataService {
                         && replica.getCleanupLeaseUntil().isAfter(now);
 
         return repairActive || verificationActive || cleanupActive;
+    }
+    /**
+     * Locks the parent object before a replica operation is finalized.
+     *
+     * An existing operation may finish while deletion is deferred.
+     * However, it must not modify replica metadata after another
+     * coordinator acquires an active deletion lease.
+     *
+     * Returns null when:
+     * - The object no longer exists.
+     * - The object is neither ACTIVE nor DELETING.
+     * - Another coordinator currently owns deletion.
+     *
+     * IMPORTANT:
+     *
+     * This method must be called from an active transaction.
+     */
+    private StoredObject lockObjectForReplicaFinalization(UUID objectId) {
+
+        // Acquire the parent-object lock first.
+        StoredObject object = objectRepository
+                .findForDeletion(objectId)
+                .orElse(null);
+
+        if (object == null) {
+            return null;
+        }
+
+        // Only ACTIVE and DELETING objects can have existing replica operations.
+        if (object.getStatus() != ObjectStatus.ACTIVE
+                && object.getStatus() != ObjectStatus.DELETING) {
+
+            return null;
+        }
+
+        Instant now = Instant.now();
+
+        // Check whether another coordinator owns a valid deletion lease.
+        boolean deletionLeaseActive =
+                object.getDeletionLeaseToken() != null
+                        && object.getDeletionLeaseUntil() != null
+                        && object.getDeletionLeaseUntil().isAfter(now);
+
+        if (deletionLeaseActive) {
+            return null;
+        }
+
+        return object;
     }
 }

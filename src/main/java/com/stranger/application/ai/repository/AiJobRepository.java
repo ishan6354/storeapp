@@ -4,9 +4,11 @@ import com.stranger.application.ai.domain.AiJob;
 import com.stranger.application.ai.domain.AiJobStatus;
 import com.stranger.application.ai.domain.AiJobType;
 
+import jakarta.persistence.LockModeType;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
@@ -123,5 +125,47 @@ public interface AiJobRepository extends JpaRepository<AiJob, UUID> {
             @Param("jobType") String jobType,
             @Param("status") String status,
             @Param("now") Instant now
+    );
+
+    // ============================================================
+// 7. RETRIEVE JOB WITH A DATABASE WRITE LOCK
+// ============================================================
+
+    /**
+     * Retrieves and locks an AI job until the surrounding transaction
+     * commits or rolls back.
+     *
+     * This serializes lease renewal and job-state transitions.
+     */
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("""
+        SELECT job
+        FROM AiJob job
+        WHERE job.id = :jobId
+        """)
+    Optional<AiJob> findByIdForUpdate(
+            @Param("jobId") UUID jobId
+    );
+
+
+// ============================================================
+// 8. RETRIEVE USER-OWNED JOB WITH A DATABASE WRITE LOCK
+// ============================================================
+
+    /**
+     * Retrieves and locks a job belonging to a particular user.
+     *
+     * Used when cancellation must invalidate an active worker's lease.
+     */
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("""
+        SELECT job
+        FROM AiJob job
+        WHERE job.id = :jobId
+          AND job.ownerId = :ownerId
+        """)
+    Optional<AiJob> findByIdAndOwnerIdForUpdate(
+            @Param("jobId") UUID jobId,
+            @Param("ownerId") UUID ownerId
     );
 }

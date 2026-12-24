@@ -386,7 +386,13 @@ public class AiJobService {
             UUID ownerId
     ) {
 
-        AiJob job = getOwnedJob(jobId, ownerId);
+        validateIdentifiers(jobId, ownerId);
+
+        AiJob job = aiJobRepository
+                .findByIdAndOwnerIdForUpdate(jobId, ownerId)
+                .orElseThrow(() ->
+                        new AiJobNotFoundException(jobId)
+                );
 
         AiJob updatedJob;
 
@@ -555,6 +561,250 @@ public class AiJobService {
         );
 
         return updatedJob;
+    }
+
+    /**
+     * Updates progress only when the caller still owns the active lease.
+     *
+     * The ownership check and progress update happen under the same
+     * database transaction and row lock.
+     */
+    @Transactional
+    public AiJob updateProgress(
+            UUID jobId,
+            UUID leaseToken,
+            int progressPercent,
+            String statusMessage
+    ) {
+
+        if (progressPercent < 0 || progressPercent > 100) {
+            throw new InvalidRequestException(
+                    "Progress must be between 0 and 100."
+            );
+        }
+
+        if (statusMessage != null && statusMessage.length() > 500) {
+            throw new InvalidRequestException(
+                    "Status message cannot exceed 500 characters."
+            );
+        }
+
+        AiJob job = getJobWithActiveLease(jobId, leaseToken);
+
+        try {
+
+            job.updateProgress(
+                    progressPercent,
+                    statusMessage
+            );
+
+            AiJob updatedJob = aiJobRepository.save(job);
+
+            publishProgressEvent(
+                    updatedJob,
+                    AiJobProgressEventType.PROGRESS_UPDATED
+            );
+
+            return updatedJob;
+
+        } catch (IllegalStateException exception) {
+
+            throw new ObjectStateConflictException(
+                    "AI job is not currently running."
+            );
+
+        } catch (IllegalArgumentException exception) {
+
+            throw new InvalidRequestException(
+                    exception.getMessage()
+            );
+        }
+    }
+
+    /**
+     * Completes a job only when the caller still owns its active lease.
+     *
+     * A stale worker cannot overwrite the result of a newer worker.
+     */
+    @Transactional
+    public AiJob completeJob(
+            UUID jobId,
+            UUID leaseToken,
+            UUID outputObjectId,
+            String resultPayload
+    ) {
+
+        AiJob job = getJobWithActiveLease(jobId, leaseToken);
+
+        if (job.getJobType() == AiJobType.IMAGE_GENERATION
+                && outputObjectId == null) {
+
+            throw new InvalidRequestException(
+                    "Image generation requires an output object."
+            );
+        }
+
+        if (outputObjectId != null) {
+
+            objectRepository.findByIdAndOwnerIdAndStatus(
+                    outputObjectId,
+                    job.getOwnerId(),
+                    ObjectStatus.ACTIVE
+            ).orElseThrow(() ->
+                    new ObjectNotFoundException(outputObjectId)
+            );
+        }
+
+        try {
+
+            job.complete(
+                    outputObjectId,
+                    resultPayload
+            );
+
+            AiJob updatedJob = aiJobRepository.save(job);
+
+            publishProgressEvent(
+                    updatedJob,
+                    AiJobProgressEventType.JOB_COMPLETED
+            );
+
+            return updatedJob;
+
+        } catch (IllegalStateException exception) {
+
+            throw new ObjectStateConflictException(
+                    "AI job cannot be completed in its current state."
+            );
+
+        } catch (IllegalArgumentException exception) {
+
+            throw new InvalidRequestException(
+                    exception.getMessage()
+            );
+        }
+    }
+
+    /**
+     * Records a processing failure and optionally schedules a retry.
+     *
+     * Both transitions occur within one transaction.
+     *
+     * The worker must still own the active lease when this operation begins.
+     *
+     * @param jobId AI job identifier
+     * @param leaseToken current ownership token
+     * @param errorCode machine-readable error code
+     * @param errorMessage sanitized error message
+     * @param retryAt optional retry timestamp; null means no retry
+     * @return updated job
+     */
+    @Transactional
+    public AiJob failJobAndMaybeScheduleRetry(
+            UUID jobId,
+            UUID leaseToken,
+            String errorCode,
+            String errorMessage,
+            Instant retryAt
+    ) {
+
+        if (errorCode != null && errorCode.length() > 100) {
+            throw new InvalidRequestException(
+                    "Error code cannot exceed 100 characters."
+            );
+        }
+
+        if (errorMessage != null && errorMessage.length() > 1000) {
+            throw new InvalidRequestException(
+                    "Error message cannot exceed 1000 characters."
+            );
+        }
+
+        AiJob job = getJobWithActiveLease(jobId, leaseToken);
+
+        try {
+
+            // First transition: RUNNING -> FAILED.
+            job.fail(
+                    errorCode,
+                    errorMessage
+            );
+
+            publishProgressEvent(
+                    job,
+                    AiJobProgressEventType.JOB_FAILED
+            );
+
+            /*
+             * Retry only if:
+             * - A retry timestamp was supplied.
+             * - The job has remaining attempts.
+             */
+            if (retryAt != null
+                    && job.getAttemptCount() < job.getMaxAttempts()) {
+
+                // Second transition: FAILED -> QUEUED.
+                job.scheduleRetry(retryAt);
+
+                AiJob updatedJob = aiJobRepository.save(job);
+
+                publishProgressEvent(
+                        updatedJob,
+                        AiJobProgressEventType.RETRY_SCHEDULED
+                );
+
+                return updatedJob;
+            }
+
+            return aiJobRepository.save(job);
+
+        } catch (IllegalStateException exception) {
+
+            throw new ObjectStateConflictException(
+                    "AI job cannot be marked as failed or retried."
+            );
+
+        } catch (IllegalArgumentException exception) {
+
+            throw new InvalidRequestException(
+                    exception.getMessage()
+            );
+        }
+    }
+
+    /**
+     * Retrieves a job under a database write lock and verifies lease ownership.
+     *
+     * Any worker with an expired, invalidated, or outdated token is rejected.
+     *
+     * @param jobId AI job identifier
+     * @param leaseToken worker ownership token
+     * @return locked job belonging to the current lease owner
+     */
+    private AiJob getJobWithActiveLease(
+            UUID jobId,
+            UUID leaseToken
+    ) {
+
+        if (jobId == null || leaseToken == null) {
+            throw new AiJobLeaseLostException(
+                    "AI job ID and lease token are required."
+            );
+        }
+
+        AiJob job = aiJobRepository.findByIdForUpdate(jobId)
+                .orElseThrow(() ->
+                        new AiJobNotFoundException(jobId)
+                );
+
+        if (!job.isLeaseOwnedBy(leaseToken, Instant.now())) {
+
+            throw new AiJobLeaseLostException(
+                    "Worker no longer owns the lease for AI job " + jobId
+            );
+        }
+
+        return job;
     }
 
 
@@ -951,6 +1201,11 @@ public class AiJobService {
             // Persist the status and lease within the same transaction.
             AiJob claimedJob = aiJobRepository.save(job);
 
+            publishProgressEvent(
+                    claimedJob,
+                    AiJobProgressEventType.PROCESSING_STARTED
+            );
+
             /*
              * IMPORTANT:
              * Keep your existing PROCESSING_STARTED event publication here.
@@ -973,10 +1228,19 @@ public class AiJobService {
      * @param leaseToken the token assigned when the job was claimed
      * @return true when the lease was successfully renewed
      */
+    /**
+     * Renews the lease belonging to the worker currently processing a job.
+     *
+     * The database row is locked while ownership is checked and the
+     * lease expiration is updated.
+     *
+     * @param jobId AI job identifier
+     * @param leaseToken ownership token assigned during claiming
+     * @return true if the lease was successfully renewed
+     */
     @Transactional
     public boolean renewLease(UUID jobId, UUID leaseToken) {
 
-        // A missing identifier or token cannot establish lease ownership.
         if (jobId == null || leaseToken == null) {
             return false;
         }
@@ -989,30 +1253,31 @@ public class AiJobService {
 
         Instant now = Instant.now();
 
-        return aiJobRepository.findById(jobId)
-                .map(job -> {
+        Optional<AiJob> optionalJob =
+                aiJobRepository.findByIdForUpdate(jobId);
 
-                    // Calculate the next expiration time.
-                    Instant newLeaseExpiresAt = now.plusSeconds(
-                            aiJobLeaseDurationSeconds
-                    );
+        if (optionalJob.isEmpty()) {
+            return false;
+        }
 
-                    // The entity validates the current status, token and expiry.
-                    boolean renewed = job.renewLease(
-                            leaseToken,
-                            now,
-                            newLeaseExpiresAt
-                    );
+        AiJob job = optionalJob.get();
 
-                    if (!renewed) {
-                        return false;
-                    }
+        Instant newLeaseExpiresAt = now.plusSeconds(
+                aiJobLeaseDurationSeconds
+        );
 
-                    // Persist the updated lease expiration.
-                    aiJobRepository.save(job);
+        boolean renewed = job.renewLease(
+                leaseToken,
+                now,
+                newLeaseExpiresAt
+        );
 
-                    return true;
-                })
-                .orElse(false);
+        if (!renewed) {
+            return false;
+        }
+
+        aiJobRepository.save(job);
+
+        return true;
     }
 }

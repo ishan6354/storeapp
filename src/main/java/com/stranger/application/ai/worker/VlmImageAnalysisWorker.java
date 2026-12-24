@@ -8,7 +8,10 @@ import com.stranger.application.ai.domain.AiJobStatus;
 import com.stranger.application.ai.domain.AiJobType;
 
 import com.stranger.application.ai.dto.response.VlmInferenceResponse;
+import com.stranger.application.ai.service.AiJobLeaseHeartbeatService;
+import com.stranger.application.ai.service.AiJobLeaseLostException;
 import com.stranger.application.ai.service.AiJobService;
+import com.stranger.application.ai.service.AiJobLeaseHeartbeatService.Lease;
 
 import com.stranger.application.service.ObjectService;
 import com.stranger.application.service.records.ObjectDownload;
@@ -90,6 +93,8 @@ public class VlmImageAnalysisWorker {
 
     private final ObjectMapper objectMapper;
 
+    private final AiJobLeaseHeartbeatService heartbeatService;
+
 
     /**
      * Constructs the VLM background worker.
@@ -98,7 +103,8 @@ public class VlmImageAnalysisWorker {
             AiJobService aiJobService,
             ObjectService objectService,
             VlmClient vlmClient,
-            ObjectMapper objectMapper
+            ObjectMapper objectMapper,
+            AiJobLeaseHeartbeatService heartbeatService
     ) {
 
         this.aiJobService = aiJobService;
@@ -108,6 +114,8 @@ public class VlmImageAnalysisWorker {
         this.vlmClient = vlmClient;
 
         this.objectMapper = objectMapper;
+
+        this.heartbeatService = heartbeatService;
     }
 
 
@@ -131,15 +139,6 @@ public class VlmImageAnalysisWorker {
 
         try {
 
-            /*
-             * Atomically claim a job.
-             *
-             * The service uses PostgreSQL FOR UPDATE SKIP LOCKED
-             * so another application instance cannot claim
-             * the same queued job simultaneously.
-             *
-             * The returned job is already marked RUNNING.
-             */
             Optional<AiJob> nextJob =
                     aiJobService.claimNextQueuedJob(
                             AiJobType.IMAGE_ANALYSIS
@@ -151,17 +150,47 @@ public class VlmImageAnalysisWorker {
 
             AiJob job = nextJob.get();
 
+            UUID leaseToken = job.getLeaseToken();
+
+            if (leaseToken == null) {
+
+                log.error(
+                        "Claimed VLM job {} has no lease token. "
+                                + "The job cannot safely be processed.",
+                        job.getId()
+                );
+
+                return;
+            }
+
             log.info(
                     "Claimed VLM image-analysis job {}.",
                     job.getId()
             );
 
-            // Execute inference outside the database claim transaction.
-            processClaimedJob(job);
+            /*
+             * Start lease renewal immediately after claiming.
+             *
+             * The heartbeat automatically stops when processing
+             * finishes or an exception exits this block.
+             */
+            try (Lease lease = heartbeatService.start(
+                    job.getId(),
+                    leaseToken
+            )) {
+
+                processClaimedJob(job, lease);
+            }
+
+        } catch (AiJobLeaseLostException exception) {
+
+            log.warn(
+                    "VLM worker lost lease ownership while processing a job.",
+                    exception
+            );
 
         } catch (Exception exception) {
 
-            // A queue polling failure must not stop future executions.
             log.error(
                     "Unexpected error while polling the VLM job queue.",
                     exception
@@ -179,15 +208,26 @@ public class VlmImageAnalysisWorker {
      *
      * @param job job already transitioned to RUNNING
      */
-    private void processClaimedJob(AiJob job) {
+    /**
+     * Processes a claimed job while maintaining its lease.
+     *
+     * All progress and completion operations use the lease token.
+     * This prevents an expired worker from modifying a job claimed
+     * by another worker.
+     */
+    private void processClaimedJob(
+            AiJob job,
+            Lease lease
+    ) {
 
         UUID jobId = job.getId();
+        UUID leaseToken = job.getLeaseToken();
 
         try {
 
-            // ----------------------------------------------------
-            // STEP 1: CHECK JOB STATUS
-            // ----------------------------------------------------
+            // STEP 1: Verify the job is still eligible for processing.
+
+            lease.assertOwned();
 
             if (!isJobRunning(job)) {
 
@@ -199,16 +239,15 @@ public class VlmImageAnalysisWorker {
                 return;
             }
 
-            aiJobService.updateProgress(
-                    jobId,
+            updateProgress(
+                    job,
+                    lease,
                     5,
                     "Preparing image analysis."
             );
 
 
-            // ----------------------------------------------------
-            // STEP 2: VALIDATE INPUT OBJECT
-            // ----------------------------------------------------
+            // STEP 2: Validate the input object.
 
             UUID inputObjectId = job.getInputObjectId();
 
@@ -219,31 +258,20 @@ public class VlmImageAnalysisWorker {
                 );
             }
 
-            /*
-             * ObjectService performs the normal StoreApp checks:
-             *
-             * - Object must exist.
-             * - Object must belong to this user.
-             * - Object must be ACTIVE.
-             * - Object integrity must be verified.
-             *
-             * This also supports distributed-object reconstruction.
-             */
             ObjectDownload download = objectService.download(
                     inputObjectId,
                     job.getOwnerId()
             );
 
-            aiJobService.updateProgress(
-                    jobId,
+            updateProgress(
+                    job,
+                    lease,
                     20,
                     "Retrieved input image."
             );
 
 
-            // ----------------------------------------------------
-            // STEP 3: READ IMAGE DATA
-            // ----------------------------------------------------
+            // STEP 3: Read the stored image.
 
             Resource resource = download.resource();
 
@@ -252,12 +280,6 @@ public class VlmImageAnalysisWorker {
             try (InputStream inputStream =
                          resource.getInputStream()) {
 
-                /*
-                 * Read at most 10 MB plus one byte.
-                 *
-                 * This prevents an unexpectedly large stored object
-                 * from consuming unlimited worker memory.
-                 */
                 imageBytes = inputStream.readNBytes(
                         MAX_IMAGE_SIZE_BYTES + 1
                 );
@@ -277,10 +299,6 @@ public class VlmImageAnalysisWorker {
                 );
             }
 
-            /*
-             * Retrieve the original filename and MIME type
-             * from the stored object's metadata.
-             */
             String filename =
                     download.metadata().getOriginalFilename();
 
@@ -288,23 +306,22 @@ public class VlmImageAnalysisWorker {
                     download.metadata().getContentType();
 
 
-            // ----------------------------------------------------
-            // STEP 4: READ REQUEST PARAMETERS
-            // ----------------------------------------------------
+            // STEP 4: Parse image-analysis parameters.
 
             ImageAnalysisParameters parameters =
                     parseParameters(job.getRequestPayload());
 
-            aiJobService.updateProgress(
-                    jobId,
+            updateProgress(
+                    job,
+                    lease,
                     35,
                     "Image prepared. Sending request to PaliGemma."
             );
 
 
-            // ----------------------------------------------------
-            // STEP 5: CHECK CANCELLATION BEFORE INFERENCE
-            // ----------------------------------------------------
+            // STEP 5: Check cancellation and lease ownership.
+
+            lease.assertOwned();
 
             if (!isJobRunning(job)) {
 
@@ -317,27 +334,13 @@ public class VlmImageAnalysisWorker {
             }
 
 
-            // ----------------------------------------------------
-            // STEP 6: CALL FASTAPI
-            // ----------------------------------------------------
+            // STEP 6: Perform VLM inference.
 
             log.info(
                     "Sending image-analysis job {} to FastAPI.",
                     jobId
             );
 
-            /*
-             * VlmClient sends:
-             *
-             * image
-             * prompt
-             * max_tokens_to_generate
-             * temperature
-             * top_p
-             * do_sample
-             *
-             * to the running PaliGemma service.
-             */
             VlmInferenceResponse result =
                     vlmClient.analyzeImage(
                             imageBytes,
@@ -351,21 +354,21 @@ public class VlmImageAnalysisWorker {
                     );
 
 
-            // ----------------------------------------------------
-            // STEP 7: CHECK CANCELLATION AFTER INFERENCE
-            // ----------------------------------------------------
+            // STEP 7: Verify ownership after inference.
 
             /*
-             * PaliGemma inference cannot currently be interrupted
-             * by this Java worker.
+             * Inference may take longer than the original lease.
              *
-             * If the user cancelled the job during inference,
-             * do not overwrite its CANCELLED status with COMPLETED.
+             * The heartbeat renews the lease during inference.
+             * If renewal fails, this check prevents the worker
+             * from attempting to publish an obsolete result.
              */
+            lease.assertOwned();
+
             if (!isJobRunning(job)) {
 
                 log.info(
-                        "VLM job {} was cancelled during inference.",
+                        "VLM job {} is no longer running after inference.",
                         jobId
                 );
 
@@ -373,19 +376,11 @@ public class VlmImageAnalysisWorker {
             }
 
 
-            // ----------------------------------------------------
-            // STEP 8: SAVE GENERATED ANSWER
-            // ----------------------------------------------------
+            // STEP 8: Complete using the original lease token.
 
-            /*
-             * IMAGE_ANALYSIS produces a textual result.
-             *
-             * It does not create a new StoreApp object.
-             *
-             * The answer is stored directly in result_payload.
-             */
             aiJobService.completeJob(
                     jobId,
+                    leaseToken,
                     null,
                     result.answer()
             );
@@ -396,16 +391,24 @@ public class VlmImageAnalysisWorker {
                     result.generationTimeSeconds()
             );
 
-        } catch (IllegalArgumentException exception) {
+        } catch (AiJobLeaseLostException exception) {
 
             /*
-             * Invalid input is permanent.
+             * Never attempt failure or retry updates after losing ownership.
              *
-             * Retrying malformed image data or invalid model
-             * parameters would not fix the problem.
+             * Another worker may already be processing this job.
              */
+            log.warn(
+                    "Stopping VLM job {} because its lease ownership was lost.",
+                    jobId,
+                    exception
+            );
+
+        } catch (IllegalArgumentException exception) {
+
             handleFailure(
                     job,
+                    lease,
                     "INVALID_IMAGE_ANALYSIS_REQUEST",
                     "The image-analysis request contains invalid input.",
                     false,
@@ -414,13 +417,9 @@ public class VlmImageAnalysisWorker {
 
         } catch (Exception exception) {
 
-            /*
-             * Network failures, unavailable FastAPI instances,
-             * storage read failures and other unexpected problems
-             * may be temporary.
-             */
             handleFailure(
                     job,
+                    lease,
                     "VLM_PROCESSING_FAILED",
                     "The image-analysis request could not be completed.",
                     true,
@@ -448,6 +447,29 @@ public class VlmImageAnalysisWorker {
         );
 
         return currentJob.getStatus() == AiJobStatus.RUNNING;
+    }
+
+    /**
+     * Updates progress only after checking local heartbeat state.
+     *
+     * AiJobService independently verifies the lease token and expiration
+     * under a PostgreSQL row lock.
+     */
+    private void updateProgress(
+            AiJob job,
+            Lease lease,
+            int progressPercent,
+            String statusMessage
+    ) {
+
+        lease.assertOwned();
+
+        aiJobService.updateProgress(
+                job.getId(),
+                job.getLeaseToken(),
+                progressPercent,
+                statusMessage
+        );
     }
 
 
@@ -638,8 +660,15 @@ public class VlmImageAnalysisWorker {
      *
      * The maximum number of attempts comes from AiJob.
      */
+    /**
+     * Records a processing failure and optionally schedules a retry.
+     *
+     * The operation verifies lease ownership and performs the failure
+     * and retry transitions atomically.
+     */
     private void handleFailure(
             AiJob job,
+            Lease lease,
             String errorCode,
             String safeErrorMessage,
             boolean retryable,
@@ -656,58 +685,60 @@ public class VlmImageAnalysisWorker {
 
         try {
 
-            // Recheck the database before changing job state.
-            AiJob currentJob = aiJobService.getJob(
-                    jobId,
-                    job.getOwnerId()
-            );
+            // Do not modify job state if heartbeat ownership was lost.
+            lease.assertOwned();
 
-            /*
-             * Do not change jobs that were cancelled or otherwise
-             * moved to a terminal state while processing.
-             */
-            if (currentJob.getStatus() != AiJobStatus.RUNNING) {
-
-                log.info(
-                        "Skipping failure update because job {} is no longer running.",
-                        jobId
-                );
-
-                return;
-            }
-
-            // Record the current failed attempt.
-            aiJobService.failJob(
-                    jobId,
-                    errorCode,
-                    safeErrorMessage
-            );
+            Instant retryAt = null;
 
             int attemptCount = job.getAttemptCount();
-
             int maxAttempts = job.getMaxAttempts();
 
-            // Retry only when the failure is retryable.
             if (retryable && attemptCount < maxAttempts) {
 
                 long retryDelaySeconds =
                         calculateRetryDelay(attemptCount);
 
-                Instant retryAt = Instant.now().plusSeconds(
+                retryAt = Instant.now().plusSeconds(
                         retryDelaySeconds
                 );
+            }
 
-                aiJobService.scheduleRetry(
+            /*
+             * The service verifies the lease token and current expiration.
+             *
+             * Failure and retry scheduling happen in one transaction.
+             */
+            aiJobService.failJobAndMaybeScheduleRetry(
+                    jobId,
+                    job.getLeaseToken(),
+                    errorCode,
+                    safeErrorMessage,
+                    retryAt
+            );
+
+            if (retryAt != null) {
+
+                log.info(
+                        "Scheduled retry for VLM job {} at {}.",
                         jobId,
                         retryAt
                 );
 
+            } else {
+
                 log.info(
-                        "Scheduled retry for VLM job {} in {} seconds.",
-                        jobId,
-                        retryDelaySeconds
+                        "VLM job {} has been marked as failed.",
+                        jobId
                 );
             }
+
+        } catch (AiJobLeaseLostException exceptionDuringHandling) {
+
+            log.warn(
+                    "Skipping failure update for job {} because its lease was lost.",
+                    jobId,
+                    exceptionDuringHandling
+            );
 
         } catch (Exception handlingException) {
 
