@@ -903,28 +903,121 @@ public class DistributedChunkMetadataService {
             Instant newLeaseUntil
     ) {
 
-        // Retrieve the replica with an exclusive database lock.
+        /*
+         * STEP 1: Lock the parent object.
+         *
+         * This is essential because deletion coordination also locks
+         * the parent object before examining replica-operation leases.
+         *
+         * Both operations must use the same locking order.
+         */
+        StoredObject object = objectRepository
+                .findForDeletion(objectId)
+                .orElseThrow(() -> new ObjectStateConflictException(
+                        "Cannot renew repair lease because the object no longer exists."
+                ));
+
+
+        /*
+         * STEP 2: Validate the parent object's lifecycle.
+         *
+         * Existing repair operations may continue while deletion
+         * is DEFERRED.
+         *
+         * However, a repair must not renew its lease after another
+         * coordinator has acquired deletion ownership.
+         */
+        if (object.getStatus() != ObjectStatus.ACTIVE
+                && object.getStatus() != ObjectStatus.DELETING) {
+
+            throw new ObjectStateConflictException(
+                    "Cannot renew repair lease because the object is no longer available."
+            );
+        }
+
+
+        /*
+         * STEP 3: Lock the logical chunk.
+         *
+         * This maintains the application's established lock ordering:
+         *
+         * OBJECT -> CHUNK -> REPLICA
+         *
+         * It also coordinates renewal with other operations involving
+         * the same logical chunk.
+         */
+        chunkRepository.findForRepair(objectId, chunkNumber)
+                .orElseThrow(() -> new ObjectStateConflictException(
+                        "Cannot renew repair lease because the logical chunk no longer exists."
+                ));
+
+
+        /*
+         * STEP 4: Lock the individual replica.
+         *
+         * The replica lock protects its repair status and ownership token.
+         */
         ObjectChunkReplica replica = replicaRepository.findForRepairUpdate(
                         objectId,
                         chunkNumber,
                         nodeId
                 )
-                .orElseThrow(() -> new IllegalStateException(
+                .orElseThrow(() -> new ObjectStateConflictException(
                         "Repair replica metadata was not found."
                 ));
 
+
+        // Capture the current time after acquiring the database locks.
         Instant now = Instant.now();
 
-        // Verify that this operation still owns the repair.
+
+        /*
+         * STEP 5: Check whether deletion currently owns the object.
+         *
+         * DELETING without an active deletion lease means deletion
+         * was deferred and existing operations may still finish.
+         *
+         * An unexpired deletion lease means another coordinator
+         * has already acquired exclusive deletion ownership.
+         */
+        boolean deletionLeaseActive =
+                object.getDeletionLeaseToken() != null
+                        && object.getDeletionLeaseUntil() != null
+                        && object.getDeletionLeaseUntil().isAfter(now);
+
+
+        if (deletionLeaseActive) {
+
+            throw new ObjectStateConflictException(
+                    "Cannot renew repair lease because deletion owns the object."
+            );
+        }
+
+
+        /*
+         * STEP 6: Verify the repair lease ownership.
+         *
+         * Only the coordinator holding the current repair token
+         * may renew this operation.
+         */
         if (replica.getStatus() != ChunkReplicaStatus.PENDING
-                || !leaseToken.equals(replica.getRepairLeaseToken())) {
+                || !Objects.equals(
+                leaseToken,
+                replica.getRepairLeaseToken()
+        )) {
 
             throw new ObjectStateConflictException(
                     "Cannot renew lease. This operation no longer owns the repair."
             );
         }
 
-        // An already expired lease cannot be renewed by its previous owner.
+
+        /*
+         * STEP 7: Reject an already expired repair lease.
+         *
+         * A coordinator cannot reclaim ownership simply by renewing
+         * an expired lease.
+         */
         if (replica.getRepairLeaseUntil() == null
                 || !replica.getRepairLeaseUntil().isAfter(now)) {
 
@@ -933,16 +1026,27 @@ public class DistributedChunkMetadataService {
             );
         }
 
-        // Ensure the requested expiration is actually in the future.
-        if (!newLeaseUntil.isAfter(now)) {
+
+        /*
+         * STEP 8: Validate the requested expiration time.
+         */
+        if (newLeaseUntil == null || !newLeaseUntil.isAfter(now)) {
+
             throw new IllegalArgumentException(
                     "New repair lease expiration must be in the future."
             );
         }
 
-        // Extend the lease while retaining the existing ownership token.
+
+        /*
+         * STEP 9: Extend the existing repair lease.
+         *
+         * The ownership token remains unchanged.
+         */
         replica.renewRepairLease(newLeaseUntil);
 
+
+        // Persist the updated lease before committing the transaction.
         replicaRepository.saveAndFlush(replica);
     }
 
@@ -1374,36 +1478,134 @@ public class DistributedChunkMetadataService {
             UUID leaseToken
     ) {
 
-        // Lock the replica before checking or renewing its lease.
+        /*
+         * STEP 1: Lock the parent object.
+         *
+         * This coordinates verification renewal with deletion.
+         *
+         * Both operations must acquire the parent-object lock first.
+         */
+        StoredObject object = objectRepository
+                .findForDeletion(objectId)
+                .orElse(null);
+
+
+        // The parent object must still exist.
+        if (object == null) {
+            return false;
+        }
+
+
+        /*
+         * STEP 2: Validate the object's lifecycle.
+         *
+         * ACTIVE objects can undergo verification.
+         *
+         * DELETING objects can still have existing verification
+         * operations finishing when deletion is deferred.
+         */
+        if (object.getStatus() != ObjectStatus.ACTIVE
+                && object.getStatus() != ObjectStatus.DELETING) {
+
+            return false;
+        }
+
+
+        /*
+         * STEP 3: Lock the logical chunk.
+         *
+         * Preserve the established lock ordering:
+         *
+         * OBJECT -> CHUNK -> REPLICA
+         */
+        if (chunkRepository.findForRepair(objectId, chunkNumber).isEmpty()) {
+            return false;
+        }
+
+
+        /*
+         * STEP 4: Lock the individual replica.
+         */
         ObjectChunkReplica replica = replicaRepository
                 .findForRepairUpdate(objectId, chunkNumber, nodeId)
                 .orElse(null);
+
 
         if (replica == null) {
             return false;
         }
 
-        // Only AVAILABLE replicas can undergo verification.
+
+        // Capture the current time after acquiring the database locks.
+        Instant now = Instant.now();
+
+
+        /*
+         * STEP 5: Check whether deletion currently owns the object.
+         *
+         * Existing verification can continue when deletion is deferred.
+         *
+         * It cannot renew its lease after deletion acquires
+         * an active deletion lease.
+         */
+        boolean deletionLeaseActive =
+                object.getDeletionLeaseToken() != null
+                        && object.getDeletionLeaseUntil() != null
+                        && object.getDeletionLeaseUntil().isAfter(now);
+
+
+        if (deletionLeaseActive) {
+            return false;
+        }
+
+
+        /*
+         * STEP 6: Only AVAILABLE replicas can undergo verification.
+         */
         if (replica.getStatus() != ChunkReplicaStatus.AVAILABLE) {
             return false;
         }
 
-        Instant now = Instant.now();
 
-        // Reject expired leases and requests from other coordinators.
+        /*
+         * STEP 7: Verify that the current coordinator still owns
+         * an unexpired verification lease.
+         */
         if (!replica.ownsVerificationLease(leaseToken, now)) {
             return false;
         }
 
-        // Extend the lease using the configured lease duration.
+
+        /*
+         * STEP 8: Validate the configured lease duration.
+         */
+        if (verificationLeaseMinutes <= 0) {
+
+            throw new IllegalStateException(
+                    "Verification lease duration must be positive."
+            );
+        }
+
+
+        /*
+         * STEP 9: Calculate the new expiration time.
+         */
         Instant newLeaseUntil = now.plusSeconds(
                 verificationLeaseMinutes * 60
         );
 
+
+        /*
+         * STEP 10: Extend the existing verification lease.
+         *
+         * The ownership token remains unchanged.
+         */
         replica.renewVerificationLease(newLeaseUntil);
 
-        // Persist the renewed lease before returning.
+
+        // Persist the updated lease.
         replicaRepository.saveAndFlush(replica);
+
 
         return true;
     }

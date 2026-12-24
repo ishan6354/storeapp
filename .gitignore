@@ -41,3 +41,12 @@ build/
 
 # Local monitoring secrets
 .secrets/
+**/download_model/
+**/download_model*
+**/main.ps
+**/cat.jpg
+**/ReadMe*
+**/README*
+**/.vscode/
+**/test_image/
+**/test_image*
