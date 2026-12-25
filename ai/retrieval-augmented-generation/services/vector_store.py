@@ -2,7 +2,8 @@ import logging
 import math
 
 from typing import Any, Iterable
-from uuid import NAMESPACE_URL, uuid5
+from uuid import UUID, NAMESPACE_URL, uuid5
+from uuid import UUID
 
 from qdrant_client import QdrantClient, models
 
@@ -179,6 +180,7 @@ class VectorStore:
         indexed_fields = (
             "owner_id",
             "object_id",
+            "index_version_id",
             "source_type",
             "document_checksum",
         )
@@ -203,6 +205,7 @@ class VectorStore:
     def _create_point_id(
             owner_id: str,
             object_id: str,
+            index_version_id: str,
             document_checksum: str,
             source_type: str,
             chunk_index: int,
@@ -210,15 +213,17 @@ class VectorStore:
         """
         Generate a deterministic Qdrant point UUID.
 
-        Indexing the same document version again produces the
-        same point IDs, so Qdrant updates existing points rather
-        than accumulating duplicate chunks.
+        Every indexing version receives independent point IDs.
+
+        Retrying the same indexing version produces the same
+        point IDs, preventing duplicate points.
         """
 
         identity = (
             f"storeapp-rag:"
             f"{owner_id}:"
             f"{object_id}:"
+            f"{index_version_id}:"
             f"{document_checksum}:"
             f"{source_type}:"
             f"{chunk_index}"
@@ -239,6 +244,7 @@ class VectorStore:
             self,
             owner_id: str,
             object_id: str,
+            index_version_id: str,
             document_checksum: str,
             filename: str,
             chunks_with_embeddings: Iterable[
@@ -247,25 +253,22 @@ class VectorStore:
             source_type: str = "document",
     ) -> int:
         """
-        Store embedded chunks in Qdrant.
+        Store embedded chunks belonging to one indexing version.
 
-        Input is an iterable rather than a list so that document
-        indexing can remain incremental.
+        Every Qdrant point records its PostgreSQL manifest UUID.
 
-        Points are uploaded in bounded batches.
-
-        Returns the number of chunks processed.
+        Input remains incremental and uploads use bounded batches.
         """
 
         self._validate_identity(
             owner_id,
             object_id,
+            index_version_id,
             document_checksum,
             source_type,
         )
 
         processed_count = 0
-
         pending_points = []
 
         try:
@@ -277,6 +280,7 @@ class VectorStore:
                 point_id = self._create_point_id(
                     owner_id,
                     object_id,
+                    index_version_id,
                     document_checksum,
                     source_type,
                     chunk.chunk_index,
@@ -285,6 +289,7 @@ class VectorStore:
                 payload = {
                     "owner_id": owner_id,
                     "object_id": object_id,
+                    "index_version_id": index_version_id,
                     "document_checksum": document_checksum,
                     "source_type": source_type,
                     "filename": filename,
@@ -304,22 +309,20 @@ class VectorStore:
 
                 processed_count += 1
 
-                # Upload bounded batches rather than accumulating
-                # the entire document's vectors in memory.
                 if len(pending_points) >= self.upsert_batch_size:
 
                     self._upload_batch(pending_points)
 
                     pending_points = []
 
-            # Upload the remaining points.
             if pending_points:
                 self._upload_batch(pending_points)
 
             logger.info(
-                "Indexed %s chunks for StoreApp object %s.",
+                "Indexed %s chunks for object %s, version %s.",
                 processed_count,
                 object_id,
+                index_version_id,
             )
 
             return processed_count
@@ -327,8 +330,6 @@ class VectorStore:
         except VectorStoreError:
             raise
 
-        # Invalid input should remain a ValueError.
-        # It is not a Qdrant infrastructure failure.
         except ValueError:
             raise
 
@@ -337,7 +338,6 @@ class VectorStore:
             raise VectorStoreError(
                 f"Unable to index document {object_id}."
             ) from exception
-
     def _upload_batch(
             self,
             points: list[models.PointStruct],
@@ -358,18 +358,18 @@ class VectorStore:
             self,
             query_vector: list[float],
             owner_id: str,
+            index_version_ids: list[str],
             limit: int = 5,
             object_ids: list[str] | None = None,
             source_type: str | None = None,
     ) -> list[dict[str, Any]]:
         """
-        Retrieve relevant chunks belonging to one StoreApp user.
+        Retrieve chunks belonging to explicitly published versions.
 
-        By default, searches both indexed documents and image
-        descriptions belonging to that user.
+        Owner filtering is mandatory.
 
-        object_ids optionally restrict the search to selected
-        StoreApp objects.
+        Version filtering is also mandatory. The caller must obtain
+        allowed version IDs from StoreApp PostgreSQL.
         """
 
         self._validate_vector(query_vector)
@@ -377,8 +377,27 @@ class VectorStore:
         if not owner_id:
             raise ValueError("Owner ID is required for retrieval.")
 
+        if not isinstance(index_version_ids, list):
+            raise ValueError("Index version IDs must be a list.")
+
         if not 1 <= limit <= 100:
             raise ValueError("Search limit must be between 1 and 100.")
+
+        # Never search Qdrant without an explicit published-version list.
+        if not index_version_ids:
+            return []
+
+        for version_id in index_version_ids:
+
+            if not isinstance(version_id, str):
+                raise ValueError("Every index version ID must be a string.")
+
+            try:
+                UUID(version_id)
+            except ValueError as exception:
+                raise ValueError(
+                    "Invalid index version UUID."
+                ) from exception
 
         if object_ids is not None and not object_ids:
             return []
@@ -387,7 +406,11 @@ class VectorStore:
             models.FieldCondition(
                 key="owner_id",
                 match=models.MatchValue(value=owner_id),
-            )
+            ),
+            models.FieldCondition(
+                key="index_version_id",
+                match=models.MatchAny(any=index_version_ids),
+            ),
         ]
 
         if object_ids is not None:
@@ -434,6 +457,7 @@ class VectorStore:
                     "score": float(point.score),
                     "owner_id": payload.get("owner_id"),
                     "object_id": payload.get("object_id"),
+                    "index_version_id": payload.get("index_version_id"),
                     "document_checksum": payload.get(
                         "document_checksum"
                     ),
@@ -581,55 +605,71 @@ class VectorStore:
     # REMOVE OUTDATED DOCUMENT VERSIONS
     # ============================================================
 
-    def delete_obsolete_versions(
+    def delete_index_version(
             self,
             owner_id: str,
             object_id: str,
-            current_checksum: str,
-            source_type: str = "document",
+            index_version_id: str,
+            source_type: str | None = None,
     ) -> int:
         """
-        Remove older indexed versions after a new version
-        has been successfully uploaded to Qdrant.
+        Delete one specific indexing version.
 
-        The current document version is preserved.
+        This must only be called after StoreApp has marked the
+        corresponding manifest version SUPERSEDED or FAILED.
 
-        This method must be called only after all new chunks
-        have been successfully uploaded.
+        It never deletes other versions belonging to the object.
         """
 
-        query_filter = models.Filter(
-            must=[
-                models.FieldCondition(
-                    key="owner_id",
-                    match=models.MatchValue(value=owner_id),
-                ),
-                models.FieldCondition(
-                    key="object_id",
-                    match=models.MatchValue(value=object_id),
-                ),
+        if not owner_id or not object_id or not index_version_id:
+            raise ValueError(
+                "Owner, object and index version IDs are required."
+            )
+
+        try:
+            UUID(index_version_id)
+        except ValueError as exception:
+            raise ValueError(
+                "Invalid index version UUID."
+            ) from exception
+
+        conditions = [
+            models.FieldCondition(
+                key="owner_id",
+                match=models.MatchValue(value=owner_id),
+            ),
+            models.FieldCondition(
+                key="object_id",
+                match=models.MatchValue(value=object_id),
+            ),
+            models.FieldCondition(
+                key="index_version_id",
+                match=models.MatchValue(value=index_version_id),
+            ),
+        ]
+
+        if source_type is not None:
+
+            conditions.append(
                 models.FieldCondition(
                     key="source_type",
                     match=models.MatchValue(value=source_type),
-                ),
-            ],
-            must_not=[
-                models.FieldCondition(
-                    key="document_checksum",
-                    match=models.MatchValue(value=current_checksum),
                 )
-            ],
+            )
+
+        query_filter = models.Filter(
+            must=conditions
         )
 
         try:
 
-            obsolete_count = self.client.count(
+            deleted_count = self.client.count(
                 collection_name=self.collection_name,
                 count_filter=query_filter,
                 exact=True,
             ).count
 
-            if obsolete_count == 0:
+            if deleted_count == 0:
                 return 0
 
             self.client.delete(
@@ -640,12 +680,12 @@ class VectorStore:
                 wait=True,
             )
 
-            return obsolete_count
+            return deleted_count
 
         except Exception as exception:
 
             raise VectorStoreError(
-                "Unable to remove outdated document versions."
+                "Unable to delete indexed document version."
             ) from exception
 
     # ============================================================
@@ -670,6 +710,7 @@ class VectorStore:
             self,
             owner_id: str,
             object_id: str,
+            index_version_id: str,
             document_checksum: str,
             source_type: str,
     ) -> None:
@@ -679,6 +720,14 @@ class VectorStore:
 
         if not object_id:
             raise ValueError("Object ID is required.")
+
+        if not index_version_id:
+            raise ValueError("Index version ID is required.")
+
+        try:
+            UUID(index_version_id)
+        except (ValueError, TypeError, AttributeError) as exception:
+            raise ValueError("Invalid index version UUID.") from exception
 
         if not document_checksum:
             raise ValueError("Document checksum is required.")

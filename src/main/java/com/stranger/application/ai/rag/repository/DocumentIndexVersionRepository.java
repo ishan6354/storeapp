@@ -11,6 +11,7 @@ import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -117,5 +118,54 @@ public interface DocumentIndexVersionRepository
 
     List<DocumentIndexVersion> findAllByStatusOrderByUpdatedAtAsc(
             DocumentIndexStatus status
+    );
+
+    // ============================================================
+    // FIND AVAILABLE QDRANT CLEANUP TASKS
+    // ============================================================
+
+    /**
+     * Finds cleanup tasks that are ready for processing.
+     *
+     * Eligible records:
+     *
+     * 1. PENDING tasks whose retry timestamp has arrived.
+     * 2. IN_PROGRESS tasks whose worker lease has expired.
+     *
+     * SKIP LOCKED prevents multiple coordinators from claiming
+     * the same database rows simultaneously.
+     *
+     * The calling service must execute this method inside
+     * a transaction and assign new cleanup lease tokens.
+     */
+    @Query(
+            value = """
+                SELECT *
+                FROM document_index_versions
+
+                WHERE (
+                    qdrant_cleanup_status = 'PENDING'
+                    AND qdrant_cleanup_next_attempt_at <= :now
+                )
+
+                OR (
+                    qdrant_cleanup_status = 'IN_PROGRESS'
+                    AND qdrant_cleanup_lease_until <= :now
+                )
+
+                ORDER BY
+                    qdrant_cleanup_next_attempt_at ASC,
+                    updated_at ASC,
+                    id ASC
+
+                LIMIT :batchSize
+
+                FOR UPDATE SKIP LOCKED
+                """,
+            nativeQuery = true
+    )
+    List<DocumentIndexVersion> findQdrantCleanupCandidatesForUpdate(
+            @Param("now") Instant now,
+            @Param("batchSize") int batchSize
     );
 }

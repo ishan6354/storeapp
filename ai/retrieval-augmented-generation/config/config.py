@@ -20,7 +20,7 @@ class Settings(BaseSettings):
     openai_api_key: str | None = None
 
     # Model used for generating answers.
-    model: str = "gpt-4o-mini"
+    model: str = "gpt-6-luna"
 
     # Model used for document and query embeddings.
     embedding_model: str = "text-embedding-3-small"

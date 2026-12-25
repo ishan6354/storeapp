@@ -39,3 +39,7 @@ databaseChangeLog:
   - include:
       file: changes/010-create-document-index-versions.sql
       relativeToChangelogFile: true
+
+  - include:
+      file: changes/011-add-qdrant-cleanup-tracking.sql
+      relativeToChangelogFile: true

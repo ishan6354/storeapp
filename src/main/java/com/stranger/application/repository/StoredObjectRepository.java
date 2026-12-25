@@ -128,4 +128,24 @@ public interface StoredObjectRepository
     Optional<StoredObject> findForUploadCompletion(
             @Param("objectId") UUID objectId
     );
+
+    // ============================================================
+    // LOCK OBJECT DURING DOCUMENT INDEX PUBLICATION
+    // ============================================================
+
+    /**
+     * Acquires an exclusive database lock on the StoreApp object.
+     *
+     * This serializes concurrent publication attempts for the
+     * same object and prevents publication during deletion.
+     */
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("""
+        SELECT storedObject
+        FROM StoredObject storedObject
+        WHERE storedObject.id = :objectId
+        """)
+    Optional<StoredObject> findForIndexPublication(
+            @Param("objectId") UUID objectId
+    );
 }

@@ -32,20 +32,15 @@ class DocumentChecksumMismatchError(IngestionServiceError):
 
 @dataclass(frozen=True)
 class IngestionResult:
-    """
-    Describes the result of indexing one StoreApp object.
-
-    This result is returned only after all chunks have been
-    successfully stored and obsolete versions have been cleaned up.
-    """
+    """Statistics returned after indexing one document version."""
 
     owner_id: str
     object_id: str
+    index_version_id: str
     filename: str
     document_checksum: str
     chunks_indexed: int
     bytes_indexed: int
-    obsolete_chunks_removed: int
     source_type: str
 
 
@@ -116,6 +111,7 @@ class IngestionService:
             self,
             owner_id: str,
             object_id: str,
+            index_version_id: str,
             filename: str,
             file_path: str | Path,
             expected_checksum: str,
@@ -141,6 +137,16 @@ class IngestionService:
 
         if not isinstance(object_id, str) or not object_id.strip():
             raise ValueError("Document object ID is required.")
+        if not isinstance(index_version_id, str):
+            raise ValueError("Index version ID is required.")
+
+        try:
+            from uuid import UUID
+            UUID(index_version_id)
+        except (ValueError, TypeError, AttributeError) as exception:
+            raise ValueError(
+                "Index version ID must be a valid UUID."
+            ) from exception
 
         if not isinstance(filename, str) or not filename.strip():
             raise ValueError("Document filename is required.")
@@ -225,6 +231,7 @@ class IngestionService:
         indexed_count = self.vector_store.upsert_chunks(
             owner_id=owner_id,
             object_id=object_id,
+            index_version_id=index_version_id,
             document_checksum=expected_checksum,
             filename=filename,
             chunks_with_embeddings=chunks_with_embeddings,
@@ -255,32 +262,24 @@ class IngestionService:
         #
         # If parsing, embedding or Qdrant storage fails, execution
         # never reaches this point.
-        obsolete_count = self.vector_store.delete_obsolete_versions(
-            owner_id=owner_id,
-            object_id=object_id,
-            current_checksum=expected_checksum,
-            source_type=source_type,
-        )
-
         logger.info(
             "Document indexing completed. Object ID: %s, "
-            "Chunks: %s, Obsolete chunks removed: %s",
+            "Version ID: %s, Chunks: %s",
             object_id,
+            index_version_id,
             indexed_count,
-            obsolete_count,
         )
 
         return IngestionResult(
             owner_id=owner_id,
             object_id=object_id,
+            index_version_id=index_version_id,
             filename=filename,
             document_checksum=expected_checksum,
             chunks_indexed=indexed_count,
             bytes_indexed=document_size,
-            obsolete_chunks_removed=obsolete_count,
             source_type=source_type,
         )
-
     def _iter_chunks_with_embeddings(
             self,
             chunks: Iterable[DocumentChunk],

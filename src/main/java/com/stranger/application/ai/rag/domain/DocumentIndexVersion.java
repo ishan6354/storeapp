@@ -106,6 +106,43 @@ public class DocumentIndexVersion {
     @Column(name = "version", nullable = false)
     private Long version;
 
+    // ============================================================
+    // QDRANT CLEANUP
+    // ============================================================
+
+    @Enumerated(EnumType.STRING)
+    @Column(
+            name = "qdrant_cleanup_status",
+            nullable = false,
+            length = 20
+    )
+    private QdrantCleanupStatus qdrantCleanupStatus =
+            QdrantCleanupStatus.NOT_REQUIRED;
+
+    @Column(
+            name = "qdrant_cleanup_attempt_count",
+            nullable = false
+    )
+    private int qdrantCleanupAttemptCount;
+
+    @Column(
+            name = "qdrant_cleanup_next_attempt_at",
+            nullable = false
+    )
+    private Instant qdrantCleanupNextAttemptAt;
+
+    @Column(name = "qdrant_cleanup_last_attempt_at")
+    private Instant qdrantCleanupLastAttemptAt;
+
+    @Column(name = "qdrant_cleanup_lease_token")
+    private UUID qdrantCleanupLeaseToken;
+
+    @Column(name = "qdrant_cleanup_lease_until")
+    private Instant qdrantCleanupLeaseUntil;
+
+    @Column(name = "qdrant_cleanup_error", length = 1000)
+    private String qdrantCleanupError;
+
 
     // ============================================================
     // CONSTRUCTOR
@@ -226,12 +263,17 @@ public class DocumentIndexVersion {
      * Marks this previously published version as superseded.
      *
      * Its original publication timestamp is preserved.
+     *
+     * Superseded versions automatically enter the Qdrant
+     * cleanup queue.
      */
     public void supersede() {
 
         requireStatus(DocumentIndexStatus.PUBLISHED);
 
         this.status = DocumentIndexStatus.SUPERSEDED;
+
+        scheduleQdrantCleanup();
     }
 
 
@@ -243,6 +285,11 @@ public class DocumentIndexVersion {
      * Marks an indexing attempt as failed.
      *
      * The previously published version remains untouched.
+     */
+    /**
+     * Marks an indexing attempt as failed.
+     *
+     * Partially uploaded Qdrant vectors must eventually be removed.
      */
     public void markFailed(
             String failureCode,
@@ -256,29 +303,9 @@ public class DocumentIndexVersion {
         this.failureCode = truncate(failureCode, 100);
 
         this.failureMessage = truncate(failureMessage, 1000);
+
+        scheduleQdrantCleanup();
     }
-
-
-    /**
-     * Resets a failed version for another indexing attempt.
-     *
-     * The worker must clean up any partially written vectors
-     * belonging to this unpublished version before retrying.
-     */
-    public void restartIndexing() {
-
-        requireStatus(DocumentIndexStatus.FAILED);
-
-        this.status = DocumentIndexStatus.INDEXING;
-
-        this.chunkCount = 0;
-
-        this.failureCode = null;
-
-        this.failureMessage = null;
-    }
-
-
     // ============================================================
     // VALIDATION
     // ============================================================
@@ -308,6 +335,222 @@ public class DocumentIndexVersion {
                 : value.substring(0, maximumLength);
     }
 
+    // ============================================================
+    // QDRANT CLEANUP LIFECYCLE
+    // ============================================================
+
+    /**
+     * Adds this version to the durable cleanup queue.
+     *
+     * Called when a published version becomes SUPERSEDED
+     * or an indexing attempt becomes FAILED.
+     */
+    private void scheduleQdrantCleanup() {
+
+        this.qdrantCleanupStatus = QdrantCleanupStatus.PENDING;
+
+        this.qdrantCleanupNextAttemptAt = Instant.now();
+
+        this.qdrantCleanupLeaseToken = null;
+
+        this.qdrantCleanupLeaseUntil = null;
+
+        this.qdrantCleanupError = null;
+    }
+
+
+    /**
+     * Claims this cleanup task for one worker.
+     *
+     * An expired IN_PROGRESS task can be claimed again.
+     *
+     * The token prevents an older worker from completing
+     * cleanup after another worker has taken ownership.
+     */
+    public void claimQdrantCleanup(
+            UUID leaseToken,
+            Instant now,
+            Instant leaseUntil
+    ) {
+
+        Objects.requireNonNull(
+                leaseToken,
+                "Cleanup lease token cannot be null."
+        );
+
+        Objects.requireNonNull(
+                now,
+                "Current timestamp cannot be null."
+        );
+
+        Objects.requireNonNull(
+                leaseUntil,
+                "Cleanup lease expiration cannot be null."
+        );
+
+        boolean pendingAndAvailable =
+                qdrantCleanupStatus == QdrantCleanupStatus.PENDING
+                        && qdrantCleanupNextAttemptAt != null
+                        && !qdrantCleanupNextAttemptAt.isAfter(now);
+
+        boolean previousLeaseExpired =
+                qdrantCleanupStatus == QdrantCleanupStatus.IN_PROGRESS
+                        && qdrantCleanupLeaseUntil != null
+                        && !qdrantCleanupLeaseUntil.isAfter(now);
+
+        if (!pendingAndAvailable && !previousLeaseExpired) {
+
+            throw new IllegalStateException(
+                    "Qdrant cleanup is not currently available."
+            );
+        }
+
+        if (!leaseUntil.isAfter(now)) {
+
+            throw new IllegalArgumentException(
+                    "Cleanup lease must expire in the future."
+            );
+        }
+
+        this.qdrantCleanupStatus = QdrantCleanupStatus.IN_PROGRESS;
+
+        this.qdrantCleanupLeaseToken = leaseToken;
+
+        this.qdrantCleanupLeaseUntil = leaseUntil;
+
+        this.qdrantCleanupAttemptCount++;
+
+        this.qdrantCleanupLastAttemptAt = now;
+
+        this.qdrantCleanupError = null;
+    }
+
+
+    /**
+     * Checks whether a worker still owns the cleanup lease.
+     */
+    public boolean ownsQdrantCleanupLease(
+            UUID expectedToken,
+            Instant now
+    ) {
+
+        return qdrantCleanupStatus == QdrantCleanupStatus.IN_PROGRESS
+                && expectedToken != null
+                && expectedToken.equals(qdrantCleanupLeaseToken)
+                && qdrantCleanupLeaseUntil != null
+                && qdrantCleanupLeaseUntil.isAfter(now);
+    }
+
+
+    /**
+     * Records successful Qdrant cleanup.
+     *
+     * Only the current lease owner can complete the task.
+     */
+    public void completeQdrantCleanup(
+            UUID expectedToken,
+            Instant now
+    ) {
+
+        if (!ownsQdrantCleanupLease(expectedToken, now)) {
+
+            throw new IllegalStateException(
+                    "Cannot complete Qdrant cleanup without an active lease."
+            );
+        }
+
+        this.qdrantCleanupStatus = QdrantCleanupStatus.COMPLETED;
+
+        this.qdrantCleanupLeaseToken = null;
+
+        this.qdrantCleanupLeaseUntil = null;
+
+        this.qdrantCleanupError = null;
+    }
+
+
+    /**
+     * Schedules another cleanup attempt after a failure.
+     */
+    public void retryQdrantCleanup(
+            UUID expectedToken,
+            Instant now,
+            Instant nextAttemptAt,
+            String errorMessage
+    ) {
+
+        if (!ownsQdrantCleanupLease(expectedToken, now)) {
+
+            throw new IllegalStateException(
+                    "Cannot retry cleanup without an active lease."
+            );
+        }
+
+        Objects.requireNonNull(
+                nextAttemptAt,
+                "Next cleanup attempt timestamp cannot be null."
+        );
+
+        if (nextAttemptAt.isBefore(now)) {
+
+            throw new IllegalArgumentException(
+                    "Next cleanup attempt cannot be in the past."
+            );
+        }
+
+        this.qdrantCleanupStatus = QdrantCleanupStatus.PENDING;
+
+        this.qdrantCleanupNextAttemptAt = nextAttemptAt;
+
+        this.qdrantCleanupLeaseToken = null;
+
+        this.qdrantCleanupLeaseUntil = null;
+
+        this.qdrantCleanupError = truncate(errorMessage, 1000);
+    }
+
+
+    /**
+     * Resets a failed indexing version for another attempt.
+     *
+     * Any partially uploaded Qdrant vectors must be cleaned up
+     * before indexing can restart.
+     */
+    public void restartIndexing() {
+
+        requireStatus(DocumentIndexStatus.FAILED);
+
+        if (qdrantCleanupStatus != QdrantCleanupStatus.COMPLETED
+                && qdrantCleanupStatus != QdrantCleanupStatus.NOT_REQUIRED) {
+
+            throw new IllegalStateException(
+                    "Qdrant cleanup must finish before indexing can restart."
+            );
+        }
+
+        this.status = DocumentIndexStatus.INDEXING;
+
+        this.chunkCount = 0;
+
+        this.failureCode = null;
+
+        this.failureMessage = null;
+
+        this.qdrantCleanupStatus = QdrantCleanupStatus.NOT_REQUIRED;
+
+        this.qdrantCleanupAttemptCount = 0;
+
+        this.qdrantCleanupNextAttemptAt = Instant.now();
+
+        this.qdrantCleanupLastAttemptAt = null;
+
+        this.qdrantCleanupLeaseToken = null;
+
+        this.qdrantCleanupLeaseUntil = null;
+
+        this.qdrantCleanupError = null;
+    }
+
 
     // ============================================================
     // JPA CALLBACKS
@@ -321,6 +564,10 @@ public class DocumentIndexVersion {
         this.createdAt = now;
 
         this.updatedAt = now;
+
+        if (this.qdrantCleanupNextAttemptAt == null) {
+            this.qdrantCleanupNextAttemptAt = now;
+        }
     }
 
 
@@ -329,4 +576,5 @@ public class DocumentIndexVersion {
 
         this.updatedAt = Instant.now();
     }
+
 }
