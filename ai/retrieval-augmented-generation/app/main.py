@@ -1,125 +1,167 @@
 from contextlib import asynccontextmanager
+import logging
+
+from dotenv import load_dotenv
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import JSONResponse
 from slowapi import Limiter
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
-from dotenv import load_dotenv
-from config.config import get_settings
-from app.models import (
-    ChatRequest, ChatResponse,
 
-)
-import logging
-from .security import SecurityPipeline
+from config.config import get_settings
+from app.models import ChatRequest, ChatResponse
 from .cache import ResponseCache
 from .agent import ProductionAgent
 
+
 logger = logging.getLogger("uvicorn")
+
+# These components are initialized once when the FastAPI application starts.
 agent: ProductionAgent = None
 cache: ResponseCache = None
-security: SecurityPipeline = None
+
 load_dotenv()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global security, cache,agent
+    """
+    Initialize the RAG application components during startup.
+
+    The agent and response cache are reused across requests instead of
+    constructing new instances for every question.
+    """
+    global cache, agent
+
     settings = get_settings()
-    logger.info("Starting the API...", extra={"extra_data": {
-        "environment": settings.app_env,
-        "primary_model": settings.model,
-    }})
-    security = SecurityPipeline()
+
+    logger.info(
+        "Starting the RAG API...",
+        extra={
+            "extra_data": {
+                "environment": settings.app_env,
+                "primary_model": settings.model,
+            }
+        },
+    )
+
     cache = ResponseCache()
     agent = ProductionAgent()
-    logger.info("All components initialised")
-    yield
-    logger.info("Shutting down...")
 
+    logger.info("RAG components initialized successfully.")
+
+    yield
+
+    logger.info("Shutting down the RAG API...")
+
+
+# Apply request rate limiting using the client's IP address.
 limiter = Limiter(key_func=get_remote_address)
-app = FastAPI(
-    lifespan=lifespan,
-)
+
+app = FastAPI(lifespan=lifespan)
+
 app.state.limiter = limiter
+
 
 @app.exception_handler(RateLimitExceeded)
 async def rate_limit_handler(request: Request, exc: RateLimitExceeded):
-    client_ip = request.client.host if getattr(request, "client", None) else "unknown"
-    content = {
-        "error": "Rate limit exceeded",
-        "detail": f"Too many requests from {client_ip}",
-        "limit_policy": exc.detail,
-    }
+    """Return HTTP 429 when a client exceeds the configured rate limit."""
+
     return JSONResponse(
         status_code=429,
-        content=content,
+        content={
+            "error": "Rate limit exceeded",
+            "detail": "Too many requests. Please try again later.",
+            "limit_policy": exc.detail,
+        },
     )
+
 
 @app.post("/chat", response_model=ChatResponse)
 @limiter.limit(get_settings().rate_limit)
 async def chat(request: Request, body: ChatRequest):
-    security_notes = []
-    is_allowed, cleaned_message, notes = security.check_input(body.message)
-    security_notes.extend(notes)
+    """
+    Process a RAG question.
 
-    if not is_allowed:
-            raise HTTPException(
-                status_code=400,
-                detail="Message blocked by security filter"
-            )
+    Document ownership and user authorization are responsibilities of
+    the StoreApp coordinator, not this Python service.
+    """
 
-    top_docs = agent.peek_retrieval(cleaned_message)
-    top_doc_ids = [d["id"] for d in top_docs]
+    message = body.message
 
-    doc_pii_map = security.scan_docs_for_pii(top_docs)
-    if doc_pii_map:
-            security_notes.append(f"Redacted PII in docs: {list(doc_pii_map.keys())}")
-            for d in top_docs:
-                if d["id"] in doc_pii_map:
-                    d["text"] = security.pii_detector.mask(d["text"])
+    # Retrieve the documents relevant to the question.
+    top_docs = agent.peek_retrieval(message)
 
-    cached = cache.get_with_meta(cleaned_message, top_doc_ids=top_doc_ids)
+    # Document IDs are included in the cache key so that changes in
+    # retrieved context do not incorrectly reuse an old answer.
+    top_doc_ids = [document["id"] for document in top_docs]
+
+    # Return a cached response when the question and retrieved documents
+    # match an existing cache entry.
+    cached = cache.get_with_meta(
+        message,
+        top_doc_ids=top_doc_ids,
+    )
+
     if cached:
-            logger.info("Cache hit", extra={"extra_data": {
-                "thread_id": body.thread_id,
-            }})
-            return ChatResponse(
-                response = cached.get("response"),
-                thread_id=body.thread_id,
-                model_used="cache",
-                cached=True,
-                sources=cached.get("sources", []),
-                security_notes=security_notes,
-                metadata={"cache_key": "hit"},
-            )
-
-    try:
-            result = await agent.async_invoke_with_context(cleaned_message, top_docs)
-    except Exception as e:
-            logger.error(f"Agent invocation failed: {e}", extra={"extra_data": {
-                "thread_id": body.thread_id,
-                "error": str(e),
-            }})
-            raise HTTPException(
-                status_code=500,
-                detail="An error occurred while processing your request"
-            )
-
-    response_txt = result["response"]
-    validated_response, output_warnings = security.check_output(response_txt)
-    security_notes.extend(output_warnings)
-
-    cache.set(
-            cleaned_message,
-            validated_response,
-            top_doc_ids=top_doc_ids,
-            sources=result.get("sources"),
+        logger.info(
+            "RAG cache hit",
+            extra={
+                "extra_data": {
+                    "thread_id": body.thread_id,
+                }
+            },
         )
 
+        return ChatResponse(
+            response=cached.get("response"),
+            thread_id=body.thread_id,
+            cached=True,
+            sources=cached.get("sources", []),
+            metadata={
+                "cache_key": "hit",
+            },
+        )
+
+    # Generate an answer using the retrieved document context.
+    try:
+        result = await agent.async_invoke_with_context(
+            message,
+            top_docs,
+        )
+
+    except Exception as exception:
+        logger.error(
+            "RAG agent invocation failed.",
+            extra={
+                "extra_data": {
+                    "thread_id": body.thread_id,
+                    "error": str(exception),
+                }
+            },
+        )
+
+        raise HTTPException(
+            status_code=500,
+            detail="An error occurred while processing your request.",
+        )
+
+    response_text = result["response"]
+
+    # Store the generated response for subsequent matching questions.
+    cache.set(
+        message,
+        response_text,
+        top_doc_ids=top_doc_ids,
+        sources=result.get("sources"),
+    )
+
     return ChatResponse(
-        response=validated_response,
+        response=response_text,
         thread_id=body.thread_id,
         cached=False,
         sources=result.get("sources", []),
-        security_notes=security_notes,
-        metadata={"retrieval_count": len(top_doc_ids)},
+        metadata={
+            "retrieval_count": len(top_doc_ids),
+        },
     )

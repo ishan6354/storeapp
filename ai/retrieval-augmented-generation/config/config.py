@@ -1,35 +1,105 @@
 from functools import lru_cache
-from typing import Optional
-from pydantic_settings import BaseSettings
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
 
 class Settings(BaseSettings):
-    openai_api_key: Optional[str] = None
+    """
+    Central configuration for the StoreApp RAG service.
+
+    Values are supplied through environment variables.
+
+    Docker Compose will provide the configuration when
+    the RAG container is started.
+    """
+
+    # ============================================================
+    # OPENAI
+    # ============================================================
+
+    openai_api_key: str | None = None
+
+    # Model used for generating answers.
     model: str = "gpt-4o-mini"
+
+    # Model used for document and query embeddings.
     embedding_model: str = "text-embedding-3-small"
-    embedding_dim: Optional[int] = 1536
 
-    app_env: str = "development"
-    log_level: str = "INFO"
-    rate_limit: str = "20/minute"
-    cache_ttl_seconds: int = 300
+    # All document and query vectors must use the same dimensions.
+    embedding_dim: int = 1536
 
-    # Fixed spelling and consistent names
-    tenant_id: Optional[str] = None
-    chroma_database: Optional[str] = None
-    chroma_api_key: Optional[str] = None
+    # ============================================================
+    # QDRANT
+    # ============================================================
+
+    # Docker service DNS name.
+    qdrant_url: str = "http://qdrant:6333"
+
+    # Optional API key for deployments where Qdrant authentication
+    # is enabled.
+    qdrant_api_key: str | None = None
+
+    qdrant_collection_name: str = "storeapp_knowledge"
+
+    qdrant_timeout_seconds: float = 10.0
+
+    qdrant_upsert_batch_size: int = 64
+
+    # ============================================================
+    # EMBEDDINGS
+    # ============================================================
+
+    embedding_batch_size: int = 64
+
+    embedding_batch_token_limit: int = 50000
+
+    embedding_max_input_tokens: int = 8192
+
+    embedding_timeout_seconds: float = 60.0
+
+    embedding_max_retries: int = 2
+
+    # ============================================================
+    # RETRIEVAL
+    # ============================================================
+
     retriever_top_k: int = 5
 
-    model_config = {
-        "env_file": ".env",
-        "extra": "ignore"
-    }
+    # ============================================================
+    # REDIS
+    # ============================================================
+
+    redis_url: str = "redis://redis:6379/0"
+
+    cache_ttl_seconds: int = 300
+
+    # ============================================================
+    # APPLICATION
+    # ============================================================
+
+    app_env: str = "development"
+
+    log_level: str = "INFO"
+
+    rate_limit: str = "20/minute"
+
+    model_config = SettingsConfigDict(
+        extra="ignore",
+        case_sensitive=False,
+    )
 
     @property
     def is_production(self) -> bool:
         return self.app_env.lower() == "production"
 
 
-@lru_cache
+@lru_cache(maxsize=1)
 def get_settings() -> Settings:
-    s = Settings()
-    return s
+    """
+    Return one reusable settings instance.
+
+    Caching prevents configuration objects from being
+    reconstructed throughout the application.
+    """
+
+    return Settings()

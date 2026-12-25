@@ -5,8 +5,10 @@ import com.stranger.application.ai.domain.AiJobStatus;
 import com.stranger.application.ai.domain.AiJobType;
 import com.stranger.application.ai.repository.AiJobRepository;
 
+import com.stranger.application.ai.validation.DocumentIndexingValidator;
 import com.stranger.application.domain.ObjectStatus;
 
+import com.stranger.application.domain.StoredObject;
 import com.stranger.application.exception.AiJobNotFoundException;
 import com.stranger.application.exception.InvalidRequestException;
 import com.stranger.application.exception.ObjectNotFoundException;
@@ -27,7 +29,9 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
+import java.util.Locale;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 
@@ -88,6 +92,9 @@ public class AiJobService {
     // Publishes application events for AI job lifecycle notifications.
     private final ApplicationEventPublisher eventPublisher;
 
+    // Validates document-specific requirements before indexing jobs are created.
+    private final DocumentIndexingValidator documentIndexingValidator;
+
     /**
      * Maximum time a worker can hold a job without renewing its lease.
      */
@@ -99,6 +106,15 @@ public class AiJobService {
      */
     @Value("${storeapp.ai.jobs.lease-duration-seconds:120}")
     private long aiJobLeaseDurationSeconds = 120L;
+    /**
+     * Maximum document size accepted by the RAG indexing pipeline.
+     *
+     * The default is 25 MiB.
+     * StoreApp can still store larger files; they simply cannot
+     * be submitted for RAG indexing.
+     */
+    @Value("${storeapp.ai.rag.max-document-size-bytes:26214400}")
+    private long ragMaxDocumentSizeBytes = 25L * 1024 * 1024;
 
     // Maximum number of abandoned jobs recovered in one transaction.
     private static final int MAX_AI_JOB_RECOVERY_BATCH_SIZE = 100;
@@ -194,14 +210,13 @@ public class AiJobService {
                             new ObjectNotFoundException(inputObjectId)
                     );
 
-
             // IMAGE_ANALYSIS must receive an image.
             if (jobType == AiJobType.IMAGE_ANALYSIS) {
 
                 String contentType = inputObject.getContentType();
 
                 if (contentType == null
-                        || !contentType.toLowerCase()
+                        || !contentType.toLowerCase(Locale.ROOT)
                         .startsWith("image/")) {
 
                     throw new InvalidRequestException(
@@ -209,7 +224,16 @@ public class AiJobService {
                     );
                 }
             }
+
+            // DOCUMENT_INDEXING must receive a supported document.
+            else if (jobType == AiJobType.DOCUMENT_INDEXING) {
+
+                documentIndexingValidator.validate(inputObject);
+            }
+
         }
+
+
 
 
         // --------------------------------------------------------
@@ -243,6 +267,80 @@ public class AiJobService {
         );
 
         return savedJob;
+    }
+
+    /**
+     * Validates an object before submitting it for RAG indexing.
+     *
+     * Supported formats:
+     *
+     * - PDF
+     * - TXT
+     * - Markdown
+     *
+     * We validate the filename extension here.
+     * The Python RAG service must independently validate
+     * the actual document contents before extraction.
+     */
+    private void validateDocumentIndexingInput(StoredObject object) {
+
+        // STEP 1: Validate the original filename.
+
+        String filename = object.getOriginalFilename();
+
+        if (filename == null || filename.isBlank()) {
+
+            throw new InvalidRequestException(
+                    "Document filename is missing."
+            );
+        }
+
+        // Extract the extension from the final filename suffix.
+        int extensionSeparator = filename.lastIndexOf('.');
+
+        if (extensionSeparator < 0
+                || extensionSeparator == filename.length() - 1) {
+
+            throw new InvalidRequestException(
+                    "Document must have a supported file extension."
+            );
+        }
+
+        String extension = filename
+                .substring(extensionSeparator + 1)
+                .toLowerCase(Locale.ROOT);
+
+        Set<String> supportedExtensions = Set.of(
+                "pdf",
+                "txt",
+                "md"
+        );
+
+        if (!supportedExtensions.contains(extension)) {
+
+            throw new InvalidRequestException(
+                    "Unsupported document format. Supported formats are PDF, TXT and Markdown."
+            );
+        }
+
+
+        // STEP 2: Validate document size.
+
+        long documentSize = object.getSizeBytes();
+
+        if (documentSize <= 0) {
+
+            throw new InvalidRequestException(
+                    "Document cannot be empty."
+            );
+        }
+
+        if (documentSize > ragMaxDocumentSizeBytes) {
+
+            throw new InvalidRequestException(
+                    "Document exceeds the maximum RAG indexing size of 25 MiB."
+            );
+        }
     }
 
 

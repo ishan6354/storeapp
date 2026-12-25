@@ -15,3 +15,5 @@ pyproject.toml
 
 db/
 data/docs/
+
+tests/

@@ -157,6 +157,25 @@ services:
 
     networks:
       - default
+  # Persistent vector database for StoreApp RAG.
+  qdrant:
+    image: qdrant/qdrant:v1.21.0
+    container_name: storeapp-qdrant
+    restart: unless-stopped
+
+    environment:
+      QDRANT__TELEMETRY_DISABLED: "true"
+
+    # Qdrant is accessible only to containers on rag-backend.
+    # No host ports are published.
+    expose:
+      - "6333"
+
+    volumes:
+      - qdrant_data:/qdrant/storage
+
+    networks:
+      - rag-backend
 
 volumes:
   postgres_data:
@@ -164,9 +183,14 @@ volumes:
   storage_node_2_data:
   storage_node_3_data:
   grafana_data:
+  qdrant_data:
 
 
 networks:
   default:
     name: storeapp-network
     driver: bridge
+  rag-backend:
+    name: storeapp-rag-backend
+    driver: bridge
+    internal: true
