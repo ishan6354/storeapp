@@ -100,6 +100,9 @@ public class AiJobService {
     @Value("${storeapp.ai.jobs.lease-duration-seconds:120}")
     private long aiJobLeaseDurationSeconds = 120L;
 
+    // Maximum number of abandoned jobs recovered in one transaction.
+    private static final int MAX_AI_JOB_RECOVERY_BATCH_SIZE = 100;
+
 
     // ============================================================
     // 1. CREATE AI JOB
@@ -1279,5 +1282,184 @@ public class AiJobService {
         aiJobRepository.save(job);
 
         return true;
+    }
+
+    // ============================================================
+// 15. RECOVER EXPIRED AI JOB LEASES
+// ============================================================
+
+    /**
+     * Recovers jobs abandoned by crashed or disconnected workers.
+     *
+     * Processing:
+     *
+     * 1. Retrieve expired RUNNING jobs under PostgreSQL row locks.
+     * 2. Verify that their leases are still expired.
+     * 3. Mark the abandoned attempt as FAILED.
+     * 4. Schedule another attempt if attempts remain.
+     * 5. Leave exhausted jobs permanently FAILED.
+     *
+     * All recovered job transitions happen in one transaction.
+     *
+     * @param batchSize maximum number of jobs to recover
+     * @return number of recovered jobs
+     */
+    @Transactional
+    public int recoverExpiredRunningJobs(int batchSize) {
+
+        // Prevent invalid or excessively large recovery batches.
+        if (batchSize < 1
+                || batchSize > MAX_AI_JOB_RECOVERY_BATCH_SIZE) {
+
+            throw new IllegalArgumentException(
+                    "AI job recovery batch size must be between 1 and "
+                            + MAX_AI_JOB_RECOVERY_BATCH_SIZE + "."
+            );
+        }
+
+        // Use one consistent timestamp for this recovery operation.
+        Instant recoveryTime = Instant.now();
+
+        /*
+         * PostgreSQL locks the selected rows.
+         *
+         * Another recovery instance will skip rows already locked
+         * by this transaction.
+         */
+        var expiredJobs = aiJobRepository.findExpiredRunningJobsForUpdate(
+                AiJobStatus.RUNNING.name(),
+                recoveryTime,
+                batchSize
+        );
+
+        int recoveredCount = 0;
+
+        for (AiJob job : expiredJobs) {
+
+            /*
+             * Recheck the entity state after acquiring the lock.
+             *
+             * A missing lease is treated as abandoned because an
+             * active worker must possess a valid lease to continue.
+             */
+            if (job.getStatus() != AiJobStatus.RUNNING) {
+                continue;
+            }
+
+            Instant leaseExpiresAt = job.getLeaseExpiresAt();
+
+            if (leaseExpiresAt != null
+                    && leaseExpiresAt.isAfter(recoveryTime)) {
+
+                continue;
+            }
+
+            logAiJobRecovery(job, recoveryTime);
+
+            // ----------------------------------------------------
+            // STEP 1: MARK THE ABANDONED ATTEMPT AS FAILED
+            // ----------------------------------------------------
+
+            job.fail(
+                    "AI_WORKER_LEASE_EXPIRED",
+                    "The AI worker lease expired before processing completed."
+            );
+
+            /*
+             * Publish the failure notification.
+             *
+             * The event contains the FAILED state before any retry
+             * transition is applied.
+             */
+            publishProgressEvent(
+                    job,
+                    AiJobProgressEventType.JOB_FAILED
+            );
+
+            // ----------------------------------------------------
+            // STEP 2: CHECK WHETHER ANOTHER ATTEMPT IS AVAILABLE
+            // ----------------------------------------------------
+
+            if (job.getAttemptCount() < job.getMaxAttempts()) {
+
+                long retryDelaySeconds = calculateRecoveryRetryDelay(
+                        job.getAttemptCount()
+                );
+
+                Instant retryAt = recoveryTime.plusSeconds(
+                        retryDelaySeconds
+                );
+
+                // ------------------------------------------------
+                // STEP 3: SCHEDULE THE NEXT ATTEMPT
+                // ------------------------------------------------
+
+                job.scheduleRetry(retryAt);
+
+                publishProgressEvent(
+                        job,
+                        AiJobProgressEventType.RETRY_SCHEDULED
+                );
+
+            }
+
+            /*
+             * If attempts are exhausted, the job remains FAILED.
+             *
+             * save() executes inside the same transaction as the
+             * row-locking query.
+             */
+            aiJobRepository.save(job);
+
+            recoveredCount++;
+
+        }
+
+        return recoveredCount;
+    }
+
+
+    /**
+     * Calculates the retry delay for a recovered AI job.
+     *
+     * Attempt 1: 5 seconds
+     * Attempt 2: 10 seconds
+     * Attempt 3: 20 seconds
+     * Attempt 4: 40 seconds
+     * Later attempts: 60 seconds
+     */
+    private long calculateRecoveryRetryDelay(int attemptCount) {
+
+        int exponent = Math.min(
+                Math.max(attemptCount - 1, 0),
+                4
+        );
+
+        return Math.min(
+                5L * (1L << exponent),
+                60L
+        );
+    }
+
+
+    /**
+     * Logs the recovery of an abandoned AI job.
+     */
+    private void logAiJobRecovery(
+            AiJob job,
+            Instant recoveryTime
+    ) {
+
+        // Keep recovery logging separate from normal inference logging.
+        org.slf4j.LoggerFactory.getLogger(AiJobService.class)
+                .warn(
+                        "Recovering abandoned AI job {}. "
+                                + "Attempts: {}/{}. Lease expiration: {}. Recovery time: {}.",
+                        job.getId(),
+                        job.getAttemptCount(),
+                        job.getMaxAttempts(),
+                        job.getLeaseExpiresAt(),
+                        recoveryTime
+                );
     }
 }

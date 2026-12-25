@@ -26,6 +26,10 @@ storeapp:
       # A worker must renew its lease before this duration expires.
       lease-duration-seconds: 120
       lease-renewal-interval-seconds: 30
+      recovery:
+        enabled: true
+        poll-delay-ms: 10000
+        batch-size: 50
 
 
     vlm:

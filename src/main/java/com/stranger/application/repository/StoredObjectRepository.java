@@ -116,4 +116,16 @@ public interface StoredObjectRepository
             @Param("objectId") UUID objectId,
             @Param("ownerId") UUID ownerId
     );
+
+    // Acquire an exclusive lock on an object during upload completion.
+// The caller must already hold the corresponding upload-session lock.
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("""
+        SELECT storedObject
+        FROM StoredObject storedObject
+        WHERE storedObject.id = :objectId
+        """)
+    Optional<StoredObject> findForUploadCompletion(
+            @Param("objectId") UUID objectId
+    );
 }

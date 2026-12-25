@@ -30,3 +30,7 @@ databaseChangeLog:
   - include:
       file: changes/008-add-ai-job-leases.sql
       relativeToChangelogFile: true
+
+  - include:
+      file: changes/009-add-upload-completion-fencing.sql
+      relativeToChangelogFile: true

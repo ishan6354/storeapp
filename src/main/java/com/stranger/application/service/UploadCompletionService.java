@@ -13,6 +13,7 @@ import com.stranger.application.exception.ObjectNotFoundException;
 import com.stranger.application.exception.ObjectStateConflictException;
 
 // Records upload completion metrics.
+import com.stranger.application.exception.UploadCompletionLeaseLostException;
 import com.stranger.application.metrics.StoreAppMetrics;
 
 // Database repositories.
@@ -239,6 +240,14 @@ public class UploadCompletionService {
         UploadSession session = startResult.session();
 
 
+        // Retrieve the unique token assigned to this completion attempt.
+// Every operation must present this token to prove ownership.
+        UUID completionToken = startResult.completionToken()
+                .orElseThrow(() -> new IllegalStateException(
+                        "New completion attempt has no ownership token."
+                ));
+
+
         // The session identifies the object being uploaded.
         UUID objectId = session.getObjectId();
 
@@ -327,6 +336,7 @@ public class UploadCompletionService {
              */
             String checksum = calculateObjectChecksum(
                     uploadId,
+                    completionToken,
                     parts
             );
 
@@ -355,6 +365,7 @@ public class UploadCompletionService {
                 // Distribute the part to its selected storage nodes.
                 distributedChunkStorageService.distributeUploadedPart(
                         uploadId,
+                        completionToken,
                         partNumber
                 );
             }
@@ -379,6 +390,7 @@ public class UploadCompletionService {
             StoredObject completedObject =
                     sessionService.finishDistributedCompletion(
                             uploadId,
+                            completionToken,
                             checksum
                     );
 
@@ -428,35 +440,37 @@ public class UploadCompletionService {
             );
 
 
-        } catch (IOException | RuntimeException exception) {
+        } catch (UploadCompletionLeaseLostException exception) {
 
-            // ====================================================
-            // FAILURE HANDLING
-            // ====================================================
+            /*
+             * The completion worker has lost ownership.
+             *
+             * Do not attempt to reset the upload because another coordinator
+             * may already own a newer completion attempt.
+             */
+            storeAppMetrics.recordUploadCompletionFailure();
+
+            throw exception;
+
+        } catch (IOException | RuntimeException exception) {
 
             // Record the unsuccessful completion attempt.
             storeAppMetrics.recordUploadCompletionFailure();
 
-
             /*
              * Do not delete successful replicas or temporary parts.
              *
-             * Successful storage-node copies can be reused when
-             * the client retries completion.
+             * Successful storage-node copies can be reused when the
+             * client retries completion.
              *
-             * Temporary uploaded parts remain necessary until
-             * completion succeeds.
+             * Temporary uploaded parts remain necessary until completion succeeds.
              */
             try {
 
-                /*
-                 * Reset the completion session so that the client
-                 * can retry the operation.
-                 *
-                 * A failure notification is also published.
-                 */
+                // Reset only if this worker still owns the completion lease.
                 sessionService.resetCompletionAndPublishFailure(
                         uploadId,
+                        completionToken,
                         "Upload completion could not finish. Please retry."
                 );
 
@@ -465,14 +479,12 @@ public class UploadCompletionService {
                 /*
                  * Preserve the original completion failure.
                  *
-                 * The reset failure is attached as a suppressed exception
-                 * instead of replacing the original cause.
+                 * The reset may fail because this worker lost ownership.
+                 * That failure must not replace the original exception.
                  */
                 exception.addSuppressed(resetException);
             }
 
-
-            // Propagate the original completion failure.
             throw exception;
         }
     }
@@ -513,6 +525,7 @@ public class UploadCompletionService {
      */
     private String calculateObjectChecksum(
             UUID uploadId,
+            UUID completionToken,
             List<UploadPart> parts
     ) throws IOException {
 
@@ -560,7 +573,10 @@ public class UploadCompletionService {
                                 partStorageService,
 
                                 // Renew ownership after successfully processing a part.
-                                () -> sessionService.renewCompletionLease(uploadId)
+                                () -> sessionService.renewCompletionLease(
+                                        uploadId,
+                                        completionToken
+                                )
                         ),
                         digest
                 )

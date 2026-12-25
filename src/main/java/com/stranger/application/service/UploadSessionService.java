@@ -4,11 +4,7 @@ import com.stranger.application.cache.ObjectMetadataChangedEvent;
 
 import com.stranger.application.domain.*;
 
-import com.stranger.application.exception.InvalidUploadException;
-import com.stranger.application.exception.ObjectNotFoundException;
-import com.stranger.application.exception.ObjectStateConflictException;
-import com.stranger.application.exception.UploadSessionExpiredException;
-import com.stranger.application.exception.UploadSessionNotFoundException;
+import com.stranger.application.exception.*;
 
 import com.stranger.application.repository.StoredObjectRepository;
 import com.stranger.application.repository.UploadPartRepository;
@@ -75,8 +71,10 @@ public class UploadSessionService {
             );
         }
 
-        // Validate storage configuration.
-        if (chunkSize <= 0 || sessionTtlHours <= 0) {
+        if (chunkSize <= 0
+                || sessionTtlHours <= 0
+                || completionLeaseMinutes <= 0) {
+
             throw new IllegalStateException(
                     "Invalid multipart upload configuration."
             );
@@ -204,7 +202,8 @@ public class UploadSessionService {
 
             return new CompletionStartResult(
                     session,
-                    Optional.of(ownedObject)
+                    Optional.of(ownedObject),
+                    Optional.empty()
             );
         }
 
@@ -230,100 +229,90 @@ public class UploadSessionService {
             throw new UploadSessionExpiredException(uploadId);
         }
 
-        // Assign a lease to this completion operation.
+        // Generate a fresh ownership token for this completion attempt.
+        UUID completionToken = UUID.randomUUID();
+
+// Calculate the expiration timestamp of this completion lease.
         Instant leaseUntil = Instant.now()
                 .plus(Duration.ofMinutes(completionLeaseMinutes));
 
-        session.markCompleting(leaseUntil);
+// Persist the completion status, token, and expiration together.
+        session.markCompleting(completionToken, leaseUntil);
 
-        // Persist the state transition before reconstruction begins.
         sessionRepository.saveAndFlush(session);
 
+// Return the token to the worker so it can prove ownership
+// during all subsequent completion operations.
         return new CompletionStartResult(
                 session,
-                Optional.empty()
+                Optional.empty(),
+                Optional.of(completionToken)
         );
     }
 
 
     // Extend the lease held by an active completion operation.
     @Transactional
-    public void renewCompletionLease(UUID uploadId) {
+    public void renewCompletionLease(
+            UUID uploadId,
+            UUID completionToken
+    ) {
 
-        // Acquire an exclusive lock before extending the lease.
         UploadSession session = sessionRepository
                 .findForCompletion(uploadId)
                 .orElseThrow(
                         () -> new UploadSessionNotFoundException(uploadId)
                 );
 
-        if (session.getStatus() != UploadStatus.COMPLETING) {
-            throw new ObjectStateConflictException(
-                    "Upload session is no longer being completed."
-            );
-        }
+        requireActiveCompletionLease(session, completionToken);
 
-        // Extend the lease from the current time.
         Instant newLease = Instant.now()
                 .plus(Duration.ofMinutes(completionLeaseMinutes));
 
-        session.renewCompletionLease(newLease);
+        session.renewCompletionLease(completionToken, newLease);
 
         sessionRepository.saveAndFlush(session);
     }
 
 
-    // Finalize a distributed upload and publish the resulting events.
+    // Finalize a distributed upload only when the caller still owns its lease.
     @Transactional
     public StoredObject finishDistributedCompletion(
             UUID uploadId,
+            UUID completionToken,
             String checksum
     ) {
 
-        // Acquire an exclusive lock on the upload session.
-        UploadSession session = sessionRepository.findForCompletion(uploadId)
+        UploadSession session = sessionRepository
+                .findForCompletion(uploadId)
                 .orElseThrow(
                         () -> new UploadSessionNotFoundException(uploadId)
                 );
 
-        // Ensure the session is still being completed.
-        if (session.getStatus() != UploadStatus.COMPLETING) {
-            throw new ObjectStateConflictException(
-                    "Upload session is not in COMPLETING state."
-            );
-        }
+        requireActiveCompletionLease(session, completionToken);
 
-        // Retrieve the associated object.
-        StoredObject object = objectRepository.findById(session.getObjectId())
+        StoredObject object = objectRepository
+                .findForUploadCompletion(session.getObjectId())
                 .orElseThrow(
                         () -> new ObjectNotFoundException(session.getObjectId())
                 );
 
-        // Ensure the object hasn't already transitioned to another state.
         if (object.getStatus() != ObjectStatus.UPLOADING) {
             throw new ObjectStateConflictException(
                     "Object is not in UPLOADING state."
             );
         }
 
-        // Mark the object ACTIVE and identify its storage mode as DISTRIBUTED.
         object.markDistributedActive(checksum);
+        session.markCompleted(completionToken);
 
-        // Mark the upload session as completed.
-        session.markCompleted();
-
-        // Persist both changes within the same transaction.
         objectRepository.saveAndFlush(object);
         sessionRepository.saveAndFlush(session);
 
-        // Notify the cache listener that object metadata has changed.
-        // The listener evicts the Redis entry after this transaction commits.
         applicationEventPublisher.publishEvent(
                 new ObjectMetadataChangedEvent(object.getId())
         );
 
-        // Publish the completion event inside the transaction.
-        // The listener delivers it only after the transaction commits.
         applicationEventPublisher.publishEvent(
                 new UploadProgressApplicationEvent(
                         uploadId,
@@ -341,30 +330,26 @@ public class UploadSessionService {
     }
 
 
-    // Reset a failed completion operation and notify the client that retry is needed.
+    // Reset a failed completion only when the caller still owns its lease.
     @Transactional
     public void resetCompletionAndPublishFailure(
             UUID uploadId,
+            UUID completionToken,
             String message
     ) {
 
-        // Acquire an exclusive lock on the upload session.
-        UploadSession session = sessionRepository.findForCompletion(uploadId)
+        UploadSession session = sessionRepository
+                .findForCompletion(uploadId)
                 .orElseThrow(
                         () -> new UploadSessionNotFoundException(uploadId)
                 );
 
-        // Only reset a session that is still undergoing completion.
-        if (session.getStatus() != UploadStatus.COMPLETING) {
-            return;
-        }
+        requireActiveCompletionLease(session, completionToken);
 
-        // Return the session to IN_PROGRESS so completion can be retried.
-        session.markInProgress();
+        session.markInProgress(completionToken);
 
         sessionRepository.saveAndFlush(session);
 
-        // Notify the client that completion needs to be retried.
         applicationEventPublisher.publishEvent(
                 new UploadProgressApplicationEvent(
                         uploadId,
@@ -377,6 +362,41 @@ public class UploadSessionService {
                         message
                 )
         );
+    }
+
+
+
+    /**
+     * Ensures that the caller still owns the active completion lease.
+     *
+     * The session must be COMPLETING, the supplied token must match
+     * the persisted token, and the lease must not have expired.
+     *
+     * The caller must acquire the upload-session database lock first.
+     */
+    private void requireActiveCompletionLease(
+            UploadSession session,
+            UUID expectedToken
+    ) {
+
+        Instant now = Instant.now();
+
+        boolean validStatus =
+                session.getStatus() == UploadStatus.COMPLETING;
+
+        boolean validToken =
+                expectedToken != null
+                        && expectedToken.equals(session.getCompletionLeaseToken());
+
+        boolean validExpiration =
+                session.getCompletionLeaseUntil() != null
+                        && session.getCompletionLeaseUntil().isAfter(now);
+
+        if (!validStatus || !validToken || !validExpiration) {
+            throw new UploadCompletionLeaseLostException(
+                    "The completion operation no longer owns an active lease."
+            );
+        }
     }
 
 

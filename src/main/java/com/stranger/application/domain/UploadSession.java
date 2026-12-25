@@ -1,10 +1,12 @@
 package com.stranger.application.domain;
 
+import com.stranger.application.exception.UploadSessionNotFoundException;
 import jakarta.persistence.*;
 import lombok.AccessLevel;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.UUID;
 
@@ -40,8 +42,13 @@ public class UploadSession {
     @Column(name = "updated_at", nullable = false)
     private Instant updatedAt;
 
+    // Expiration timestamp of the current completion owner's lease.
     @Column(name = "completion_lease_until")
     private Instant completionLeaseUntil;
+
+    // Unique identifier of the worker that currently owns completion.
+    @Column(name = "completion_lease_token")
+    private UUID completionLeaseToken;
 
     public UploadSession(
             UUID objectId,
@@ -56,8 +63,8 @@ public class UploadSession {
         this.totalParts = totalParts;
         this.expiresAt = expiresAt;
         this.status = UploadStatus.IN_PROGRESS;
-    }
 
+    }
 
     // Automatically initialize timestamps when inserting a new session.
     @PrePersist
@@ -69,7 +76,6 @@ public class UploadSession {
         this.updatedAt = now;
     }
 
-
     // Automatically update updatedAt whenever the entity is modified.
     @PreUpdate
     protected void onUpdate() {
@@ -77,46 +83,103 @@ public class UploadSession {
         this.updatedAt = Instant.now();
     }
 
+    // Begin completion with a unique owner token and an expiration timestamp.
+    public void markCompleting(UUID leaseToken, Instant leaseUntil) {
 
-    // Change the session state when finalization begins
-    public void markCompleting(Instant leaseUntil) {
+        if (this.status != UploadStatus.IN_PROGRESS) {
+            throw new IllegalStateException(
+                    "Only an IN_PROGRESS session can begin completion."
+            );
+        }
+
+        if (leaseToken == null || leaseUntil == null) {
+            throw new IllegalArgumentException(
+                    "Completion lease token and expiration are required."
+            );
+        }
+
         this.status = UploadStatus.COMPLETING;
+        this.completionLeaseToken = leaseToken;
         this.completionLeaseUntil = leaseUntil;
     }
-    public void renewCompletionLease(Instant leaseUntil) {
 
-        if (this.status != UploadStatus.COMPLETING) {
-            throw new IllegalStateException(
-                    "Cannot renew a lease for a session not being completed."
+    // Extend the lease only when the caller still owns the completion attempt.
+    public void renewCompletionLease(
+            UUID expectedLeaseToken,
+            Instant leaseUntil
+    ) {
+
+        requireCurrentCompletionLease(expectedLeaseToken);
+
+        if (leaseUntil == null) {
+            throw new IllegalArgumentException(
+                    "Completion lease expiration is required."
             );
         }
 
         this.completionLeaseUntil = leaseUntil;
     }
 
-    public void markCompleted() {
+    // Complete the upload only when the supplied token owns the lease.
+    public void markCompleted(UUID expectedLeaseToken) {
+
+        requireCurrentCompletionLease(expectedLeaseToken);
+
         this.status = UploadStatus.COMPLETED;
-        this.completionLeaseUntil = null;
+        clearCompletionLease();
     }
 
+    // Allow the current completion owner to reset its failed attempt.
+    public void markInProgress(UUID expectedLeaseToken) {
 
-    // Reset completion so it can be retried.
-    public void markInProgress() {
+        requireCurrentCompletionLease(expectedLeaseToken);
+
         this.status = UploadStatus.IN_PROGRESS;
-        this.completionLeaseUntil = null;
+        clearCompletionLease();
     }
 
+    // Allow the recovery worker to revoke an expired completion attempt.
+    //
+    // UploadRecoveryService must first verify that the lease has expired
+    // while holding the upload-session database lock.
+    public void markInProgress() {
+
+        this.status = UploadStatus.IN_PROGRESS;
+        clearCompletionLease();
+    }
 
     // Mark the session as cancelled.
     public void markAborted() {
-        this.status = UploadStatus.ABORTED;
-        this.completionLeaseUntil = null;
-    }
 
+        this.status = UploadStatus.ABORTED;
+        clearCompletionLease();
+    }
 
     // Mark the session as expired.
     public void markExpired() {
+
         this.status = UploadStatus.EXPIRED;
+        clearCompletionLease();
+    }
+
+    // Verify that the caller still owns the current completion attempt.
+    private void requireCurrentCompletionLease(UUID expectedLeaseToken) {
+
+        if (this.status != UploadStatus.COMPLETING
+                || expectedLeaseToken == null
+                || this.completionLeaseToken == null
+                || !this.completionLeaseToken.equals(expectedLeaseToken)) {
+
+            throw new IllegalStateException(
+                    "The completion operation no longer owns this lease."
+            );
+        }
+    }
+
+    // Clear both fields together so the entity cannot retain a partial lease.
+    private void clearCompletionLease() {
+
+        this.completionLeaseToken = null;
         this.completionLeaseUntil = null;
     }
 }

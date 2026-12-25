@@ -17,6 +17,7 @@ import com.stranger.application.exception.InsufficientReplicasException;
 import com.stranger.application.exception.ObjectIntegrityException;
 
 // Provides access to uploaded-part metadata in PostgreSQL.
+import com.stranger.application.exception.UploadCompletionLeaseLostException;
 import com.stranger.application.repository.UploadPartRepository;
 
 // Handles temporary uploaded files.
@@ -110,6 +111,7 @@ public class DistributedChunkStorageService {
      */
     public void distributeUploadedPart(
             UUID uploadId,
+            UUID completionToken,
             int partNumber
     ) throws IOException {
 
@@ -213,6 +215,8 @@ public class DistributedChunkStorageService {
          * and integrity verification succeed.
          */
         metadataService.prepareChunk(
+                uploadId,
+                completionToken,
                 objectId,
                 partNumber,
                 expectedSize,
@@ -250,7 +254,10 @@ public class DistributedChunkStorageService {
              * This helps prevent another coordinator from taking over
              * an upload that is still being processed.
              */
-            sessionService.renewCompletionLease(uploadId);
+            sessionService.renewCompletionLease(
+                    uploadId,
+                    completionToken
+            );
 
             try {
 
@@ -294,6 +301,7 @@ public class DistributedChunkStorageService {
                  */
                 metadataService.markReplicaAvailable(
                         uploadId,
+                        completionToken,
                         objectId,
                         partNumber,
                         node.id()
@@ -303,29 +311,24 @@ public class DistributedChunkStorageService {
                 // Count this replica only after all verification succeeds.
                 successfulReplicas++;
 
+            } catch (UploadCompletionLeaseLostException exception) {
+
+                // Ownership loss is not a storage-node failure.
+                // Do not mark the replica failed using a stale token.
+                throw exception;
+
             } catch (RuntimeException exception) {
 
-                /*
-                 * STORAGE FAILURE
-                 *
-                 * Examples:
-                 *
-                 * - The storage node is unavailable.
-                 * - The HTTP request fails.
-                 * - The returned size is incorrect.
-                 * - The returned checksum does not match.
-                 *
-                 * Mark the replica as failed so the system knows
-                 * that this node does not currently hold a verified copy.
-                 */
+                // Record the failed attempt only if this worker still owns
+                // the completion lease.
                 metadataService.markReplicaFailed(
+                        uploadId,
+                        completionToken,
                         objectId,
                         partNumber,
                         node.id()
                 );
 
-
-                // Keep the failed node ID for the final error response.
                 failedNodes.add(node.id());
             }
         }

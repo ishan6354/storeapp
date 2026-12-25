@@ -13,6 +13,7 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
 import java.time.Instant;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -167,5 +168,51 @@ public interface AiJobRepository extends JpaRepository<AiJob, UUID> {
     Optional<AiJob> findByIdAndOwnerIdForUpdate(
             @Param("jobId") UUID jobId,
             @Param("ownerId") UUID ownerId
+    );
+
+    // ============================================================
+// 9. FIND EXPIRED RUNNING JOBS
+// ============================================================
+
+    /**
+     * Retrieves abandoned AI jobs and locks their database rows.
+     *
+     * A job is eligible for recovery when:
+     *
+     * 1. Its status is RUNNING.
+     * 2. Its lease has expired, or it has no lease.
+     *
+     * SKIP LOCKED allows multiple recovery instances to operate
+     * concurrently without recovering the same job.
+     *
+     * Jobs with no lease are included for compatibility with
+     * jobs created by the older markRunning() method.
+     */
+    @Query(
+            value = """
+                SELECT *
+                FROM ai_jobs
+                WHERE status = :status
+                  AND (
+                      lease_expires_at IS NULL
+                      OR lease_expires_at <= :now
+                  )
+                ORDER BY
+                    COALESCE(
+                        lease_expires_at,
+                        started_at,
+                        created_at
+                    ) ASC,
+                    created_at ASC,
+                    id ASC
+                LIMIT :batchSize
+                FOR UPDATE SKIP LOCKED
+                """,
+            nativeQuery = true
+    )
+    List<AiJob> findExpiredRunningJobsForUpdate(
+            @Param("status") String status,
+            @Param("now") Instant now,
+            @Param("batchSize") int batchSize
     );
 }

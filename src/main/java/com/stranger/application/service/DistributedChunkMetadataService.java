@@ -7,12 +7,14 @@ import com.stranger.application.exception.ObjectStateConflictException;
 import com.stranger.application.repository.ObjectChunkReplicaRepository;
 import com.stranger.application.repository.ObjectChunkRepository;
 import com.stranger.application.repository.StoredObjectRepository;
+import com.stranger.application.repository.UploadSessionRepository;
 import com.stranger.application.websocket.dto.UploadProgressEventType;
 import com.stranger.application.websocket.event.UploadProgressApplicationEvent;
+import com.stranger.application.exception.UploadSessionNotFoundException;
+import com.stranger.application.exception.UploadCompletionLeaseLostException;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.ApplicationEventPublisher;
-import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -67,6 +69,7 @@ public class DistributedChunkMetadataService {
     private final ApplicationEventPublisher applicationEventPublisher;
     private final StorageNodeProperties nodeProperties;
     private final StoredObjectRepository objectRepository;
+    private final UploadSessionRepository sessionRepository;
 
    // Maximum time a coordinator can own a replica verification lease.
     @Value("${storeapp.verification.lease-minutes:30}")
@@ -81,8 +84,18 @@ public class DistributedChunkMetadataService {
      * Also prepares its replica records before physical storage.
      */
 
+    /**
+     * Creates logical chunk metadata and prepares replica records.
+     *
+     * Only the current completion-lease owner may modify upload metadata.
+     *
+     * Lock order:
+     * UPLOAD SESSION -> OBJECT -> CHUNK -> REPLICA
+     */
     @Transactional
     public void prepareChunk(
+            UUID uploadId,
+            UUID completionToken,
             UUID objectId,
             int chunkNumber,
             long sizeBytes,
@@ -90,19 +103,30 @@ public class DistributedChunkMetadataService {
             List<StorageNodeProperties.Node> selectedNodes
     ) {
 
-        // Identify the logical chunk using its composite primary key.
+        // Verify and lock the completion session.
+        requireUploadCompletionOwnership(
+                uploadId,
+                completionToken,
+                objectId
+        );
+
+        // Lock the parent object and ensure it is still being uploaded.
+        lockUploadingObject(objectId);
+
+        // Identify the logical chunk.
         ObjectChunkId chunkId = new ObjectChunkId(
                 objectId,
                 chunkNumber
         );
 
-        // Check whether this logical chunk was already recorded.
-        ObjectChunk chunk = chunkRepository.findById(chunkId)
+        // Lock an existing chunk before modifying it.
+        ObjectChunk chunk = chunkRepository
+                .findForRepair(objectId, chunkNumber)
                 .orElse(null);
 
         if (chunk == null) {
 
-            // Create the logical chunk record before creating its replicas.
+            // Create the chunk while holding the parent object lock.
             chunk = new ObjectChunk(
                     objectId,
                     chunkNumber,
@@ -114,7 +138,7 @@ public class DistributedChunkMetadataService {
 
         } else {
 
-            // An existing logical chunk must always represent identical data.
+            // Existing chunk metadata must represent identical content.
             if (chunk.getSizeBytes() != sizeBytes
                     || !chunk.getChecksumSha256().equals(checksumSha256)) {
 
@@ -125,24 +149,22 @@ public class DistributedChunkMetadataService {
             }
         }
 
-        // Prepare a replica record for every selected storage node.
+        // Prepare the replica record for every selected storage node.
         for (StorageNodeProperties.Node node : selectedNodes) {
 
-            ObjectChunkReplicaId replicaId = new ObjectChunkReplicaId(
-                    objectId,
-                    chunkNumber,
-                    node.id()
-            );
-
             ObjectChunkReplica replica = replicaRepository
-                    .findById(replicaId)
+                    .findForRepairUpdate(
+                            objectId,
+                            chunkNumber,
+                            node.id()
+                    )
                     .orElseGet(() -> new ObjectChunkReplica(
                             objectId,
                             chunkNumber,
                             node.id()
                     ));
 
-            // Only new or previously failed replicas need a new storage attempt.
+            // Preserve already available replicas during idempotent retries.
             if (replica.getStatus() != ChunkReplicaStatus.AVAILABLE) {
                 replica.markPending();
             }
@@ -150,7 +172,7 @@ public class DistributedChunkMetadataService {
             replicaRepository.save(replica);
         }
 
-        // Flush all replica records before completing this transaction.
+        // Flush replica metadata before completing the transaction.
         replicaRepository.flush();
     }
     // ============================================================
@@ -208,32 +230,50 @@ public class DistributedChunkMetadataService {
     }
 
 
+    /**
+     * Marks a physical replica AVAILABLE after successful storage
+     * and integrity verification.
+     *
+     * The current completion lease must still belong to this caller.
+     */
     @Transactional
     public void markReplicaAvailable(
             UUID uploadId,
+            UUID completionToken,
             UUID objectId,
             int chunkNumber,
             String nodeId
     ) {
 
-        // Identify the physical replica using its composite primary key.
-        ObjectChunkReplicaId replicaId = new ObjectChunkReplicaId(
-                objectId,
-                chunkNumber,
-                nodeId
+        // Lock the session and verify the current completion owner.
+        requireUploadCompletionOwnership(
+                uploadId,
+                completionToken,
+                objectId
         );
 
-        // Retrieve the replica record created during preparation.
-        ObjectChunkReplica replica = replicaRepository.findById(replicaId)
+        // Lock the parent object.
+        lockUploadingObject(objectId);
+
+        // Lock the logical chunk.
+        ObjectChunk chunk = chunkRepository
+                .findForRepair(objectId, chunkNumber)
+                .orElseThrow(() -> new IllegalStateException(
+                        "Chunk metadata was not found."
+                ));
+
+        // Lock the physical replica.
+        ObjectChunkReplica replica = replicaRepository
+                .findForRepairUpdate(objectId, chunkNumber, nodeId)
                 .orElseThrow(() -> new IllegalStateException(
                         "Replica metadata was not found."
                 ));
 
-        // Avoid publishing duplicate events for an already available replica.
+        // Avoid publishing duplicate events for an AVAILABLE replica.
         boolean newlyAvailable =
                 replica.getStatus() != ChunkReplicaStatus.AVAILABLE;
 
-        // Count available replicas before changing this replica's status.
+        // Count available replicas before changing this replica.
         long availableBefore = replicaRepository
                 .findAllById_ObjectIdAndId_ChunkNumber(objectId, chunkNumber)
                 .stream()
@@ -242,10 +282,9 @@ public class DistributedChunkMetadataService {
                 )
                 .count();
 
-        // Mark this physical copy as successfully stored.
+        // Record successful physical storage.
         replica.markAvailable();
 
-        // Persist the status change before calculating the new replica count.
         replicaRepository.saveAndFlush(replica);
 
         // Retrieve the updated number of available replicas.
@@ -258,10 +297,9 @@ public class DistributedChunkMetadataService {
                 .count();
 
         int successfulReplicas = Math.toIntExact(availableAfter);
-
         int requiredReplicas = nodeProperties.replicationFactor();
 
-        // Publish only when a replica has newly become available.
+        // Publish an event only when this replica newly becomes AVAILABLE.
         if (newlyAvailable) {
 
             applicationEventPublisher.publishEvent(
@@ -278,8 +316,7 @@ public class DistributedChunkMetadataService {
             );
         }
 
-        // Detect the transition from insufficient replicas to the
-        // required replication factor.
+        // Detect the transition to the required replication factor.
         if (availableBefore < requiredReplicas
                 && availableAfter >= requiredReplicas) {
 
@@ -298,28 +335,119 @@ public class DistributedChunkMetadataService {
         }
     }
 
+    /**
+     * Records a failed physical replica-storage attempt.
+     *
+     * A stale completion worker cannot modify replica metadata.
+     */
     @Transactional
     public void markReplicaFailed(
+            UUID uploadId,
+            UUID completionToken,
             UUID objectId,
             int chunkNumber,
             String nodeId
     ) {
 
-        ObjectChunkReplicaId replicaId = new ObjectChunkReplicaId(
-                objectId,
-                chunkNumber,
-                nodeId
+        // Lock the session and verify the current completion owner.
+        requireUploadCompletionOwnership(
+                uploadId,
+                completionToken,
+                objectId
         );
 
-        ObjectChunkReplica replica = replicaRepository.findById(replicaId)
+        // Lock the parent object.
+        lockUploadingObject(objectId);
+
+        // Lock the logical chunk.
+        chunkRepository.findForRepair(objectId, chunkNumber)
+                .orElseThrow(() -> new IllegalStateException(
+                        "Chunk metadata was not found."
+                ));
+
+        // Lock the physical replica.
+        ObjectChunkReplica replica = replicaRepository
+                .findForRepairUpdate(objectId, chunkNumber, nodeId)
                 .orElseThrow(() -> new IllegalStateException(
                         "Replica metadata was not found."
                 ));
 
-        // Record that this storage attempt did not complete successfully.
+        // Record that this storage attempt did not succeed.
         replica.markFailed();
 
-        replicaRepository.save(replica);
+        replicaRepository.saveAndFlush(replica);
+    }
+
+
+    /**
+     * Locks the upload session and verifies that the supplied token
+     * belongs to its current, unexpired completion attempt.
+     *
+     * The session lock must be acquired before the object lock.
+     */
+    private void requireUploadCompletionOwnership(
+            UUID uploadId,
+            UUID expectedToken,
+            UUID objectId
+    ) {
+
+        UploadSession session = sessionRepository
+                .findForCompletion(uploadId)
+                .orElseThrow(
+                        () -> new UploadSessionNotFoundException(uploadId)
+                );
+
+        boolean validStatus =
+                session.getStatus() == UploadStatus.COMPLETING;
+
+        boolean validToken =
+                expectedToken != null
+                        && expectedToken.equals(
+                        session.getCompletionLeaseToken()
+                );
+
+        boolean validExpiration =
+                session.getCompletionLeaseUntil() != null
+                        && session.getCompletionLeaseUntil()
+                        .isAfter(Instant.now());
+
+        if (!validStatus || !validToken || !validExpiration) {
+
+            throw new UploadCompletionLeaseLostException(
+                    "The completion operation no longer owns an active lease."
+            );
+        }
+
+        // Prevent a completion token from being used against another object.
+        if (!session.getObjectId().equals(objectId)) {
+
+            throw new ObjectStateConflictException(
+                    "Upload session does not belong to the specified object."
+            );
+        }
+    }
+
+
+    /**
+     * Locks an object and verifies that it is still UPLOADING.
+     *
+     * This parent lock serializes metadata creation for chunks and replicas
+     * belonging to the same object.
+     */
+    private void lockUploadingObject(UUID objectId) {
+
+        StoredObject object = objectRepository
+                .findForUploadCompletion(objectId)
+                .orElseThrow(() -> new IllegalStateException(
+                        "Upload object was not found: " + objectId
+                ));
+
+        if (object.getStatus() != ObjectStatus.UPLOADING) {
+
+            throw new ObjectStateConflictException(
+                    "Object is no longer in UPLOADING state."
+            );
+        }
     }
 
 
