@@ -231,25 +231,27 @@ public class VlmClient {
 
         } catch (RestClientResponseException exception) {
 
+            /*
+             * FastAPI returns structured validation details for HTTP 422.
+             *
+             * Log the response body temporarily so we can identify
+             * which multipart field or value was rejected.
+             */
+            String responseBody = exception.getResponseBodyAsString();
+
+            // Avoid excessively large diagnostic log entries.
+            if (responseBody.length() > 2000) {
+                responseBody = responseBody.substring(0, 2000);
+            }
+
             log.error(
-                    "VLM service returned HTTP status {}.",
-                    exception.getStatusCode().value()
+                    "VLM service returned HTTP status {}. Response body: {}",
+                    exception.getStatusCode().value(),
+                    responseBody
             );
 
             throw new VlmClientException(
                     "VLM service returned an unsuccessful HTTP response.",
-                    exception
-            );
-
-        } catch (RestClientException exception) {
-
-            log.error(
-                    "Unable to communicate with the VLM service.",
-                    exception
-            );
-
-            throw new VlmClientException(
-                    "Unable to communicate with the VLM service.",
                     exception
             );
         }

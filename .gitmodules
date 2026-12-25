@@ -1,3 +1,0 @@
-[submodule "ai/vision-language-model"]
-	path = ai/vision-language-model
-	url = https://github.com/ishan6354/vision-language-model.git

@@ -38,6 +38,13 @@ public class VlmConfiguration {
 
         // Configure the underlying Java HTTP client.
         HttpClient httpClient = HttpClient.newBuilder()
+
+                // Force HTTP/1.1.
+                // Uvicorn does not support the HTTP/1.1 h2c upgrade.
+                // This prevents Java from sending an unsupported
+                // HTTP/2 upgrade request to the FastAPI service.
+                .version(HttpClient.Version.HTTP_1_1)
+
                 .connectTimeout(connectTimeout)
                 .build();
 

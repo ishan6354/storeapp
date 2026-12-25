@@ -1,0 +1,39 @@
+# Git metadata
+.git
+.git/
+
+# IDE configuration
+.vscode/
+
+# Python cache
+__pycache__/
+**/__pycache__/
+*.pyc
+*.pyo
+
+# Virtual environments
+.venv/
+venv/
+
+# Model weights and memory maps
+models/
+*.safetensors
+*.mmap
+*.pt
+*.pth
+*.bin
+
+# Local model directories
+paligemma-3b-pt-224/
+paligemma-3b-pt-896/
+
+# Downloaded development files
+download_model/
+download_model*
+test_image/
+test_image*
+cat.jpg
+*.log
+
+# Test caches
+.pytest_cache/

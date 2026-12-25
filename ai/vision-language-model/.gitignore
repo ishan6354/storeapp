@@ -1,0 +1,10 @@
+__pycache__/
+
+download_model/
+download_model*
+main.ps
+cat.jpg
+ReadMe*
+.vscode/
+test_image/
+test_image*

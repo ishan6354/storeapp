@@ -127,6 +127,36 @@ services:
 
     networks:
       - default
+  # Runs the local PaliGemma vision-language model.
+  vlm:
+    build:
+      context: ./ai/vision-language-model
+      dockerfile: Dockerfile
+
+    container_name: storeapp-vlm
+    restart: unless-stopped
+
+    environment:
+      # Location of the model inside the container.
+      MODEL_PATH: /models/vlm/paligemma-3b-pt-224-fp16
+
+    ports:
+      # Only expose the inference API to the local machine.
+      - "127.0.0.1:8000:8000"
+
+    volumes:
+      # Use the model already downloaded in the StoreApp repository.
+      # Read-only prevents the container from modifying model files.
+      - type: bind
+        source: ./models/vlm/paligemma-3b-pt-224-fp16
+        target: /models/vlm/paligemma-3b-pt-224-fp16
+        read_only: true
+
+    # Give the container access to the NVIDIA GPU.
+    gpus: all
+
+    networks:
+      - default
 
 volumes:
   postgres_data:
