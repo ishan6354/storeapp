@@ -383,7 +383,22 @@ public class AiJob {
             Instant newLeaseExpiresAt
     ) {
 
-        if (!isLeaseOwnedBy(expectedToken, now)) {
+        /*
+         * Workers retain their lease while cancellation is pending.
+         *
+         * Normal processing operations still require RUNNING.
+         * Only heartbeat renewal is permitted during CANCELLING.
+         */
+        boolean renewableStatus =
+                status == AiJobStatus.RUNNING
+                        || status == AiJobStatus.CANCELLING;
+
+        if (!renewableStatus
+                || expectedToken == null
+                || !expectedToken.equals(leaseToken)
+                || leaseExpiresAt == null
+                || !leaseExpiresAt.isAfter(now)) {
+
             return false;
         }
 
@@ -393,7 +408,6 @@ public class AiJob {
         );
 
         if (!newLeaseExpiresAt.isAfter(now)) {
-
             throw new IllegalArgumentException(
                     "New lease expiration must be in the future."
             );
@@ -551,29 +565,136 @@ public class AiJob {
      * A running worker must check the job's status periodically
      * and stop processing when cancellation is detected.
      */
+    /**
+     * Requests cancellation of a queued or running job.
+     *
+     * QUEUED:
+     * Cancellation is immediate because no worker owns the job.
+     *
+     * RUNNING:
+     * Transitions to CANCELLING while retaining the worker lease.
+     * The worker must acknowledge cancellation after stopping.
+     */
     public void cancel() {
 
-        if (status != AiJobStatus.QUEUED
-                && status != AiJobStatus.RUNNING) {
+        if (status == AiJobStatus.QUEUED) {
 
-            throw new IllegalStateException(
-                    "Only queued or running jobs can be cancelled."
-            );
+            this.status = AiJobStatus.CANCELLED;
+
+            this.cancelledAt = Instant.now();
+
+            this.statusMessage = "Job cancelled";
+
+            clearLease();
+
+            return;
+        }
+
+        if (status == AiJobStatus.RUNNING) {
+
+            this.status = AiJobStatus.CANCELLING;
+
+            this.statusMessage = "Cancellation requested";
+
+            // IMPORTANT:
+            // Do not clear the worker lease here.
+
+            return;
+        }
+
+        // Repeated cancellation requests are harmless.
+        if (status == AiJobStatus.CANCELLING) {
+            return;
+        }
+
+        throw new IllegalStateException(
+                "Only queued or running jobs can be cancelled."
+        );
+    }
+
+
+    /**
+     * Acknowledges cancellation after the worker has stopped.
+     *
+     * The original worker must still own an unexpired lease.
+     *
+     * @return true when cancellation was acknowledged
+     */
+    public boolean acknowledgeCancellation(
+            UUID expectedToken,
+            Instant now
+    ) {
+
+        Objects.requireNonNull(
+                now,
+                "Current timestamp cannot be null."
+        );
+
+        if (status != AiJobStatus.CANCELLING
+                || expectedToken == null
+                || !expectedToken.equals(leaseToken)
+                || leaseExpiresAt == null
+                || !leaseExpiresAt.isAfter(now)) {
+
+            return false;
         }
 
         this.status = AiJobStatus.CANCELLED;
 
-        this.cancelledAt = Instant.now();
+        this.cancelledAt = now;
 
-        this.statusMessage = "Job cancelled";
+        this.statusMessage = "Job cancellation acknowledged";
 
         clearLease();
+
+        return true;
     }
 
 
     // ============================================================
     // VALIDATION HELPERS
     // ============================================================
+
+    /**
+     * Finalizes an abandoned cancellation after the worker lease expires.
+     *
+     * This prevents an obsolete worker from retaining database ownership.
+     *
+     * This operation does not prove that an external service has stopped.
+     * External indexing cleanup requires its own fencing mechanism.
+     *
+     * @return true if cancellation was finalized
+     */
+    public boolean recoverExpiredCancellation(Instant now) {
+
+        Objects.requireNonNull(
+                now,
+                "Recovery timestamp cannot be null."
+        );
+
+        if (status != AiJobStatus.CANCELLING) {
+            return false;
+        }
+
+        boolean leaseExpired =
+                leaseExpiresAt == null
+                        || !leaseExpiresAt.isAfter(now);
+
+        if (!leaseExpired) {
+            return false;
+        }
+
+        this.status = AiJobStatus.CANCELLED;
+
+        this.cancelledAt = now;
+
+        this.statusMessage =
+                "Cancellation finalized after worker lease expiration";
+
+        clearLease();
+
+        return true;
+    }
 
     /**
      * Ensures that an operation is performed only from

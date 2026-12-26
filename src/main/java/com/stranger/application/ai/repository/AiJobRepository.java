@@ -215,4 +215,41 @@ public interface AiJobRepository extends JpaRepository<AiJob, UUID> {
             @Param("now") Instant now,
             @Param("batchSize") int batchSize
     );
+    // ============================================================
+// FIND EXPIRED CANCELLING JOBS
+// ============================================================
+
+    /**
+     * Retrieves CANCELLING jobs whose worker leases have expired.
+     *
+     * PostgreSQL row locks prevent multiple recovery coordinators
+     * from recovering the same cancellation simultaneously.
+     */
+    @Query(
+            value = """
+            SELECT *
+            FROM ai_jobs
+            WHERE status = :status
+              AND (
+                  lease_expires_at IS NULL
+                  OR lease_expires_at <= :now
+              )
+            ORDER BY
+                COALESCE(
+                    lease_expires_at,
+                    started_at,
+                    created_at
+                ) ASC,
+                created_at ASC,
+                id ASC
+            LIMIT :batchSize
+            FOR UPDATE SKIP LOCKED
+            """,
+            nativeQuery = true
+    )
+    List<AiJob> findExpiredCancellingJobsForUpdate(
+            @Param("status") String status,
+            @Param("now") Instant now,
+            @Param("batchSize") int batchSize
+    );
 }

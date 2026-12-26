@@ -200,11 +200,20 @@ public class AiJobService {
          */
         if (inputObjectId != null) {
 
+            /*
+             * Lock the input object while creating the AI job.
+             *
+             * Object deletion uses the same object-row lock.
+             * Therefore, job creation and object deletion cannot
+             * pass their lifecycle checks concurrently.
+             */
             var inputObject = objectRepository
-                    .findByIdAndOwnerIdAndStatus(
+                    .findForAiJobCreation(
                             inputObjectId,
-                            ownerId,
-                            ObjectStatus.ACTIVE
+                            ownerId
+                    )
+                    .filter(object ->
+                            object.getStatus() == ObjectStatus.ACTIVE
                     )
                     .orElseThrow(() ->
                             new ObjectNotFoundException(inputObjectId)
@@ -495,14 +504,9 @@ public class AiJobService {
                         new AiJobNotFoundException(jobId)
                 );
 
-        AiJob updatedJob;
-
         try {
 
-            // Let the entity enforce cancellation rules.
             job.cancel();
-
-            updatedJob = aiJobRepository.save(job);
 
         } catch (IllegalStateException exception) {
 
@@ -511,8 +515,66 @@ public class AiJobService {
             );
         }
 
+        AiJob updatedJob = aiJobRepository.save(job);
 
-        // Register cancellation notification after the state change.
+        /*
+         * A queued job is cancelled immediately.
+         *
+         * A running job only receives a cancellation request.
+         */
+        AiJobProgressEventType eventType =
+                updatedJob.getStatus() == AiJobStatus.CANCELLING
+                        ? AiJobProgressEventType.JOB_CANCELLATION_REQUESTED
+                        : AiJobProgressEventType.JOB_CANCELLED;
+
+        publishProgressEvent(
+                updatedJob,
+                eventType
+        );
+
+        return updatedJob;
+    }
+
+    /**
+     * Confirms that the worker has stopped processing a cancelling job.
+     *
+     * Only the worker holding the current unexpired lease can
+     * acknowledge cancellation.
+     */
+    @Transactional
+    public AiJob acknowledgeCancellation(
+            UUID jobId,
+            UUID leaseToken
+    ) {
+
+        if (jobId == null || leaseToken == null) {
+
+            throw new AiJobLeaseLostException(
+                    "Job ID and worker lease token are required."
+            );
+        }
+
+        AiJob job = aiJobRepository
+                .findByIdForUpdate(jobId)
+                .orElseThrow(() ->
+                        new AiJobNotFoundException(jobId)
+                );
+
+        boolean acknowledged = job.acknowledgeCancellation(
+                leaseToken,
+                Instant.now()
+        );
+
+        if (!acknowledged) {
+
+            throw new AiJobLeaseLostException(
+                    "Cancellation could not be acknowledged because "
+                            + "the worker no longer owns a valid lease."
+            );
+        }
+
+        AiJob updatedJob = aiJobRepository.save(job);
+
         publishProgressEvent(
                 updatedJob,
                 AiJobProgressEventType.JOB_CANCELLED
@@ -1511,6 +1573,63 @@ public class AiJobService {
 
             recoveredCount++;
 
+        }
+
+        return recoveredCount;
+    }
+
+    /**
+     * Recovers cancellation requests abandoned by expired workers.
+     *
+     * Unlike normal job recovery, these jobs are never retried.
+     *
+     * Only the expired worker's database ownership is invalidated.
+     */
+    @Transactional
+    public int recoverExpiredCancellations(int batchSize) {
+
+        if (batchSize < 1
+                || batchSize > MAX_AI_JOB_RECOVERY_BATCH_SIZE) {
+
+            throw new IllegalArgumentException(
+                    "AI cancellation recovery batch size must be between 1 and "
+                            + MAX_AI_JOB_RECOVERY_BATCH_SIZE + "."
+            );
+        }
+
+        Instant recoveryTime = Instant.now();
+
+        var expiredJobs =
+                aiJobRepository.findExpiredCancellingJobsForUpdate(
+                        AiJobStatus.CANCELLING.name(),
+                        recoveryTime,
+                        batchSize
+                );
+
+        int recoveredCount = 0;
+
+        for (AiJob job : expiredJobs) {
+
+            // Recheck the state after acquiring the database lock.
+            if (job.getStatus() != AiJobStatus.CANCELLING) {
+                continue;
+            }
+
+            boolean recovered =
+                    job.recoverExpiredCancellation(recoveryTime);
+
+            if (!recovered) {
+                continue;
+            }
+
+            aiJobRepository.save(job);
+
+            publishProgressEvent(
+                    job,
+                    AiJobProgressEventType.JOB_CANCELLED
+            );
+
+            recoveredCount++;
         }
 
         return recoveredCount;

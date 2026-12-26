@@ -229,7 +229,7 @@ public class VlmImageAnalysisWorker {
 
             lease.assertOwned();
 
-            if (!isJobRunning(job)) {
+            if (stopIfNotRunning(job)) {
 
                 log.info(
                         "VLM job {} is no longer running.",
@@ -239,12 +239,14 @@ public class VlmImageAnalysisWorker {
                 return;
             }
 
-            updateProgress(
+            if (!updateProgress(
                     job,
                     lease,
                     5,
                     "Preparing image analysis."
-            );
+            )) {
+                return;
+            }
 
 
             // STEP 2: Validate the input object.
@@ -263,12 +265,14 @@ public class VlmImageAnalysisWorker {
                     job.getOwnerId()
             );
 
-            updateProgress(
+            if (!updateProgress(
                     job,
                     lease,
                     20,
                     "Retrieved input image."
-            );
+            )) {
+                return;
+            }
 
 
             // STEP 3: Read the stored image.
@@ -311,19 +315,21 @@ public class VlmImageAnalysisWorker {
             ImageAnalysisParameters parameters =
                     parseParameters(job.getRequestPayload());
 
-            updateProgress(
+            if (!updateProgress(
                     job,
                     lease,
                     35,
                     "Image prepared. Sending request to PaliGemma."
-            );
+            )) {
+                return;
+            }
 
 
             // STEP 5: Check cancellation and lease ownership.
 
             lease.assertOwned();
 
-            if (!isJobRunning(job)) {
+            if (stopIfNotRunning(job)) {
 
                 log.info(
                         "VLM job {} was cancelled before inference.",
@@ -365,7 +371,7 @@ public class VlmImageAnalysisWorker {
              */
             lease.assertOwned();
 
-            if (!isJobRunning(job)) {
+            if (stopIfNotRunning(job)) {
 
                 log.info(
                         "VLM job {} is no longer running after inference.",
@@ -398,6 +404,18 @@ public class VlmImageAnalysisWorker {
              *
              * Another worker may already be processing this job.
              */
+
+            try {
+                stopIfNotRunning(job);
+            } catch (Exception cancellationCheckException) {
+                log.warn(
+                        "Could not inspect cancellation state for VLM job {}.",
+                        jobId,
+                        cancellationCheckException
+                );
+            }
+
+
             log.warn(
                     "Stopping VLM job {} because its lease ownership was lost.",
                     jobId,
@@ -405,6 +423,10 @@ public class VlmImageAnalysisWorker {
             );
 
         } catch (IllegalArgumentException exception) {
+
+            if (stopIfNotRunning(job)) {
+                return;
+            }
 
             handleFailure(
                     job,
@@ -416,6 +438,10 @@ public class VlmImageAnalysisWorker {
             );
 
         } catch (Exception exception) {
+
+            if (stopIfNotRunning(job)) {
+                return;
+            }
 
             handleFailure(
                     job,
@@ -434,42 +460,92 @@ public class VlmImageAnalysisWorker {
     // ============================================================
 
     /**
-     * Retrieves the latest database state of a job.
+     * Checks the latest database state before the worker proceeds.
      *
-     * This is important because a user may cancel a job
-     * while the worker is processing its image.
+     * If cancellation has been requested, the worker acknowledges it
+     * using its original lease token.
+     *
+     * @return true when processing must stop
      */
-    private boolean isJobRunning(AiJob originalJob) {
+    private boolean stopIfNotRunning(AiJob originalJob) {
 
         AiJob currentJob = aiJobService.getJob(
                 originalJob.getId(),
                 originalJob.getOwnerId()
         );
 
-        return currentJob.getStatus() == AiJobStatus.RUNNING;
+        if (currentJob.getStatus() == AiJobStatus.CANCELLING) {
+
+            try {
+
+                aiJobService.acknowledgeCancellation(
+                        originalJob.getId(),
+                        originalJob.getLeaseToken()
+                );
+
+                log.info(
+                        "VLM job {} acknowledged cancellation.",
+                        originalJob.getId()
+                );
+
+            } catch (AiJobLeaseLostException exception) {
+
+                log.warn(
+                        "VLM job {} could not acknowledge cancellation "
+                                + "because its lease is no longer valid.",
+                        originalJob.getId(),
+                        exception
+                );
+            }
+
+            return true;
+        }
+
+        return currentJob.getStatus() != AiJobStatus.RUNNING;
     }
 
     /**
-     * Updates progress only after checking local heartbeat state.
+     * Updates progress only while the job remains active.
      *
-     * AiJobService independently verifies the lease token and expiration
-     * under a PostgreSQL row lock.
+     * Returns false when cancellation or another terminal transition
+     * prevents further processing.
      */
-    private void updateProgress(
+    private boolean updateProgress(
             AiJob job,
             Lease lease,
             int progressPercent,
             String statusMessage
     ) {
 
+        if (stopIfNotRunning(job)) {
+            return false;
+        }
+
         lease.assertOwned();
 
-        aiJobService.updateProgress(
-                job.getId(),
-                job.getLeaseToken(),
-                progressPercent,
-                statusMessage
-        );
+        try {
+
+            aiJobService.updateProgress(
+                    job.getId(),
+                    job.getLeaseToken(),
+                    progressPercent,
+                    statusMessage
+            );
+
+            return true;
+
+        } catch (AiJobLeaseLostException exception) {
+
+            /*
+             * Cancellation may have happened between our status check
+             * and the actual database progress update.
+             */
+            if (stopIfNotRunning(job)) {
+                return false;
+            }
+
+            throw exception;
+        }
     }
 
 
@@ -733,6 +809,16 @@ public class VlmImageAnalysisWorker {
             }
 
         } catch (AiJobLeaseLostException exceptionDuringHandling) {
+
+            try {
+                stopIfNotRunning(job);
+            } catch (Exception cancellationCheckException) {
+                log.warn(
+                        "Could not inspect cancellation state for VLM job {}.",
+                        jobId,
+                        cancellationCheckException
+                );
+            }
 
             log.warn(
                     "Skipping failure update for job {} because its lease was lost.",

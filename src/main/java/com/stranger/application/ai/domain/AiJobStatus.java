@@ -11,12 +11,15 @@ public enum AiJobStatus {
     // Currently being processed.
     RUNNING,
 
+    // Cancellation requested; worker must stop and acknowledge.
+    CANCELLING,
+
     // Successfully completed.
     COMPLETED,
 
     // Processing failed permanently.
     FAILED,
 
-    // Cancelled by the user or system.
+    // Cancellation acknowledged.
     CANCELLED
 }

@@ -59,14 +59,25 @@ public class AiJobLeaseRecoveryWorker {
 
         try {
 
-            int recoveredCount =
+            int recoveredRunningCount =
                     aiJobService.recoverExpiredRunningJobs(batchSize);
 
-            if (recoveredCount > 0) {
+            int recoveredCancellationCount =
+                    aiJobService.recoverExpiredCancellations(batchSize);
+
+            if (recoveredRunningCount > 0) {
 
                 log.warn(
-                        "AI job recovery completed. Recovered {} abandoned jobs.",
-                        recoveredCount
+                        "AI job recovery completed. Recovered {} abandoned running jobs.",
+                        recoveredRunningCount
+                );
+            }
+
+            if (recoveredCancellationCount > 0) {
+
+                log.warn(
+                        "AI cancellation recovery completed. Finalized {} expired cancellations.",
+                        recoveredCancellationCount
                 );
             }
 

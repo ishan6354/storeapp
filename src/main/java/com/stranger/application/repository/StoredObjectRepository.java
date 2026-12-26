@@ -95,6 +95,31 @@ public interface StoredObjectRepository
             ObjectStatus status
     );
 
+    // ============================================================
+    // LOCK OBJECT DURING AI JOB CREATION
+    // ============================================================
+
+    /**
+     * Acquires an exclusive database lock while an AI job
+     * referencing this object is being created.
+     *
+     * This serializes AI job creation against object deletion.
+     *
+     * The transaction must remain active until the AI job
+     * has been persisted.
+     */
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("""
+        SELECT storedObject
+        FROM StoredObject storedObject
+        WHERE storedObject.id = :objectId
+          AND storedObject.ownerId = :ownerId
+        """)
+    Optional<StoredObject> findForAiJobCreation(
+            @Param("objectId") UUID objectId,
+            @Param("ownerId") UUID ownerId
+    );
+
     // Retrieve only objects belonging to a particular user.
 // Pagination prevents loading every object into memory.
     Page<StoredObject> findAllByOwnerIdAndStatus(
