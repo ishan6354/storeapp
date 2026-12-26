@@ -3,7 +3,11 @@ package com.stranger.application.ai.service;
 import com.stranger.application.ai.domain.AiJob;
 import com.stranger.application.ai.domain.AiJobStatus;
 import com.stranger.application.ai.domain.AiJobType;
+import com.stranger.application.ai.rag.domain.DocumentIndexStatus;
+import com.stranger.application.ai.rag.domain.DocumentIndexVersion;
+import com.stranger.application.ai.rag.domain.DocumentSourceType;
 import com.stranger.application.ai.repository.AiJobRepository;
+import com.stranger.application.ai.rag.repository.DocumentIndexVersionRepository;
 
 import com.stranger.application.ai.validation.DocumentIndexingValidator;
 import com.stranger.application.domain.ObjectStatus;
@@ -20,6 +24,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 
+import org.mockito.ArgumentCaptor;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageImpl;
@@ -72,6 +77,9 @@ class AiJobServiceTest {
     private StoredObjectRepository objectRepository;
 
     @Mock
+    private DocumentIndexVersionRepository documentIndexVersionRepository;
+
+    @Mock
     private ApplicationEventPublisher eventPublisher;
 
 
@@ -94,6 +102,7 @@ class AiJobServiceTest {
         aiJobService = new AiJobService(
                 aiJobRepository,
                 objectRepository,
+                documentIndexVersionRepository,
                 mock(ApplicationEventPublisher.class),
                 new DocumentIndexingValidator()
         );
@@ -947,6 +956,80 @@ class AiJobServiceTest {
         assertEquals(1, result.getAttemptCount());
     }
 
+    @Test
+    void shouldCreateIndexingManifestAlongsideDocumentIndexingJob() {
+
+        String checksum = "a".repeat(64);
+
+        StoredObject storedObject = mock(StoredObject.class);
+
+        when(storedObject.getStatus())
+                .thenReturn(ObjectStatus.ACTIVE);
+
+        when(storedObject.getOriginalFilename())
+                .thenReturn("report.pdf");
+
+        when(storedObject.getSizeBytes())
+                .thenReturn(1024L);
+
+        when(storedObject.getChecksumSha256())
+                .thenReturn(checksum);
+
+        when(objectRepository.findForAiJobCreation(
+                objectId,
+                ownerId
+        )).thenReturn(Optional.of(storedObject));
+
+        when(aiJobRepository.save(
+                ArgumentMatchers.any(AiJob.class)
+        )).thenAnswer(invocation -> invocation.getArgument(0));
+
+        AiJob createdJob = aiJobService.createJob(
+                ownerId,
+                AiJobType.DOCUMENT_INDEXING,
+                objectId,
+                "{}"
+        );
+
+        ArgumentCaptor<DocumentIndexVersion> captor =
+                ArgumentCaptor.forClass(DocumentIndexVersion.class);
+
+        verify(documentIndexVersionRepository)
+                .save(captor.capture());
+
+        DocumentIndexVersion manifest = captor.getValue();
+
+        assertNotNull(manifest.getId());
+
+        assertEquals(ownerId, manifest.getOwnerId());
+        assertEquals(objectId, manifest.getObjectId());
+
+        assertEquals(
+                createdJob.getId(),
+                manifest.getAiJobId()
+        );
+
+        assertEquals(
+                checksum,
+                manifest.getDocumentChecksum()
+        );
+
+        assertEquals(
+                DocumentSourceType.DOCUMENT,
+                manifest.getSourceType()
+        );
+
+        assertEquals(
+                DocumentIndexStatus.INDEXING,
+                manifest.getStatus()
+        );
+
+        assertEquals(
+                AiJobStatus.QUEUED,
+                createdJob.getStatus()
+        );
+    }
+
 
 
 
@@ -959,6 +1042,8 @@ class AiJobServiceTest {
                 .thenReturn(ObjectStatus.ACTIVE);
 
         when(storedObject.getSizeBytes()).thenReturn(1024L);
+        when(storedObject.getChecksumSha256())
+                .thenReturn("a".repeat(64));
 
         when(objectRepository.findForAiJobCreation(
                 objectId,
@@ -998,6 +1083,9 @@ class AiJobServiceTest {
         verify(aiJobRepository, times(3)).save(
                 ArgumentMatchers.any(AiJob.class)
         );
+
+        verify(documentIndexVersionRepository, times(3))
+                .save(ArgumentMatchers.any(DocumentIndexVersion.class));
     }
 
     @Test

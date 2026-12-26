@@ -4,6 +4,9 @@ import com.stranger.application.ai.domain.AiJob;
 import com.stranger.application.ai.domain.AiJobStatus;
 import com.stranger.application.ai.domain.AiJobType;
 import com.stranger.application.ai.service.AiJobService;
+import com.stranger.application.domain.ObjectStatus;
+import com.stranger.application.domain.StoredObject;
+import com.stranger.application.exception.ObjectNotFoundException;
 
 import com.stranger.application.ai.validation.DocumentIndexingValidator;
 import com.stranger.application.repository.StoredObjectRepository;
@@ -124,7 +127,10 @@ class AiJobRepositoryClaimIntegrationTest {
     @Autowired
     private AiJobRepository aiJobRepository;
 
+    
     @Autowired
+    private StoredObjectRepository storedObjectRepository;
+@Autowired
     private JdbcTemplate jdbcTemplate;
 
     @Autowired
@@ -142,7 +148,7 @@ class AiJobRepositoryClaimIntegrationTest {
         // Only unrelated dependencies are mocked.
         aiJobService = new AiJobService(
                 aiJobRepository,
-                mock(StoredObjectRepository.class),
+                storedObjectRepository,
                 mock(ApplicationEventPublisher.class),
                 new DocumentIndexingValidator()
         );
@@ -155,6 +161,148 @@ class AiJobRepositoryClaimIntegrationTest {
 
 
     // ============================================================
+    // ============================================================
+    // TEST: AI JOB CREATION AND OBJECT DELETION USE THE SAME ROW LOCK
+    // ============================================================
+
+    @Test
+    void shouldSerializeAiJobCreationAgainstObjectDeletion() throws Exception {
+
+        UUID ownerId = insertUser();
+
+        // Create a real ACTIVE image object in PostgreSQL.
+        StoredObject object = new StoredObject(
+                "locking-test.png",
+                "image/png",
+                1024L,
+                ownerId
+        );
+        object.markActive("a".repeat(64));
+
+        UUID objectId = transactionTemplate.execute(
+                transaction -> storedObjectRepository
+                        .saveAndFlush(object)
+                        .getId()
+        );
+        assertNotNull(objectId);
+
+        CountDownLatch jobCreatedWhileLockHeld = new CountDownLatch(1);
+        CountDownLatch allowJobTransactionToCommit = new CountDownLatch(1);
+        CountDownLatch deletionAttemptStarted = new CountDownLatch(1);
+        CountDownLatch deletionLockAcquired = new CountDownLatch(1);
+
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+
+        try {
+            // Transaction A creates the AI job and deliberately keeps its
+            // transaction open, so the input object's write lock remains held.
+            Future<UUID> createJobFuture = executor.submit(() ->
+                    transactionTemplate.execute(transaction -> {
+                        AiJob job = aiJobService.createJob(
+                                ownerId,
+                                AiJobType.IMAGE_ANALYSIS,
+                                objectId,
+                                "{}"
+                        );
+
+                        jobCreatedWhileLockHeld.countDown();
+
+                        try {
+                            if (!allowJobTransactionToCommit.await(10, TimeUnit.SECONDS)) {
+                                throw new IllegalStateException(
+                                        "Timed out waiting to release the AI job transaction."
+                                );
+                            }
+                        } catch (InterruptedException exception) {
+                            Thread.currentThread().interrupt();
+                            throw new IllegalStateException(
+                                    "AI job transaction was interrupted.",
+                                    exception
+                            );
+                        }
+
+                        return job.getId();
+                    })
+            );
+
+            assertTrue(
+                    jobCreatedWhileLockHeld.await(10, TimeUnit.SECONDS),
+                    "AI job creation did not reach the point where it holds the object lock."
+            );
+
+            // Transaction B follows the same row-locking lookup used by
+            // ObjectDeletionCoordinatorService.beginDeletion().
+            Future<Void> deletionFuture = executor.submit(() ->
+                    transactionTemplate.execute(transaction -> {
+                        deletionAttemptStarted.countDown();
+
+                        StoredObject lockedObject = storedObjectRepository
+                                .findForDeletion(objectId)
+                                .orElseThrow();
+
+                        deletionLockAcquired.countDown();
+                        lockedObject.markDeleting();
+                        storedObjectRepository.saveAndFlush(lockedObject);
+                        return null;
+                    })
+            );
+
+            assertTrue(
+                    deletionAttemptStarted.await(10, TimeUnit.SECONDS),
+                    "Deletion transaction did not start."
+            );
+
+            assertFalse(
+                    deletionLockAcquired.await(500, TimeUnit.MILLISECONDS),
+                    "Deletion acquired the object lock while AI job creation still held it."
+            );
+
+            // Let transaction A commit. Transaction B should then acquire
+            // the lock and transition the object to DELETING.
+            allowJobTransactionToCommit.countDown();
+
+            UUID createdJobId = createJobFuture.get(10, TimeUnit.SECONDS);
+            assertNotNull(createdJobId);
+
+            deletionFuture.get(10, TimeUnit.SECONDS);
+
+            assertEquals(
+                    0L,
+                    deletionLockAcquired.getCount(),
+                    "Deletion should acquire the row lock after AI job creation commits."
+            );
+
+        } finally {
+            // Prevent a failed assertion from leaving the first test thread blocked.
+            allowJobTransactionToCommit.countDown();
+            executor.shutdownNow();
+            executor.awaitTermination(5, TimeUnit.SECONDS);
+        }
+
+        ObjectStatus finalStatus = transactionTemplate.execute(
+                transaction -> storedObjectRepository
+                        .findById(objectId)
+                        .orElseThrow()
+                        .getStatus()
+        );
+
+        assertEquals(ObjectStatus.DELETING, finalStatus);
+
+        // Once deletion has committed the DELETING state, another AI job
+        // request for the same object must be rejected.
+        assertThrows(
+                ObjectNotFoundException.class,
+                () -> transactionTemplate.execute(
+                        transaction -> aiJobService.createJob(
+                                ownerId,
+                                AiJobType.IMAGE_ANALYSIS,
+                                objectId,
+                                "{}"
+                        )
+                )
+        );
+    }
+
     // TEST 1: CLAIM AN AVAILABLE JOB
     // ============================================================
 

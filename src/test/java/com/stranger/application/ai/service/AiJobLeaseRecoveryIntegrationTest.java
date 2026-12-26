@@ -8,6 +8,7 @@ import com.stranger.application.ai.repository.AiJobRepository;
 
 import com.stranger.application.ai.validation.DocumentIndexingValidator;
 import com.stranger.application.repository.StoredObjectRepository;
+import com.stranger.application.ai.rag.repository.DocumentIndexVersionRepository;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -177,6 +178,7 @@ class AiJobLeaseRecoveryIntegrationTest {
         aiJobService = new AiJobService(
                 aiJobRepository,
                 mock(StoredObjectRepository.class),
+                mock(DocumentIndexVersionRepository.class),
                 mock(ApplicationEventPublisher.class),
                 new DocumentIndexingValidator()
         );

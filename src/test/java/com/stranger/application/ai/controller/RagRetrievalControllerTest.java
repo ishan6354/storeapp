@@ -1,67 +1,239 @@
 package com.stranger.application.ai.controller;
 
-import com.stranger.application.ai.dto.request.RagRetrievalRequest;
-
+import com.stranger.application.ai.rag.client.RagRetrievedChunk;
 import com.stranger.application.ai.rag.client.RagRetrievalResponse;
-
 import com.stranger.application.ai.rag.domain.DocumentSourceType;
-
 import com.stranger.application.ai.rag.service.RagRetrievalService;
 
+import com.stranger.application.api.GlobalExceptionHandler;
+
 import com.stranger.application.authentication.domain.UserRole;
+import com.stranger.application.authentication.security.SecurityConfig;
 import com.stranger.application.authentication.security.StoreAppUserPrincipal;
 
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.extension.ExtendWith;
 
-import org.mockito.InjectMocks;
-import org.mockito.Mock;
-import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Import;
 
-import org.springframework.http.HttpStatus;
-import org.springframework.http.ResponseEntity;
-import org.springframework.web.server.ResponseStatusException;
+import org.springframework.http.MediaType;
+import org.springframework.mock.web.MockHttpServletResponse;
+import org.springframework.mock.web.MockHttpSession;
+
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.context.SecurityContext;
+import org.springframework.security.core.context.SecurityContextHolder;
+
+import org.springframework.security.web.context.HttpSessionSecurityContextRepository;
+import org.springframework.security.web.context.SecurityContextRepository;
+
+import org.springframework.security.web.csrf.CsrfToken;
+import org.springframework.security.web.csrf.CsrfTokenRepository;
+import org.springframework.security.web.csrf.DefaultCsrfToken;
+import org.springframework.security.web.csrf.HttpSessionCsrfTokenRepository;
+import org.springframework.security.web.csrf.XorCsrfTokenRequestAttributeHandler;
+
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.request.RequestPostProcessor;
+
+import org.springframework.web.cors.CorsConfigurationSource;
 
 import java.util.List;
 import java.util.UUID;
 
-import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
-@ExtendWith(MockitoExtension.class)
+
+/**
+ * Tests the actual authenticated HTTP behaviour of RagRetrievalController.
+ *
+ * Verifies:
+ * 1. Authenticated retrieval.
+ * 2. Authenticated owner propagation.
+ * 3. Default topK handling.
+ * 4. Authentication enforcement.
+ * 5. CSRF protection.
+ * 6. Request validation.
+ */
+@WebMvcTest(RagRetrievalController.class)
+@Import({
+        SecurityConfig.class,
+        GlobalExceptionHandler.class,
+        RagRetrievalControllerTest.TestSecurityConfiguration.class
+})
 class RagRetrievalControllerTest {
 
     private static final UUID OWNER_ID = UUID.randomUUID();
 
     private static final UUID OBJECT_ID = UUID.randomUUID();
 
-    @Mock
+    private static final UUID POINT_ID = UUID.randomUUID();
+
+    private static final UUID VERSION_ID = UUID.randomUUID();
+
+    private static final String QUERY =
+            "Summarize my documents";
+
+    @Autowired
+    private MockMvc mockMvc;
+
+    @Autowired
+    private CsrfTokenRepository csrfTokenRepository;
+
+    @MockitoBean
     private RagRetrievalService retrievalService;
 
-    @InjectMocks
-    private RagRetrievalController controller;
+    // ============================================================
+    // TEST SECURITY DEPENDENCIES
+    // ============================================================
+
+    @TestConfiguration
+    static class TestSecurityConfiguration {
+
+        @Bean
+        SecurityContextRepository securityContextRepository() {
+            return new HttpSessionSecurityContextRepository();
+        }
+
+        @Bean
+        CsrfTokenRepository csrfTokenRepository() {
+            return new HttpSessionCsrfTokenRepository();
+        }
+
+        @Bean
+        CorsConfigurationSource corsConfigurationSource() {
+            return request -> null;
+        }
+    }
+
+    // ============================================================
+    // TEST FIXTURES
+    // ============================================================
+
+    private RagRetrievalResponse createResponse() {
+
+        RagRetrievedChunk chunk = new RagRetrievedChunk(
+                POINT_ID,
+                0.95,
+                OWNER_ID,
+                OBJECT_ID,
+                VERSION_ID,
+                "test-document-checksum",
+                "document",
+                "report.pdf",
+                0,
+                "Example retrieved document content.",
+                List.of()
+        );
+
+        return new RagRetrievalResponse(
+                List.of(chunk),
+                true
+        );
+    }
+
+    private String validRequestBody() {
+
+        return """
+                {
+                    "query": "Summarize my documents",
+                    "objectIds": [
+                        "%s"
+                    ],
+                    "topK": 10,
+                    "sourceType": "DOCUMENT"
+                }
+                """.formatted(OBJECT_ID);
+    }
 
     private StoreAppUserPrincipal createPrincipal() {
 
         return new StoreAppUserPrincipal(
                 OWNER_ID,
-                "test@example.com",
-                "unused-password-hash",
+                "rag-test@example.com",
+                "password-hash",
                 UserRole.USER,
                 true
         );
     }
 
-    @Test
-    void shouldUseAuthenticatedOwnerForRetrieval() {
+    // ============================================================
+    // TEST 1: AUTHENTICATED RETRIEVAL
+    // ============================================================
 
-        RagRetrievalRequest request = new RagRetrievalRequest(
-                "Summarize my documents",
+    @Test
+    void shouldRetrieveDocumentsSuccessfully() throws Exception {
+
+        RagRetrievalResponse expectedResponse = createResponse();
+
+        when(retrievalService.retrieve(
+                OWNER_ID,
+                QUERY,
+                List.of(OBJECT_ID),
+                10,
+                DocumentSourceType.DOCUMENT
+        )).thenReturn(expectedResponse);
+
+        MockHttpSession session = authenticatedSession();
+
+        mockMvc.perform(
+                        post("/api/ai/rag/retrieve")
+                                .session(session)
+                                .with(withCsrf(session))
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content(validRequestBody())
+                )
+
+                .andExpect(status().isOk())
+
+                .andExpect(content().contentTypeCompatibleWith(
+                        MediaType.APPLICATION_JSON
+                ))
+
+                .andExpect(jsonPath("$.cacheHit")
+                        .value(true))
+
+                .andExpect(jsonPath("$.results.length()")
+                        .value(1))
+
+                .andExpect(jsonPath("$.results[0].id")
+                        .value(POINT_ID.toString()))
+
+                .andExpect(jsonPath("$.results[0].ownerId")
+                        .value(OWNER_ID.toString()))
+
+                .andExpect(jsonPath("$.results[0].objectId")
+                        .value(OBJECT_ID.toString()))
+
+                .andExpect(jsonPath("$.results[0].indexVersionId")
+                        .value(VERSION_ID.toString()))
+
+                .andExpect(jsonPath("$.results[0].text")
+                        .value("Example retrieved document content."));
+
+        // The authenticated session's owner ID must be propagated.
+        verify(retrievalService).retrieve(
+                OWNER_ID,
+                QUERY,
                 List.of(OBJECT_ID),
                 10,
                 DocumentSourceType.DOCUMENT
         );
+    }
+
+    // ============================================================
+    // TEST 2: DEFAULT TOP K
+    // ============================================================
+
+    @Test
+    void shouldUseDefaultTopKWhenNotProvided() throws Exception {
 
         RagRetrievalResponse expectedResponse =
                 new RagRetrievalResponse(
@@ -71,95 +243,263 @@ class RagRetrievalControllerTest {
 
         when(retrievalService.retrieve(
                 OWNER_ID,
-                "Summarize my documents",
-                List.of(OBJECT_ID),
-                10,
-                DocumentSourceType.DOCUMENT
-        )).thenReturn(expectedResponse);
-
-        ResponseEntity<RagRetrievalResponse> response =
-                controller.retrieve(
-                        request,
-                        createPrincipal()
-                );
-
-        assertEquals(HttpStatus.OK, response.getStatusCode());
-
-        assertSame(
-                expectedResponse,
-                response.getBody()
-        );
-
-        verify(retrievalService).retrieve(
-                OWNER_ID,
-                "Summarize my documents",
-                List.of(OBJECT_ID),
-                10,
-                DocumentSourceType.DOCUMENT
-        );
-    }
-
-    @Test
-    void shouldUseDefaultTopKWhenNotProvided() {
-
-        RagRetrievalRequest request = new RagRetrievalRequest(
-                "Find my documents",
-                null,
-                null,
-                null
-        );
-
-        RagRetrievalResponse expectedResponse =
-                new RagRetrievalResponse(
-                        List.of(),
-                        false
-                );
-
-        when(retrievalService.retrieve(
-                OWNER_ID,
-                "Find my documents",
+                QUERY,
                 null,
                 5,
                 null
         )).thenReturn(expectedResponse);
 
-        ResponseEntity<RagRetrievalResponse> response =
-                controller.retrieve(
-                        request,
-                        createPrincipal()
-                );
+        MockHttpSession session = authenticatedSession();
 
-        assertEquals(HttpStatus.OK, response.getStatusCode());
+        String requestBody = """
+                {
+                    "query": "Summarize my documents"
+                }
+                """;
+
+        mockMvc.perform(
+                        post("/api/ai/rag/retrieve")
+                                .session(session)
+                                .with(withCsrf(session))
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content(requestBody)
+                )
+
+                .andExpect(status().isOk())
+
+                .andExpect(jsonPath("$.results.length()")
+                        .value(0))
+
+                .andExpect(jsonPath("$.cacheHit")
+                        .value(false));
 
         verify(retrievalService).retrieve(
                 OWNER_ID,
-                "Find my documents",
+                QUERY,
                 null,
                 5,
                 null
         );
     }
 
+    // ============================================================
+    // TEST 3: REJECT UNAUTHENTICATED REQUEST
+    // ============================================================
+
     @Test
-    void shouldRejectMissingPrincipal() {
+    void shouldRejectUnauthenticatedRetrieval() throws Exception {
 
-        RagRetrievalRequest request = new RagRetrievalRequest(
-                "Find my documents",
-                null,
-                5,
-                null
-        );
+        MockHttpSession session = new MockHttpSession();
 
-        ResponseStatusException exception = assertThrows(
-                ResponseStatusException.class,
-                () -> controller.retrieve(request, null)
-        );
+        mockMvc.perform(
+                        post("/api/ai/rag/retrieve")
+                                .session(session)
+                                .with(withCsrf(session))
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content(validRequestBody())
+                )
 
-        assertEquals(
-                HttpStatus.UNAUTHORIZED,
-                exception.getStatusCode()
-        );
+                .andExpect(status().isUnauthorized());
 
         verifyNoInteractions(retrievalService);
+    }
+
+    // ============================================================
+    // TEST 4: REJECT REQUEST WITHOUT CSRF
+    // ============================================================
+
+    @Test
+    void shouldRejectRetrievalWithoutCsrfToken() throws Exception {
+
+        MockHttpSession session = authenticatedSession();
+
+        mockMvc.perform(
+                        post("/api/ai/rag/retrieve")
+                                .session(session)
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content(validRequestBody())
+                )
+
+                .andExpect(status().isForbidden());
+
+        verifyNoInteractions(retrievalService);
+    }
+
+    // ============================================================
+    // TEST 5: REJECT BLANK QUERY
+    // ============================================================
+
+    @Test
+    void shouldRejectBlankQuery() throws Exception {
+
+        MockHttpSession session = authenticatedSession();
+
+        String requestBody = """
+                {
+                    "query": "   "
+                }
+                """;
+
+        mockMvc.perform(
+                        post("/api/ai/rag/retrieve")
+                                .session(session)
+                                .with(withCsrf(session))
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content(requestBody)
+                )
+
+                .andExpect(status().isBadRequest());
+
+        verifyNoInteractions(retrievalService);
+    }
+
+    // ============================================================
+    // TEST 6: REJECT INVALID TOP K
+    // ============================================================
+
+    @Test
+    void shouldRejectTopKAboveMaximum() throws Exception {
+
+        MockHttpSession session = authenticatedSession();
+
+        String requestBody = """
+                {
+                    "query": "Summarize my documents",
+                    "topK": 101
+                }
+                """;
+
+        mockMvc.perform(
+                        post("/api/ai/rag/retrieve")
+                                .session(session)
+                                .with(withCsrf(session))
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content(requestBody)
+                )
+
+                .andExpect(status().isBadRequest());
+
+        verifyNoInteractions(retrievalService);
+    }
+
+    // ============================================================
+    // TEST 7: REJECT TOO MANY SELECTED OBJECTS
+    // ============================================================
+
+    @Test
+    void shouldRejectMoreThan500ObjectIds() throws Exception {
+
+        MockHttpSession session = authenticatedSession();
+
+        StringBuilder requestBody = new StringBuilder();
+
+        requestBody.append("""
+                {
+                    "query": "Summarize my documents",
+                    "objectIds": [
+                """);
+
+        for (int index = 0; index < 501; index++) {
+
+            if (index > 0) {
+                requestBody.append(",");
+            }
+
+            requestBody.append("\"")
+                    .append(UUID.randomUUID())
+                    .append("\"");
+        }
+
+        requestBody.append("""
+                    ]
+                }
+                """);
+
+        mockMvc.perform(
+                        post("/api/ai/rag/retrieve")
+                                .session(session)
+                                .with(withCsrf(session))
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content(requestBody.toString())
+                )
+
+                .andExpect(status().isBadRequest());
+
+        verifyNoInteractions(retrievalService);
+    }
+
+    // ============================================================
+    // HELPER: AUTHENTICATED SESSION
+    // ============================================================
+
+    private MockHttpSession authenticatedSession() {
+
+        StoreAppUserPrincipal principal = createPrincipal();
+
+        UsernamePasswordAuthenticationToken authentication =
+                new UsernamePasswordAuthenticationToken(
+                        principal,
+                        null,
+                        principal.getAuthorities()
+                );
+
+        SecurityContext securityContext =
+                SecurityContextHolder.createEmptyContext();
+
+        securityContext.setAuthentication(authentication);
+
+        MockHttpSession session = new MockHttpSession();
+
+        session.setAttribute(
+                HttpSessionSecurityContextRepository.SPRING_SECURITY_CONTEXT_KEY,
+                securityContext
+        );
+
+        return session;
+    }
+
+    // ============================================================
+    // HELPER: VALID XOR-MASKED CSRF TOKEN
+    // ============================================================
+
+    private RequestPostProcessor withCsrf(
+            MockHttpSession session
+    ) {
+
+        return request -> {
+
+            request.setSession(session);
+
+            DefaultCsrfToken csrfToken = new DefaultCsrfToken(
+                    "X-CSRF-TOKEN",
+                    "_csrf",
+                    UUID.randomUUID().toString()
+            );
+
+            csrfTokenRepository.saveToken(
+                    csrfToken,
+                    request,
+                    new MockHttpServletResponse()
+            );
+
+            XorCsrfTokenRequestAttributeHandler handler =
+                    new XorCsrfTokenRequestAttributeHandler();
+
+            handler.handle(
+                    request,
+                    new MockHttpServletResponse(),
+                    () -> csrfToken
+            );
+
+            CsrfToken maskedToken =
+                    (CsrfToken) request.getAttribute("_csrf");
+
+            request.addHeader(
+                    csrfToken.getHeaderName(),
+                    maskedToken.getToken()
+            );
+
+            return request;
+        };
     }
 }

@@ -4,7 +4,11 @@ import com.stranger.application.ai.domain.AiJob;
 import com.stranger.application.ai.domain.AiJobStatus;
 import com.stranger.application.ai.domain.AiJobType;
 import com.stranger.application.ai.repository.AiJobRepository;
+import com.stranger.application.ai.rag.repository.DocumentIndexVersionRepository;
+import com.stranger.application.ai.rag.domain.DocumentSourceType;
+import com.stranger.application.ai.rag.domain.DocumentIndexVersion;
 
+import com.stranger.application.ai.rag.repository.DocumentIndexVersionRepository;
 import com.stranger.application.ai.validation.DocumentIndexingValidator;
 import com.stranger.application.domain.ObjectStatus;
 
@@ -88,6 +92,9 @@ public class AiJobService {
 
     // Reuses StoreApp's existing object metadata and ownership checks.
     private final StoredObjectRepository objectRepository;
+    
+    // Persists RAG indexing manifests alongside their AI jobs.
+    private final DocumentIndexVersionRepository documentIndexVersionRepository;
 
     // Publishes application events for AI job lifecycle notifications.
     private final ApplicationEventPublisher eventPublisher;
@@ -198,6 +205,8 @@ public class AiJobService {
          * This prevents users from submitting another user's
          * file to an AI model.
          */
+        StoredObject inputObject = null;
+
         if (inputObjectId != null) {
 
             /*
@@ -207,7 +216,7 @@ public class AiJobService {
              * Therefore, job creation and object deletion cannot
              * pass their lifecycle checks concurrently.
              */
-            var inputObject = objectRepository
+            inputObject = objectRepository
                     .findForAiJobCreation(
                             inputObjectId,
                             ownerId
@@ -263,6 +272,39 @@ public class AiJobService {
         // --------------------------------------------------------
 
         AiJob savedJob = aiJobRepository.save(aiJob);
+
+// --------------------------------------------------------
+// STEP 5: CREATE THE RAG INDEXING MANIFEST
+// --------------------------------------------------------
+
+if (jobType == AiJobType.DOCUMENT_INDEXING) {
+
+    if (inputObject == null) {
+        throw new IllegalStateException(
+                "Document indexing requires an input object."
+        );
+    }
+
+    String checksum = inputObject.getChecksumSha256();
+
+    if (checksum == null || !checksum.matches("[0-9a-fA-F]{64}")) {
+        throw new InvalidRequestException(
+                "Stored document must have a valid SHA-256 checksum."
+        );
+    }
+
+    DocumentIndexVersion indexVersion =
+            new DocumentIndexVersion(
+                    ownerId,
+                    inputObjectId,
+                    savedJob.getId(),
+                    checksum,
+                    DocumentSourceType.DOCUMENT
+            );
+
+    documentIndexVersionRepository.save(indexVersion);
+}
+
 
 
         // --------------------------------------------------------

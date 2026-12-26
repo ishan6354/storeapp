@@ -10,7 +10,12 @@ import com.stranger.application.exception.ObjectNotFoundException;
 
 import com.stranger.application.ai.validation.DocumentIndexingValidator;
 import com.stranger.application.repository.StoredObjectRepository;
+import com.stranger.application.ai.rag.repository.DocumentIndexVersionRepository;
 
+import com.stranger.application.ai.rag.domain.DocumentIndexStatus;
+import com.stranger.application.ai.rag.domain.DocumentIndexVersion;
+import com.stranger.application.ai.rag.domain.DocumentSourceType;
+import static org.mockito.Mockito.doAnswer;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -130,6 +135,9 @@ class AiJobRepositoryClaimIntegrationTest {
     
     @Autowired
     private StoredObjectRepository storedObjectRepository;
+
+    @Autowired
+    private DocumentIndexVersionRepository documentIndexVersionRepository;
 @Autowired
     private JdbcTemplate jdbcTemplate;
 
@@ -149,6 +157,7 @@ class AiJobRepositoryClaimIntegrationTest {
         aiJobService = new AiJobService(
                 aiJobRepository,
                 storedObjectRepository,
+                documentIndexVersionRepository,
                 mock(ApplicationEventPublisher.class),
                 new DocumentIndexingValidator()
         );
@@ -704,6 +713,221 @@ class AiJobRepositoryClaimIntegrationTest {
 
 
     // ============================================================
+
+// ============================================================
+// TEST: DOCUMENT INDEXING JOB AND MANIFEST ARE PERSISTED
+// ============================================================
+
+@Test
+void shouldPersistDocumentIndexingManifestInPostgres() {
+
+    UUID ownerId = insertUser();
+
+    String checksum = "a".repeat(64);
+
+    StoredObject object = new StoredObject(
+            "manifest-integration-test.pdf",
+            "application/pdf",
+            1024L,
+            ownerId
+    );
+
+    object.markActive(checksum);
+
+    UUID objectId = transactionTemplate.execute(
+            transaction ->
+                    storedObjectRepository.saveAndFlush(object).getId()
+    );
+
+    assertNotNull(objectId);
+
+    AiJob createdJob = transactionTemplate.execute(
+            transaction ->
+                    aiJobService.createJob(
+                            ownerId,
+                            AiJobType.DOCUMENT_INDEXING,
+                            objectId,
+                            "{}"
+                    )
+    );
+
+    assertNotNull(createdJob);
+
+    assertEquals(
+            AiJobStatus.QUEUED,
+            createdJob.getStatus()
+    );
+
+    // The manifest must be persisted and linked to this exact job.
+    DocumentIndexVersion manifest =
+            documentIndexVersionRepository
+                    .findByAiJobId(createdJob.getId())
+                    .orElseThrow(
+                            () -> new AssertionError(
+                                    "Indexing manifest was not persisted."
+                            )
+                    );
+
+    assertNotNull(manifest.getId());
+
+    assertEquals(ownerId, manifest.getOwnerId());
+    assertEquals(objectId, manifest.getObjectId());
+
+    assertEquals(
+            createdJob.getId(),
+            manifest.getAiJobId()
+    );
+
+    assertEquals(
+            checksum,
+            manifest.getDocumentChecksum()
+    );
+
+    assertEquals(
+            DocumentSourceType.DOCUMENT,
+            manifest.getSourceType()
+    );
+
+    assertEquals(
+            DocumentIndexStatus.INDEXING,
+            manifest.getStatus()
+    );
+
+    assertEquals(0, manifest.getChunkCount());
+
+    Integer manifestCount = jdbcTemplate.queryForObject(
+            """
+            SELECT COUNT(*)
+            FROM document_index_versions
+            WHERE ai_job_id = ?
+            """,
+            Integer.class,
+            createdJob.getId()
+    );
+
+    assertEquals(
+            1,
+            manifestCount,
+            "Exactly one manifest must exist for the indexing job."
+    );
+}
+
+// ============================================================
+// TEST: MANIFEST FAILURE MUST ROLL BACK THE AI JOB
+// ============================================================
+
+@Test
+void shouldRollbackAiJobWhenManifestPersistenceFails() {
+
+    UUID ownerId = insertUser();
+
+    String checksum = "b".repeat(64);
+
+    StoredObject object = new StoredObject(
+            "manifest-rollback-test.pdf",
+            "application/pdf",
+            1024L,
+            ownerId
+    );
+
+    object.markActive(checksum);
+
+    UUID objectId = transactionTemplate.execute(
+            transaction ->
+                    storedObjectRepository.saveAndFlush(object).getId()
+    );
+
+    assertNotNull(objectId);
+
+    // Simulate a manifest repository failure.
+    DocumentIndexVersionRepository failingRepository =
+            mock(DocumentIndexVersionRepository.class);
+
+    /*
+     * Flush the real AI job INSERT before throwing.
+     *
+     * This ensures the test verifies an actual database rollback,
+     * rather than merely verifying that an unflushed entity was discarded.
+     */
+    doAnswer(invocation -> {
+
+        aiJobRepository.flush();
+
+        throw new ManifestPersistenceFailure();
+
+    }).when(failingRepository).save(
+            org.mockito.ArgumentMatchers.any(
+                    DocumentIndexVersion.class
+            )
+    );
+
+    AiJobService failingService = new AiJobService(
+            aiJobRepository,
+            storedObjectRepository,
+            failingRepository,
+            mock(ApplicationEventPublisher.class),
+            new DocumentIndexingValidator()
+    );
+
+    assertThrows(
+            ManifestPersistenceFailure.class,
+            () -> transactionTemplate.execute(
+                    transaction ->
+                            failingService.createJob(
+                                    ownerId,
+                                    AiJobType.DOCUMENT_INDEXING,
+                                    objectId,
+                                    "{}"
+                            )
+            )
+    );
+
+    // The AI job INSERT must have been rolled back.
+    Integer remainingJobs = jdbcTemplate.queryForObject(
+            """
+            SELECT COUNT(*)
+            FROM ai_jobs
+            WHERE owner_id = ?
+              AND input_object_id = ?
+              AND job_type = 'DOCUMENT_INDEXING'
+            """,
+            Integer.class,
+            ownerId,
+            objectId
+    );
+
+    assertEquals(
+            0,
+            remainingJobs,
+            "The AI job must roll back when manifest persistence fails."
+    );
+
+    // No manifest should have been persisted either.
+    Integer remainingManifests = jdbcTemplate.queryForObject(
+            """
+            SELECT COUNT(*)
+            FROM document_index_versions
+            WHERE owner_id = ?
+              AND object_id = ?
+            """,
+            Integer.class,
+            ownerId,
+            objectId
+    );
+
+    assertEquals(0, remainingManifests);
+
+    org.mockito.Mockito.verify(failingRepository).save(
+            org.mockito.ArgumentMatchers.any(
+                    DocumentIndexVersion.class
+            )
+    );
+}
+
+private static class ManifestPersistenceFailure
+        extends RuntimeException {
+}
+
     // DATABASE FIXTURES
     // ============================================================
 

@@ -113,14 +113,16 @@ class AiJobServiceTest {
         // Create mock metadata for an existing image.
         StoredObject storedObject = mock(StoredObject.class);
 
+        when(storedObject.getStatus())
+                .thenReturn(ObjectStatus.ACTIVE);
+
         when(storedObject.getContentType())
                 .thenReturn("image/png");
 
         // The object belongs to the user and is ACTIVE.
-        when(objectRepository.findByIdAndOwnerIdAndStatus(
+        when(objectRepository.findForAiJobCreation(
                 objectId,
-                ownerId,
-                ObjectStatus.ACTIVE
+                ownerId
         )).thenReturn(Optional.of(storedObject));
 
         // Simulate successful persistence.
@@ -166,10 +168,9 @@ class AiJobServiceTest {
 
 
         // Verify ownership and status were checked.
-        verify(objectRepository).findByIdAndOwnerIdAndStatus(
+        verify(objectRepository).findForAiJobCreation(
                 objectId,
-                ownerId,
-                ObjectStatus.ACTIVE
+                ownerId
         );
 
         // Verify that the job was persisted.
@@ -285,10 +286,9 @@ class AiJobServiceTest {
     void shouldRejectInputObjectNotOwnedByUser() {
 
         // The ownership query returns no matching object.
-        when(objectRepository.findByIdAndOwnerIdAndStatus(
+        when(objectRepository.findForAiJobCreation(
                 objectId,
-                ownerId,
-                ObjectStatus.ACTIVE
+                ownerId
         )).thenReturn(Optional.empty());
 
 
@@ -317,14 +317,16 @@ class AiJobServiceTest {
 
         StoredObject storedObject = mock(StoredObject.class);
 
+        when(storedObject.getStatus())
+                .thenReturn(ObjectStatus.ACTIVE);
+
         // This object is a PDF, not an image.
         when(storedObject.getContentType())
                 .thenReturn("application/pdf");
 
-        when(objectRepository.findByIdAndOwnerIdAndStatus(
+        when(objectRepository.findForAiJobCreation(
                 objectId,
-                ownerId,
-                ObjectStatus.ACTIVE
+                ownerId
         )).thenReturn(Optional.of(storedObject));
 
 
@@ -953,12 +955,14 @@ class AiJobServiceTest {
 
         StoredObject storedObject = mock(StoredObject.class);
 
+        when(storedObject.getStatus())
+                .thenReturn(ObjectStatus.ACTIVE);
+
         when(storedObject.getSizeBytes()).thenReturn(1024L);
 
-        when(objectRepository.findByIdAndOwnerIdAndStatus(
+        when(objectRepository.findForAiJobCreation(
                 objectId,
-                ownerId,
-                ObjectStatus.ACTIVE
+                ownerId
         )).thenReturn(Optional.of(storedObject));
 
         when(aiJobRepository.save(
@@ -1001,13 +1005,15 @@ class AiJobServiceTest {
 
         StoredObject storedObject = mock(StoredObject.class);
 
+        when(storedObject.getStatus())
+                .thenReturn(ObjectStatus.ACTIVE);
+
         when(storedObject.getOriginalFilename())
                 .thenReturn("image.png");
 
-        when(objectRepository.findByIdAndOwnerIdAndStatus(
+        when(objectRepository.findForAiJobCreation(
                 objectId,
-                ownerId,
-                ObjectStatus.ACTIVE
+                ownerId
         )).thenReturn(Optional.of(storedObject));
 
         assertThrows(
@@ -1029,16 +1035,18 @@ class AiJobServiceTest {
 
         StoredObject storedObject = mock(StoredObject.class);
 
+        when(storedObject.getStatus())
+                .thenReturn(ObjectStatus.ACTIVE);
+
         when(storedObject.getOriginalFilename())
                 .thenReturn("empty.pdf");
 
         when(storedObject.getSizeBytes())
                 .thenReturn(0L);
 
-        when(objectRepository.findByIdAndOwnerIdAndStatus(
+        when(objectRepository.findForAiJobCreation(
                 objectId,
-                ownerId,
-                ObjectStatus.ACTIVE
+                ownerId
         )).thenReturn(Optional.of(storedObject));
 
         assertThrows(
