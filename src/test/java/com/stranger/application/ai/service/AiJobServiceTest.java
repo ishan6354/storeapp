@@ -1,0 +1,1143 @@
+package com.stranger.application.ai.service;
+
+import com.stranger.application.ai.domain.AiJob;
+import com.stranger.application.ai.domain.AiJobStatus;
+import com.stranger.application.ai.domain.AiJobType;
+import com.stranger.application.ai.repository.AiJobRepository;
+
+import com.stranger.application.ai.validation.DocumentIndexingValidator;
+import com.stranger.application.domain.ObjectStatus;
+import com.stranger.application.domain.StoredObject;
+
+import com.stranger.application.exception.AiJobNotFoundException;
+import com.stranger.application.exception.InvalidRequestException;
+import com.stranger.application.exception.ObjectNotFoundException;
+import com.stranger.application.exception.ObjectStateConflictException;
+
+import com.stranger.application.repository.StoredObjectRepository;
+
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+
+import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageImpl;
+import org.springframework.data.domain.PageRequest;
+
+import org.mockito.ArgumentMatchers;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+
+import java.time.Instant;
+
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
+
+
+/**
+ * Tests the business logic responsible for managing AI jobs.
+ *
+ * PostgreSQL repositories are mocked here.
+ *
+ * These tests verify:
+ *
+ * 1. AI job creation.
+ * 2. Input-object ownership.
+ * 3. Input validation.
+ * 4. Job retrieval and pagination.
+ * 5. Cancellation.
+ * 6. Job processing.
+ * 7. Progress updates.
+ * 8. Completion.
+ * 9. Failure handling.
+ * 10. Retry scheduling.
+ *
+ * Actual database operations and AI model execution
+ * are tested separately.
+ */
+@ExtendWith(MockitoExtension.class)
+class AiJobServiceTest {
+
+    // Mock the AI job repository.
+    @Mock
+    private AiJobRepository aiJobRepository;
+
+    // Mock StoreApp's existing object repository.
+    @Mock
+    private StoredObjectRepository objectRepository;
+
+    @Mock
+    private ApplicationEventPublisher eventPublisher;
+
+
+    // Service being tested.
+    private AiJobService aiJobService;
+
+
+    // Consistent IDs for the test cases.
+    private final UUID ownerId = UUID.randomUUID();
+
+    private final UUID objectId = UUID.randomUUID();
+
+    private final UUID jobId = UUID.randomUUID();
+
+
+    @BeforeEach
+    void setUp() {
+
+        // Construct the service with its dependencies.
+        aiJobService = new AiJobService(
+                aiJobRepository,
+                objectRepository,
+                mock(ApplicationEventPublisher.class),
+                new DocumentIndexingValidator()
+        );
+    }
+
+
+    // ============================================================
+    // 1. SUCCESSFUL IMAGE ANALYSIS JOB CREATION
+    // ============================================================
+
+    @Test
+    void shouldCreateImageAnalysisJobSuccessfully() {
+
+        String requestPayload =
+                "{\"question\":\"Describe this image\"}";
+
+        // Create mock metadata for an existing image.
+        StoredObject storedObject = mock(StoredObject.class);
+
+        when(storedObject.getStatus())
+                .thenReturn(ObjectStatus.ACTIVE);
+
+        when(storedObject.getContentType())
+                .thenReturn("image/png");
+
+        // The object belongs to the user and is ACTIVE.
+        when(objectRepository.findForAiJobCreation(
+                objectId,
+                ownerId
+        )).thenReturn(Optional.of(storedObject));
+
+        // Simulate successful persistence.
+        when(aiJobRepository.save(
+                ArgumentMatchers.any(AiJob.class)
+        )).thenAnswer(invocation -> invocation.getArgument(0));
+
+
+        AiJob result = aiJobService.createJob(
+                ownerId,
+                AiJobType.IMAGE_ANALYSIS,
+                objectId,
+                requestPayload
+        );
+
+
+        // Verify the created job.
+        assertNotNull(result);
+
+        assertNotNull(result.getId());
+
+        assertEquals(ownerId, result.getOwnerId());
+
+        assertEquals(
+                AiJobType.IMAGE_ANALYSIS,
+                result.getJobType()
+        );
+
+        assertEquals(
+                AiJobStatus.QUEUED,
+                result.getStatus()
+        );
+
+        assertEquals(objectId, result.getInputObjectId());
+
+        assertEquals(requestPayload, result.getRequestPayload());
+
+        assertEquals(0, result.getProgressPercent());
+
+        assertEquals(0, result.getAttemptCount());
+
+        assertEquals(3, result.getMaxAttempts());
+
+
+        // Verify ownership and status were checked.
+        verify(objectRepository).findForAiJobCreation(
+                objectId,
+                ownerId
+        );
+
+        // Verify that the job was persisted.
+        verify(aiJobRepository).save(
+                ArgumentMatchers.any(AiJob.class)
+        );
+    }
+
+
+    // ============================================================
+    // 2. REJECT MISSING OWNER
+    // ============================================================
+
+    @Test
+    void shouldRejectJobCreationWithoutOwner() {
+
+        assertThrows(
+                InvalidRequestException.class,
+                () -> aiJobService.createJob(
+                        null,
+                        AiJobType.IMAGE_GENERATION,
+                        null,
+                        "{}"
+                )
+        );
+
+        // No repository operations should occur.
+        verifyNoInteractions(
+                aiJobRepository,
+                objectRepository
+        );
+    }
+
+
+    // ============================================================
+    // 3. REJECT MISSING JOB TYPE
+    // ============================================================
+
+    @Test
+    void shouldRejectJobCreationWithoutJobType() {
+
+        assertThrows(
+                InvalidRequestException.class,
+                () -> aiJobService.createJob(
+                        ownerId,
+                        null,
+                        null,
+                        "{}"
+                )
+        );
+
+        verifyNoInteractions(
+                aiJobRepository,
+                objectRepository
+        );
+    }
+
+
+    // ============================================================
+    // 4. REJECT IMAGE ANALYSIS WITHOUT INPUT OBJECT
+    // ============================================================
+
+    @Test
+    void shouldRejectImageAnalysisWithoutInputObject() {
+
+        assertThrows(
+                InvalidRequestException.class,
+                () -> aiJobService.createJob(
+                        ownerId,
+                        AiJobType.IMAGE_ANALYSIS,
+                        null,
+                        "{}"
+                )
+        );
+
+        // No database operation should occur.
+        verifyNoInteractions(
+                aiJobRepository,
+                objectRepository
+        );
+    }
+
+
+    // ============================================================
+    // 5. REJECT DOCUMENT INDEXING WITHOUT INPUT OBJECT
+    // ============================================================
+
+    @Test
+    void shouldRejectDocumentIndexingWithoutInputObject() {
+
+        assertThrows(
+                InvalidRequestException.class,
+                () -> aiJobService.createJob(
+                        ownerId,
+                        AiJobType.DOCUMENT_INDEXING,
+                        null,
+                        "{}"
+                )
+        );
+
+        verifyNoInteractions(
+                aiJobRepository,
+                objectRepository
+        );
+    }
+
+
+    // ============================================================
+    // 6. REJECT AN OBJECT NOT OWNED BY THE USER
+    // ============================================================
+
+    @Test
+    void shouldRejectInputObjectNotOwnedByUser() {
+
+        // The ownership query returns no matching object.
+        when(objectRepository.findForAiJobCreation(
+                objectId,
+                ownerId
+        )).thenReturn(Optional.empty());
+
+
+        assertThrows(
+                ObjectNotFoundException.class,
+                () -> aiJobService.createJob(
+                        ownerId,
+                        AiJobType.IMAGE_ANALYSIS,
+                        objectId,
+                        "{}"
+                )
+        );
+
+
+        // No job should be created.
+        verifyNoInteractions(aiJobRepository);
+    }
+
+
+    // ============================================================
+    // 7. REJECT NON-IMAGE INPUT FOR IMAGE ANALYSIS
+    // ============================================================
+
+    @Test
+    void shouldRejectNonImageObjectForImageAnalysis() {
+
+        StoredObject storedObject = mock(StoredObject.class);
+
+        when(storedObject.getStatus())
+                .thenReturn(ObjectStatus.ACTIVE);
+
+        // This object is a PDF, not an image.
+        when(storedObject.getContentType())
+                .thenReturn("application/pdf");
+
+        when(objectRepository.findForAiJobCreation(
+                objectId,
+                ownerId
+        )).thenReturn(Optional.of(storedObject));
+
+
+        assertThrows(
+                InvalidRequestException.class,
+                () -> aiJobService.createJob(
+                        ownerId,
+                        AiJobType.IMAGE_ANALYSIS,
+                        objectId,
+                        "{}"
+                )
+        );
+
+
+        verifyNoInteractions(aiJobRepository);
+    }
+
+
+    // ============================================================
+    // 8. CREATE IMAGE GENERATION JOB WITHOUT INPUT OBJECT
+    // ============================================================
+
+    @Test
+    void shouldCreateImageGenerationJobWithoutInputObject() {
+
+        String requestPayload =
+                "{\"prompt\":\"A mountain landscape\"}";
+
+        when(aiJobRepository.save(
+                ArgumentMatchers.any(AiJob.class)
+        )).thenAnswer(invocation -> invocation.getArgument(0));
+
+
+        AiJob result = aiJobService.createJob(
+                ownerId,
+                AiJobType.IMAGE_GENERATION,
+                null,
+                requestPayload
+        );
+
+
+        assertEquals(
+                AiJobType.IMAGE_GENERATION,
+                result.getJobType()
+        );
+
+        assertEquals(
+                AiJobStatus.QUEUED,
+                result.getStatus()
+        );
+
+        assertNull(result.getInputObjectId());
+
+        assertEquals(requestPayload, result.getRequestPayload());
+
+
+        // Image generation does not require an existing input object.
+        verifyNoInteractions(objectRepository);
+
+        verify(aiJobRepository).save(
+                ArgumentMatchers.any(AiJob.class)
+        );
+    }
+
+
+    // ============================================================
+    // 9. RETRIEVE USER-OWNED JOB
+    // ============================================================
+
+    @Test
+    void shouldRetrieveJobBelongingToUser() {
+
+        AiJob job = createQueuedJob();
+
+        when(aiJobRepository.findByIdAndOwnerId(job.getId(), ownerId))
+                .thenReturn(Optional.of(job));
+
+
+        AiJob result = aiJobService.getJob(
+                job.getId(),
+                ownerId
+        );
+
+
+        assertSame(job, result);
+
+        assertEquals(ownerId, result.getOwnerId());
+
+        verify(aiJobRepository).findByIdAndOwnerId(
+                job.getId(),
+                ownerId
+        );
+    }
+
+
+    // ============================================================
+    // 10. PREVENT ACCESS TO ANOTHER USER'S JOB
+    // ============================================================
+
+    @Test
+    void shouldRejectJobNotOwnedByUser() {
+
+        when(aiJobRepository.findByIdAndOwnerId(jobId, ownerId))
+                .thenReturn(Optional.empty());
+
+
+        assertThrows(
+                AiJobNotFoundException.class,
+                () -> aiJobService.getJob(jobId, ownerId)
+        );
+    }
+
+
+    // ============================================================
+    // 11. LIST USER JOBS
+    // ============================================================
+
+    @Test
+    void shouldListUserJobsWithPagination() {
+
+        List<AiJob> jobs = List.of(
+                createQueuedJob(),
+                createQueuedJob()
+        );
+
+        Page<AiJob> expectedPage = new PageImpl<>(
+                jobs,
+                PageRequest.of(0, 20),
+                jobs.size()
+        );
+
+        when(aiJobRepository.findAllByOwnerIdOrderByCreatedAtDesc(
+                eq(ownerId),
+                any(PageRequest.class)
+        )).thenReturn(expectedPage);
+
+
+        Page<AiJob> result = aiJobService.listJobs(
+                ownerId,
+                0,
+                20
+        );
+
+
+        assertEquals(2, result.getTotalElements());
+
+        assertEquals(20, result.getSize());
+
+        assertEquals(0, result.getNumber());
+
+
+        verify(aiJobRepository).findAllByOwnerIdOrderByCreatedAtDesc(
+                ownerId,
+                PageRequest.of(0, 20)
+        );
+    }
+
+
+    // ============================================================
+    // 12. REJECT INVALID PAGINATION
+    // ============================================================
+
+    @Test
+    void shouldRejectInvalidPageSize() {
+
+        assertThrows(
+                InvalidRequestException.class,
+                () -> aiJobService.listJobs(
+                        ownerId,
+                        0,
+                        1000
+                )
+        );
+
+        verifyNoInteractions(aiJobRepository);
+    }
+
+
+    // ============================================================
+    // 13. COUNT JOBS BY STATUS
+    // ============================================================
+
+    @Test
+    void shouldCountJobsByStatus() {
+
+        when(aiJobRepository.countByOwnerIdAndStatus(
+                ownerId,
+                AiJobStatus.RUNNING
+        )).thenReturn(3L);
+
+
+        long result = aiJobService.countJobs(
+                ownerId,
+                AiJobStatus.RUNNING
+        );
+
+
+        assertEquals(3L, result);
+    }
+
+
+    // ============================================================
+    // 14. CANCEL QUEUED JOB
+    // ============================================================
+
+    @Test
+    void shouldCancelQueuedJob() {
+
+        AiJob job = createQueuedJob();
+
+        when(aiJobRepository.findByIdAndOwnerIdForUpdate(job.getId(), ownerId))
+                .thenReturn(Optional.of(job));
+
+        when(aiJobRepository.save(job))
+                .thenReturn(job);
+
+
+        AiJob result = aiJobService.cancelJob(
+                job.getId(),
+                ownerId
+        );
+
+
+        assertEquals(
+                AiJobStatus.CANCELLED,
+                result.getStatus()
+        );
+
+        assertNotNull(result.getCancelledAt());
+
+        verify(aiJobRepository).save(job);
+    }
+
+
+    // ============================================================
+    // 15. REJECT CANCELLATION OF COMPLETED JOB
+    // ============================================================
+
+    @Test
+    void shouldRejectCancellationOfCompletedJob() {
+
+        AiJob job = createCompletedJob();
+
+        when(aiJobRepository.findByIdAndOwnerIdForUpdate(job.getId(), ownerId))
+                .thenReturn(Optional.of(job));
+
+
+        assertThrows(
+                ObjectStateConflictException.class,
+                () -> aiJobService.cancelJob(
+                        job.getId(),
+                        ownerId
+                )
+        );
+
+
+        verify(aiJobRepository, never()).save(job);
+    }
+
+
+    // ============================================================
+    // 16. FIND NEXT QUEUED JOB
+    // ============================================================
+
+    @Test
+    void shouldFindNextQueuedJob() {
+
+        AiJob job = createQueuedJob();
+
+        when(aiJobRepository
+                .findFirstByStatusAndAvailableAtLessThanEqualOrderByCreatedAtAsc(
+                        eq(AiJobStatus.QUEUED),
+                        any(Instant.class)
+                )).thenReturn(Optional.of(job));
+
+
+        Optional<AiJob> result =
+                aiJobService.findNextQueuedJob();
+
+
+        assertTrue(result.isPresent());
+
+        assertSame(job, result.get());
+    }
+
+
+    // ============================================================
+    // 17. START QUEUED JOB
+    // ============================================================
+
+    @Test
+    void shouldStartQueuedJob() {
+
+        AiJob job = createQueuedJob();
+
+        when(aiJobRepository.findById(job.getId()))
+                .thenReturn(Optional.of(job));
+
+        when(aiJobRepository.save(job))
+                .thenReturn(job);
+
+
+        AiJob result = aiJobService.startJob(job.getId());
+
+
+        assertEquals(
+                AiJobStatus.RUNNING,
+                result.getStatus()
+        );
+
+        assertEquals(1, result.getAttemptCount());
+
+        assertEquals(
+                "Processing started",
+                result.getStatusMessage()
+        );
+
+
+        verify(aiJobRepository).save(job);
+    }
+
+
+    // ============================================================
+    // 18. UPDATE JOB PROGRESS
+    // ============================================================
+
+    @Test
+    void shouldUpdateRunningJobProgress() {
+
+        AiJob job = createRunningJob();
+
+        when(aiJobRepository.findById(job.getId()))
+                .thenReturn(Optional.of(job));
+
+        when(aiJobRepository.save(job))
+                .thenReturn(job);
+
+
+        AiJob result = aiJobService.updateProgress(
+                job.getId(),
+                50,
+                "Analysing image"
+        );
+
+
+        assertEquals(50, result.getProgressPercent());
+
+        assertEquals(
+                "Analysing image",
+                result.getStatusMessage()
+        );
+    }
+
+
+    // ============================================================
+    // 19. REJECT INVALID PROGRESS
+    // ============================================================
+
+    @Test
+    void shouldRejectProgressAbove100() {
+
+        assertThrows(
+                InvalidRequestException.class,
+                () -> aiJobService.updateProgress(
+                        jobId,
+                        120,
+                        "Processing"
+                )
+        );
+
+        // Validation occurs before job retrieval.
+        verifyNoInteractions(aiJobRepository);
+    }
+
+
+    // ============================================================
+    // 20. COMPLETE TEXT-BASED AI JOB
+    // ============================================================
+
+    @Test
+    void shouldCompleteRagQuestionJob() {
+
+        AiJob job = createRunningJob(AiJobType.RAG_QUESTION);
+
+        when(aiJobRepository.findById(job.getId()))
+                .thenReturn(Optional.of(job));
+
+        when(aiJobRepository.save(job))
+                .thenReturn(job);
+
+        String answer =
+                "{\"answer\":\"The document describes distributed storage.\"}";
+
+
+        AiJob result = aiJobService.completeJob(
+                job.getId(),
+                null,
+                answer
+        );
+
+
+        assertEquals(
+                AiJobStatus.COMPLETED,
+                result.getStatus()
+        );
+
+        assertEquals(100, result.getProgressPercent());
+
+        assertEquals(answer, result.getResultPayload());
+
+        assertNotNull(result.getCompletedAt());
+    }
+
+
+    // ============================================================
+    // 21. IMAGE GENERATION REQUIRES OUTPUT OBJECT
+    // ============================================================
+
+    @Test
+    void shouldRequireOutputObjectForImageGeneration() {
+
+        AiJob job = createRunningJob(AiJobType.IMAGE_GENERATION);
+
+        when(aiJobRepository.findById(job.getId()))
+                .thenReturn(Optional.of(job));
+
+
+        assertThrows(
+                InvalidRequestException.class,
+                () -> aiJobService.completeJob(
+                        job.getId(),
+                        null,
+                        null
+                )
+        );
+
+
+        // The job should remain RUNNING.
+        assertEquals(
+                AiJobStatus.RUNNING,
+                job.getStatus()
+        );
+
+        verify(aiJobRepository, never()).save(job);
+    }
+
+
+    // ============================================================
+    // 22. VALIDATE GENERATED OUTPUT OWNERSHIP
+    // ============================================================
+
+    @Test
+    void shouldValidateOwnershipOfGeneratedOutput() {
+
+        AiJob job = createRunningJob(AiJobType.IMAGE_GENERATION);
+
+        UUID outputObjectId = UUID.randomUUID();
+
+        when(aiJobRepository.findById(job.getId()))
+                .thenReturn(Optional.of(job));
+
+        // The output object does not belong to this user.
+        when(objectRepository.findByIdAndOwnerIdAndStatus(
+                outputObjectId,
+                ownerId,
+                ObjectStatus.ACTIVE
+        )).thenReturn(Optional.empty());
+
+
+        assertThrows(
+                ObjectNotFoundException.class,
+                () -> aiJobService.completeJob(
+                        job.getId(),
+                        outputObjectId,
+                        null
+                )
+        );
+
+
+        // The job must not be marked completed.
+        assertEquals(
+                AiJobStatus.RUNNING,
+                job.getStatus()
+        );
+
+        verify(aiJobRepository, never()).save(job);
+    }
+
+
+    // ============================================================
+    // 23. SUCCESSFULLY COMPLETE IMAGE GENERATION
+    // ============================================================
+
+    @Test
+    void shouldCompleteImageGenerationWithStoredOutput() {
+
+        AiJob job = createRunningJob(AiJobType.IMAGE_GENERATION);
+
+        UUID outputObjectId = UUID.randomUUID();
+
+        StoredObject outputObject = mock(StoredObject.class);
+
+        when(aiJobRepository.findById(job.getId()))
+                .thenReturn(Optional.of(job));
+
+        when(objectRepository.findByIdAndOwnerIdAndStatus(
+                outputObjectId,
+                ownerId,
+                ObjectStatus.ACTIVE
+        )).thenReturn(Optional.of(outputObject));
+
+        when(aiJobRepository.save(job))
+                .thenReturn(job);
+
+
+        AiJob result = aiJobService.completeJob(
+                job.getId(),
+                outputObjectId,
+                null
+        );
+
+
+        assertEquals(
+                AiJobStatus.COMPLETED,
+                result.getStatus()
+        );
+
+        assertEquals(
+                outputObjectId,
+                result.getOutputObjectId()
+        );
+
+        assertEquals(100, result.getProgressPercent());
+
+
+        verify(objectRepository).findByIdAndOwnerIdAndStatus(
+                outputObjectId,
+                ownerId,
+                ObjectStatus.ACTIVE
+        );
+    }
+
+
+    // ============================================================
+    // 24. MARK JOB AS FAILED
+    // ============================================================
+
+    @Test
+    void shouldMarkRunningJobAsFailed() {
+
+        AiJob job = createRunningJob();
+
+        when(aiJobRepository.findById(job.getId()))
+                .thenReturn(Optional.of(job));
+
+        when(aiJobRepository.save(job))
+                .thenReturn(job);
+
+
+        AiJob result = aiJobService.failJob(
+                job.getId(),
+                "MODEL_UNAVAILABLE",
+                "The local model service is unavailable."
+        );
+
+
+        assertEquals(
+                AiJobStatus.FAILED,
+                result.getStatus()
+        );
+
+        assertEquals(
+                "MODEL_UNAVAILABLE",
+                result.getErrorCode()
+        );
+
+        assertEquals(
+                "The local model service is unavailable.",
+                result.getErrorMessage()
+        );
+    }
+
+
+    // ============================================================
+    // 25. SCHEDULE A RETRY
+    // ============================================================
+
+    @Test
+    void shouldScheduleRetryAfterFailure() {
+
+        AiJob job = createFailedJob();
+
+        Instant retryAt = Instant.now().plusSeconds(60);
+
+        when(aiJobRepository.findById(job.getId()))
+                .thenReturn(Optional.of(job));
+
+        when(aiJobRepository.save(job))
+                .thenReturn(job);
+
+
+        AiJob result = aiJobService.scheduleRetry(
+                job.getId(),
+                retryAt
+        );
+
+
+        assertEquals(
+                AiJobStatus.QUEUED,
+                result.getStatus()
+        );
+
+        assertEquals(retryAt, result.getAvailableAt());
+
+        assertEquals(0, result.getProgressPercent());
+
+        // The first attempt remains recorded.
+        assertEquals(1, result.getAttemptCount());
+    }
+
+
+
+
+    @Test
+    void shouldAcceptSupportedDocumentFormatsForIndexing() {
+
+        StoredObject storedObject = mock(StoredObject.class);
+
+        when(storedObject.getStatus())
+                .thenReturn(ObjectStatus.ACTIVE);
+
+        when(storedObject.getSizeBytes()).thenReturn(1024L);
+
+        when(objectRepository.findForAiJobCreation(
+                objectId,
+                ownerId
+        )).thenReturn(Optional.of(storedObject));
+
+        when(aiJobRepository.save(
+                ArgumentMatchers.any(AiJob.class)
+        )).thenAnswer(invocation -> invocation.getArgument(0));
+
+        List<String> filenames = List.of(
+                "report.pdf",
+                "notes.txt",
+                "documentation.md"
+        );
+
+        for (String filename : filenames) {
+
+            when(storedObject.getOriginalFilename())
+                    .thenReturn(filename);
+
+            AiJob result = aiJobService.createJob(
+                    ownerId,
+                    AiJobType.DOCUMENT_INDEXING,
+                    objectId,
+                    "{}"
+            );
+
+            assertEquals(
+                    AiJobType.DOCUMENT_INDEXING,
+                    result.getJobType()
+            );
+
+            assertEquals(AiJobStatus.QUEUED, result.getStatus());
+        }
+
+        verify(aiJobRepository, times(3)).save(
+                ArgumentMatchers.any(AiJob.class)
+        );
+    }
+
+    @Test
+    void shouldRejectUnsupportedDocumentFormat() {
+
+        StoredObject storedObject = mock(StoredObject.class);
+
+        when(storedObject.getStatus())
+                .thenReturn(ObjectStatus.ACTIVE);
+
+        when(storedObject.getOriginalFilename())
+                .thenReturn("image.png");
+
+        when(objectRepository.findForAiJobCreation(
+                objectId,
+                ownerId
+        )).thenReturn(Optional.of(storedObject));
+
+        assertThrows(
+                InvalidRequestException.class,
+                () -> aiJobService.createJob(
+                        ownerId,
+                        AiJobType.DOCUMENT_INDEXING,
+                        objectId,
+                        "{}"
+                )
+        );
+
+        verifyNoInteractions(aiJobRepository);
+    }
+
+
+    @Test
+    void shouldRejectEmptyDocument() {
+
+        StoredObject storedObject = mock(StoredObject.class);
+
+        when(storedObject.getStatus())
+                .thenReturn(ObjectStatus.ACTIVE);
+
+        when(storedObject.getOriginalFilename())
+                .thenReturn("empty.pdf");
+
+        when(storedObject.getSizeBytes())
+                .thenReturn(0L);
+
+        when(objectRepository.findForAiJobCreation(
+                objectId,
+                ownerId
+        )).thenReturn(Optional.of(storedObject));
+
+        assertThrows(
+                InvalidRequestException.class,
+                () -> aiJobService.createJob(
+                        ownerId,
+                        AiJobType.DOCUMENT_INDEXING,
+                        objectId,
+                        "{}"
+                )
+        );
+
+        verifyNoInteractions(aiJobRepository);
+    }
+
+
+    // ============================================================
+    // TEST HELPERS
+    // ============================================================
+
+    /**
+     * Creates a new queued AI job for testing.
+     */
+    private AiJob createQueuedJob() {
+
+        return new AiJob(
+                ownerId,
+                AiJobType.IMAGE_ANALYSIS,
+                objectId,
+                "{}",
+                3
+        );
+    }
+
+
+    /**
+     * Creates a running AI job.
+     */
+    private AiJob createRunningJob() {
+
+        return createRunningJob(AiJobType.IMAGE_ANALYSIS);
+    }
+
+
+    /**
+     * Creates a running job of the specified type.
+     */
+    private AiJob createRunningJob(AiJobType jobType) {
+
+        AiJob job = new AiJob(
+                ownerId,
+                jobType,
+                objectId,
+                "{}",
+                3
+        );
+
+        job.markRunning();
+
+        return job;
+    }
+
+
+    /**
+     * Creates a completed AI job.
+     */
+    private AiJob createCompletedJob() {
+
+        AiJob job = createRunningJob();
+
+        job.complete(
+                null,
+                "Test result"
+        );
+
+        return job;
+    }
+
+
+    /**
+     * Creates a failed AI job.
+     */
+    private AiJob createFailedJob() {
+
+        AiJob job = createRunningJob();
+
+        job.fail(
+                "TEST_FAILURE",
+                "Simulated processing failure."
+        );
+
+        return job;
+    }
+}

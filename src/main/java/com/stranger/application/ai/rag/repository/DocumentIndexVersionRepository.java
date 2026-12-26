@@ -4,6 +4,7 @@ import com.stranger.application.ai.rag.domain.DocumentIndexVersion;
 import com.stranger.application.ai.rag.domain.DocumentIndexStatus;
 import com.stranger.application.ai.rag.domain.DocumentSourceType;
 
+import com.stranger.application.domain.ObjectStatus;
 import jakarta.persistence.LockModeType;
 
 import org.springframework.data.jpa.repository.JpaRepository;
@@ -167,5 +168,130 @@ public interface DocumentIndexVersionRepository
     List<DocumentIndexVersion> findQdrantCleanupCandidatesForUpdate(
             @Param("now") Instant now,
             @Param("batchSize") int batchSize
+    );
+
+    // ============================================================
+    // PUBLISHED VERSIONS FOR RETRIEVAL
+    // ============================================================
+
+    List<DocumentIndexVersion>
+    findAllByOwnerIdAndStatusOrderByPublishedAtDesc(
+            UUID ownerId,
+            DocumentIndexStatus status
+    );
+
+    List<DocumentIndexVersion>
+    findAllByOwnerIdAndSourceTypeAndStatusOrderByPublishedAtDesc(
+            UUID ownerId,
+            DocumentSourceType sourceType,
+            DocumentIndexStatus status
+    );
+
+    List<DocumentIndexVersion>
+    findAllByOwnerIdAndObjectIdInAndStatusOrderByPublishedAtDesc(
+            UUID ownerId,
+            List<UUID> objectIds,
+            DocumentIndexStatus status
+    );
+
+    List<DocumentIndexVersion>
+    findAllByOwnerIdAndObjectIdInAndSourceTypeAndStatusOrderByPublishedAtDesc(
+            UUID ownerId,
+            List<UUID> objectIds,
+            DocumentSourceType sourceType,
+            DocumentIndexStatus status
+    );
+
+    // ============================================================
+// PUBLISHED VERSIONS BELONGING TO ACTIVE OBJECTS
+// ============================================================
+
+    @Query("""
+    SELECT indexVersion
+    FROM DocumentIndexVersion indexVersion
+    WHERE indexVersion.ownerId = :ownerId
+      AND indexVersion.status = :publishedStatus
+      AND EXISTS (
+          SELECT storedObject.id
+          FROM StoredObject storedObject
+          WHERE storedObject.id = indexVersion.objectId
+            AND storedObject.ownerId = :ownerId
+            AND storedObject.status = :activeStatus
+      )
+    ORDER BY indexVersion.publishedAt DESC, indexVersion.id ASC
+    """)
+    List<DocumentIndexVersion> findAllPublishedForActiveObjects(
+            @Param("ownerId") UUID ownerId,
+            @Param("publishedStatus") DocumentIndexStatus publishedStatus,
+            @Param("activeStatus") ObjectStatus activeStatus
+    );
+
+    @Query("""
+    SELECT indexVersion
+    FROM DocumentIndexVersion indexVersion
+    WHERE indexVersion.ownerId = :ownerId
+      AND indexVersion.sourceType = :sourceType
+      AND indexVersion.status = :publishedStatus
+      AND EXISTS (
+          SELECT storedObject.id
+          FROM StoredObject storedObject
+          WHERE storedObject.id = indexVersion.objectId
+            AND storedObject.ownerId = :ownerId
+            AND storedObject.status = :activeStatus
+      )
+    ORDER BY indexVersion.publishedAt DESC, indexVersion.id ASC
+    """)
+    List<DocumentIndexVersion> findAllPublishedForActiveObjectsBySourceType(
+            @Param("ownerId") UUID ownerId,
+            @Param("sourceType") DocumentSourceType sourceType,
+            @Param("publishedStatus") DocumentIndexStatus publishedStatus,
+            @Param("activeStatus") ObjectStatus activeStatus
+    );
+
+    @Query("""
+    SELECT indexVersion
+    FROM DocumentIndexVersion indexVersion
+    WHERE indexVersion.ownerId = :ownerId
+      AND indexVersion.objectId IN :objectIds
+      AND indexVersion.status = :publishedStatus
+      AND EXISTS (
+          SELECT storedObject.id
+          FROM StoredObject storedObject
+          WHERE storedObject.id = indexVersion.objectId
+            AND storedObject.ownerId = :ownerId
+            AND storedObject.status = :activeStatus
+      )
+    ORDER BY indexVersion.publishedAt DESC, indexVersion.id ASC
+    """)
+    List<DocumentIndexVersion> findAllPublishedForActiveObjectsByObjectIds(
+            @Param("ownerId") UUID ownerId,
+            @Param("objectIds") List<UUID> objectIds,
+            @Param("publishedStatus") DocumentIndexStatus publishedStatus,
+            @Param("activeStatus") ObjectStatus activeStatus
+    );
+
+    @Query("""
+    SELECT indexVersion
+    FROM DocumentIndexVersion indexVersion
+    WHERE indexVersion.ownerId = :ownerId
+      AND indexVersion.objectId IN :objectIds
+      AND indexVersion.sourceType = :sourceType
+      AND indexVersion.status = :publishedStatus
+      AND EXISTS (
+          SELECT storedObject.id
+          FROM StoredObject storedObject
+          WHERE storedObject.id = indexVersion.objectId
+            AND storedObject.ownerId = :ownerId
+            AND storedObject.status = :activeStatus
+      )
+    ORDER BY indexVersion.publishedAt DESC, indexVersion.id ASC
+    """)
+    List<DocumentIndexVersion>
+    findAllPublishedForActiveObjectsByObjectIdsAndSourceType(
+            @Param("ownerId") UUID ownerId,
+            @Param("objectIds") List<UUID> objectIds,
+            @Param("sourceType") DocumentSourceType sourceType,
+            @Param("publishedStatus") DocumentIndexStatus publishedStatus,
+            @Param("activeStatus") ObjectStatus activeStatus
     );
 }

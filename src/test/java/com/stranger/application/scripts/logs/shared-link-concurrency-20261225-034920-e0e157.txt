@@ -1,0 +1,29 @@
+STOREAPP SHARED-LINK CONCURRENCY TEST
+Run ID: 20261225-034920-e0e157
+Date: 2026-12-25 03:50:31 +05:30
+Project: E:\storeapp
+Coordinator POST route template: /api/objects/{objectId}/share-links
+Coordinator POST route for object 1: /api/objects/5bd5d2cd-7176-4bbc-9ea7-14d67ab822b9/share-links
+Coordinator POST route for object 2: /api/objects/9dfc3094-23e8-4f4c-b803-3e6949dbb344/share-links
+Request DTO: Not discovered
+Test account: storeapp-share-concurrency-0c93490fefc7@example.com
+Test object IDs: 5bd5d2cd-7176-4bbc-9ea7-14d67ab822b9, 9dfc3094-23e8-4f4c-b803-3e6949dbb344
+Number of returned share codes: 24
+Test failure: None
+
+RESULTS
+[PASS] Coordinator ports are initially free -- 8080 and 8084 are not listening.
+[PASS] PostgreSQL, Redis and three storage nodes are reachable -- Host ports 5433, 6380 and 8081-8083 accept TCP connections.
+[PASS] Coordinator 1 readiness -- HTTP readiness status UP.
+[PASS] Coordinator 2 readiness -- HTTP readiness status UP.
+[PASS] Fresh account authenticated across both coordinators -- Account=storeapp-share-concurrency-0c93490fefc7@example.com; C1 login and C2 identity matched.
+[PASS] Distinct test object 1 visible through opposite coordinator -- Object=5bd5d2cd-7176-4bbc-9ea7-14d67ab822b9; size=1024; checksum matched=True
+[PASS] Distinct test object 2 visible through opposite coordinator -- Object=9dfc3094-23e8-4f4c-b803-3e6949dbb344; size=1024; checksum matched=True
+[PASS] Shared-link POST endpoint discovered from local source -- POST /api/objects/5bd5d2cd-7176-4bbc-9ea7-14d67ab822b9/share-links; DTO=
+[PASS] All concurrent create-link requests succeeded -- Success=24/24; failures=0.
+[PASS] Every successful response returned a share code -- Codes=24; successful responses=24.
+[PASS] No duplicate share codes across both coordinators -- Generated=24; unique=24; duplicates=0.
+[PASS] Generated links resolve to the correct bytes through the opposite coordinator -- Checksum-correct downloads=24/24; public route GET /s/{code}.
+[PASS] Both coordinators remain ready after concurrent requests -- C1=UP; C2=UP.
+[PASS] Coordinator port 8080 stopped after test -- No listener remains.
+[PASS] Coordinator port 8084 stopped after test -- No listener remains.

@@ -32,8 +32,7 @@ build/
 ### VS Code ###
 .vscode/
 /data/
-**/test/
-/test
+
 # Local environment secrets
 .env
 # Downloaded AI model weights and artifacts

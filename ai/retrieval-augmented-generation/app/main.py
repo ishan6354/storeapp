@@ -1,7 +1,8 @@
 import logging
-
+from app.cache import ResponseCache
 from contextlib import asynccontextmanager
 from dotenv import load_dotenv
+from services.retrieval_service import RetrievalService
 
 from fastapi import (
     Depends,
@@ -15,6 +16,8 @@ from app.auth import require_internal_service
 from app.schemas import (
     DeleteIndexVersionRequest,
     DeleteIndexVersionResponse,
+    RetrievalRequest,
+    RetrievalResponse,
 )
 
 from config.config import get_settings
@@ -39,14 +42,31 @@ async def lifespan(app: FastAPI):
 
     embedding_service = None
     vector_store = None
+    response_cache = None
 
     app.state.ready = False
+
+
 
     try:
 
         if not settings.storeapp_rag_shared_token:
             raise RuntimeError(
                 "STOREAPP_RAG_SHARED_TOKEN is not configured."
+            )
+
+            # --------------------------------------------------------
+        # REDIS RESPONSE CACHE
+        # --------------------------------------------------------
+
+        response_cache = ResponseCache(
+            redis_url=settings.redis_url,
+            ttl_seconds=settings.cache_ttl_seconds,
+        )
+
+        if not response_cache.ping():
+            logger.warning(
+                "Redis is unavailable. RAG will continue without caching."
             )
 
         # --------------------------------------------------------
@@ -76,6 +96,13 @@ async def lifespan(app: FastAPI):
             upsert_batch_size=settings.qdrant_upsert_batch_size,
         )
 
+
+        retrieval_service = RetrievalService(
+            embedding_service=embedding_service,
+            vector_store=vector_store,
+            response_cache=response_cache,
+        )
+
         # --------------------------------------------------------
         # APPLICATION STATE
         # --------------------------------------------------------
@@ -83,6 +110,8 @@ async def lifespan(app: FastAPI):
         app.state.settings = settings
         app.state.embedding_service = embedding_service
         app.state.vector_store = vector_store
+        app.state.response_cache = response_cache
+        app.state.retrieval_service = retrieval_service
 
         app.state.ready = True
 
@@ -93,6 +122,10 @@ async def lifespan(app: FastAPI):
         yield
 
     finally:
+
+        if response_cache is not None:
+            response_cache.close()
+
 
         app.state.ready = False
 
@@ -167,6 +200,8 @@ async def readiness(request: Request):
             detail="Qdrant is not available.",
         )
 
+    redis_available = request.app.state.response_cache.ping()
+
     return {
         "status": "READY",
         "service": "storeapp-rag",
@@ -175,6 +210,9 @@ async def readiness(request: Request):
             "embedding_client": "INITIALIZED",
             "internal_authentication": "CONFIGURED",
         },
+        "redis_cache": (
+            "UP" if redis_available else "DEGRADED"
+        ),
     }
 
 
@@ -225,3 +263,79 @@ async def delete_index_version(
         deleted_points=deleted_points,
         status="COMPLETED",
     )
+# ================================================================
+# DOCUMENT RETRIEVAL
+# ================================================================
+
+@app.post(
+    "/api/v1/rag/retrieve",
+    response_model=RetrievalResponse,
+)
+def retrieve_documents(
+        body: RetrievalRequest,
+        request: Request,
+        _: None = Depends(require_internal_service),
+):
+    """
+    Retrieve relevant chunks for the authenticated StoreApp coordinator.
+
+    The coordinator is responsible for supplying the owner's
+    currently published PostgreSQL indexing versions.
+    """
+
+    retrieval_service = request.app.state.retrieval_service
+
+    try:
+
+        results, cache_hit = retrieval_service.retrieve(
+            query=body.query,
+            owner_id=str(body.owner_id),
+            index_version_ids=[
+                str(version_id)
+                for version_id in body.index_version_ids
+            ],
+            object_ids=(
+                [
+                    str(object_id)
+                    for object_id in body.object_ids
+                ]
+                if body.object_ids is not None
+                else None
+            ),
+            top_k=body.top_k,
+            source_type=body.source_type,
+        )
+
+        return RetrievalResponse(
+            results=results,
+            cache_hit=cache_hit,
+        )
+
+    except ValueError as exception:
+
+        raise HTTPException(
+            status_code=422,
+            detail=str(exception),
+        ) from exception
+
+    except VectorStoreError:
+
+        logger.exception(
+            "Qdrant retrieval failed."
+        )
+
+        raise HTTPException(
+            status_code=503,
+            detail="Document retrieval is temporarily unavailable.",
+        )
+
+    except Exception:
+
+        logger.exception(
+            "Unexpected RAG retrieval failure."
+        )
+
+        raise HTTPException(
+            status_code=503,
+            detail="RAG retrieval is temporarily unavailable.",
+        )

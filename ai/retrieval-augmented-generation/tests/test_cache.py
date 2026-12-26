@@ -1,0 +1,177 @@
+
+import json
+import unittest
+
+from unittest.mock import Mock
+
+from redis.exceptions import RedisError
+
+from app.cache import ResponseCache
+
+
+class ResponseCacheTests(unittest.TestCase):
+
+    def setUp(self):
+        self.redis = Mock()
+
+        self.cache = ResponseCache(
+            redis_url="redis://localhost:6379/0",
+            ttl_seconds=60,
+            client=self.redis,
+        )
+
+        self.owner_id = "owner-1"
+        self.version_ids = ["version-1"]
+
+    def test_cache_keys_are_scoped_by_owner(self):
+
+        first_key = self.cache._make_key(
+            "hello world",
+            owner_id="owner-1",
+            index_version_ids=self.version_ids,
+        )
+
+        second_key = self.cache._make_key(
+            "hello world",
+            owner_id="owner-2",
+            index_version_ids=self.version_ids,
+        )
+
+        self.assertNotEqual(first_key, second_key)
+
+    def test_cache_keys_are_scoped_by_index_version(self):
+
+        first_key = self.cache._make_key(
+            "hello world",
+            owner_id=self.owner_id,
+            index_version_ids=["version-1"],
+        )
+
+        second_key = self.cache._make_key(
+            "hello world",
+            owner_id=self.owner_id,
+            index_version_ids=["version-2"],
+        )
+
+        self.assertNotEqual(first_key, second_key)
+
+    def test_normalized_queries_produce_same_key(self):
+
+        first_key = self.cache._make_key(
+            " HELLO    WORLD ",
+            owner_id=self.owner_id,
+            index_version_ids=self.version_ids,
+        )
+
+        second_key = self.cache._make_key(
+            "hello world",
+            owner_id=self.owner_id,
+            index_version_ids=self.version_ids,
+        )
+
+        self.assertEqual(first_key, second_key)
+
+    def test_set_stores_json_with_ttl(self):
+
+        result = self.cache.set(
+            "hello world",
+            "Cached response.",
+            owner_id=self.owner_id,
+            index_version_ids=self.version_ids,
+            sources=[{"object_id": "object-1"}],
+        )
+
+        self.assertTrue(result)
+
+        self.redis.set.assert_called_once()
+
+        args, kwargs = self.redis.set.call_args
+
+        self.assertEqual(kwargs["ex"], 60)
+
+        entry = json.loads(args[1])
+
+        self.assertEqual(
+            entry["response"],
+            "Cached response.",
+        )
+
+        self.assertEqual(
+            entry["owner_id"],
+            self.owner_id,
+        )
+
+    def test_get_returns_cached_metadata(self):
+
+        self.redis.get.return_value = json.dumps({
+            "response": "Cached response.",
+            "sources": [{"object_id": "object-1"}],
+            "query": "hello world",
+            "owner_id": self.owner_id,
+        })
+
+        result = self.cache.get_with_meta(
+            "hello world",
+            owner_id=self.owner_id,
+            index_version_ids=self.version_ids,
+        )
+
+        self.assertIsNotNone(result)
+
+        self.assertEqual(
+            result["response"],
+            "Cached response.",
+        )
+
+        self.assertEqual(
+            result["sources"][0]["object_id"],
+            "object-1",
+        )
+
+        self.assertEqual(
+            self.cache.get_stats()["hits"],
+            1,
+        )
+
+    def test_redis_read_failure_becomes_cache_miss(self):
+
+        self.redis.get.side_effect = RedisError("Redis unavailable")
+
+        result = self.cache.get_with_meta(
+            "hello world",
+            owner_id=self.owner_id,
+            index_version_ids=self.version_ids,
+        )
+
+        self.assertIsNone(result)
+
+        self.assertEqual(
+            self.cache.get_stats()["misses"],
+            1,
+        )
+
+    def test_redis_write_failure_does_not_break_request(self):
+
+        self.redis.set.side_effect = RedisError("Redis unavailable")
+
+        result = self.cache.set(
+            "hello world",
+            "Cached response.",
+            owner_id=self.owner_id,
+            index_version_ids=self.version_ids,
+        )
+
+        self.assertFalse(result)
+
+    def test_invalid_ttl_is_rejected(self):
+
+        with self.assertRaises(ValueError):
+            ResponseCache(
+                redis_url="redis://localhost:6379/0",
+                ttl_seconds=0,
+                client=self.redis,
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,790 @@
+package com.stranger.application.ai.repository;
+
+import com.stranger.application.ai.domain.AiJob;
+import com.stranger.application.ai.domain.AiJobStatus;
+import com.stranger.application.ai.domain.AiJobType;
+import com.stranger.application.ai.service.AiJobService;
+import com.stranger.application.domain.ObjectStatus;
+import com.stranger.application.domain.StoredObject;
+import com.stranger.application.exception.ObjectNotFoundException;
+
+import com.stranger.application.ai.validation.DocumentIndexingValidator;
+import com.stranger.application.repository.StoredObjectRepository;
+
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.data.jpa.test.autoconfigure.DataJpaTest;
+import org.springframework.boot.jdbc.test.autoconfigure.AutoConfigureTestDatabase;
+import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.annotation.Propagation;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
+
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.postgresql.PostgreSQLContainer;
+import org.testcontainers.utility.DockerImageName;
+
+import java.sql.Timestamp;
+import java.time.Instant;
+
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.mock;
+
+
+/**
+ * Integration tests for atomic AI job claiming.
+ *
+ * Uses an actual PostgreSQL database through Testcontainers.
+ *
+ * Tests:
+ *
+ * 1. Successfully claiming an available job.
+ * 2. Preventing two workers from claiming the same job.
+ * 3. Allowing concurrent workers to claim different jobs.
+ * 4. Isolating different AI job types.
+ * 5. Excluding jobs scheduled for the future.
+ * 6. Excluding jobs that exhausted their attempts.
+ */
+@DataJpaTest
+@AutoConfigureTestDatabase(
+        replace = AutoConfigureTestDatabase.Replace.NONE
+)
+@Testcontainers
+@Transactional(propagation = Propagation.NOT_SUPPORTED)
+class AiJobRepositoryClaimIntegrationTest {
+
+    // ============================================================
+    // POSTGRESQL TEST CONTAINER
+    // ============================================================
+
+    @Container
+    static final PostgreSQLContainer POSTGRES =
+            new PostgreSQLContainer(
+                    DockerImageName.parse("postgres:16-alpine")
+            )
+                    .withDatabaseName("storeapp_test")
+                    .withUsername("test")
+                    .withPassword("test");
+
+
+    @DynamicPropertySource
+    static void configureDatabase(
+            DynamicPropertyRegistry registry
+    ) {
+
+        registry.add(
+                "spring.datasource.url",
+                POSTGRES::getJdbcUrl
+        );
+
+        registry.add(
+                "spring.datasource.username",
+                POSTGRES::getUsername
+        );
+
+        registry.add(
+                "spring.datasource.password",
+                POSTGRES::getPassword
+        );
+
+        registry.add(
+                "spring.datasource.driver-class-name",
+                POSTGRES::getDriverClassName
+        );
+
+        // Apply the real StoreApp database migrations.
+        registry.add(
+                "spring.liquibase.enabled",
+                () -> true
+        );
+
+        registry.add(
+                "spring.liquibase.change-log",
+                () -> "classpath:/db/changelog/db.changelog-master.yaml"
+        );
+    }
+
+
+    // ============================================================
+    // DEPENDENCIES
+    // ============================================================
+
+    @Autowired
+    private AiJobRepository aiJobRepository;
+
+    
+    @Autowired
+    private StoredObjectRepository storedObjectRepository;
+@Autowired
+    private JdbcTemplate jdbcTemplate;
+
+    @Autowired
+    private PlatformTransactionManager transactionManager;
+
+    private AiJobService aiJobService;
+
+    private TransactionTemplate transactionTemplate;
+
+
+    @BeforeEach
+    void setUp() {
+
+        // Reuse the actual PostgreSQL repository.
+        // Only unrelated dependencies are mocked.
+        aiJobService = new AiJobService(
+                aiJobRepository,
+                storedObjectRepository,
+                mock(ApplicationEventPublisher.class),
+                new DocumentIndexingValidator()
+        );
+
+        // Allows tests to create independent database transactions.
+        transactionTemplate = new TransactionTemplate(
+                transactionManager
+        );
+    }
+
+
+    // ============================================================
+    // ============================================================
+    // TEST: AI JOB CREATION AND OBJECT DELETION USE THE SAME ROW LOCK
+    // ============================================================
+
+    @Test
+    void shouldSerializeAiJobCreationAgainstObjectDeletion() throws Exception {
+
+        UUID ownerId = insertUser();
+
+        // Create a real ACTIVE image object in PostgreSQL.
+        StoredObject object = new StoredObject(
+                "locking-test.png",
+                "image/png",
+                1024L,
+                ownerId
+        );
+        object.markActive("a".repeat(64));
+
+        UUID objectId = transactionTemplate.execute(
+                transaction -> storedObjectRepository
+                        .saveAndFlush(object)
+                        .getId()
+        );
+        assertNotNull(objectId);
+
+        CountDownLatch jobCreatedWhileLockHeld = new CountDownLatch(1);
+        CountDownLatch allowJobTransactionToCommit = new CountDownLatch(1);
+        CountDownLatch deletionAttemptStarted = new CountDownLatch(1);
+        CountDownLatch deletionLockAcquired = new CountDownLatch(1);
+
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+
+        try {
+            // Transaction A creates the AI job and deliberately keeps its
+            // transaction open, so the input object's write lock remains held.
+            Future<UUID> createJobFuture = executor.submit(() ->
+                    transactionTemplate.execute(transaction -> {
+                        AiJob job = aiJobService.createJob(
+                                ownerId,
+                                AiJobType.IMAGE_ANALYSIS,
+                                objectId,
+                                "{}"
+                        );
+
+                        jobCreatedWhileLockHeld.countDown();
+
+                        try {
+                            if (!allowJobTransactionToCommit.await(10, TimeUnit.SECONDS)) {
+                                throw new IllegalStateException(
+                                        "Timed out waiting to release the AI job transaction."
+                                );
+                            }
+                        } catch (InterruptedException exception) {
+                            Thread.currentThread().interrupt();
+                            throw new IllegalStateException(
+                                    "AI job transaction was interrupted.",
+                                    exception
+                            );
+                        }
+
+                        return job.getId();
+                    })
+            );
+
+            assertTrue(
+                    jobCreatedWhileLockHeld.await(10, TimeUnit.SECONDS),
+                    "AI job creation did not reach the point where it holds the object lock."
+            );
+
+            // Transaction B follows the same row-locking lookup used by
+            // ObjectDeletionCoordinatorService.beginDeletion().
+            Future<Void> deletionFuture = executor.submit(() ->
+                    transactionTemplate.execute(transaction -> {
+                        deletionAttemptStarted.countDown();
+
+                        StoredObject lockedObject = storedObjectRepository
+                                .findForDeletion(objectId)
+                                .orElseThrow();
+
+                        deletionLockAcquired.countDown();
+                        lockedObject.markDeleting();
+                        storedObjectRepository.saveAndFlush(lockedObject);
+                        return null;
+                    })
+            );
+
+            assertTrue(
+                    deletionAttemptStarted.await(10, TimeUnit.SECONDS),
+                    "Deletion transaction did not start."
+            );
+
+            assertFalse(
+                    deletionLockAcquired.await(500, TimeUnit.MILLISECONDS),
+                    "Deletion acquired the object lock while AI job creation still held it."
+            );
+
+            // Let transaction A commit. Transaction B should then acquire
+            // the lock and transition the object to DELETING.
+            allowJobTransactionToCommit.countDown();
+
+            UUID createdJobId = createJobFuture.get(10, TimeUnit.SECONDS);
+            assertNotNull(createdJobId);
+
+            deletionFuture.get(10, TimeUnit.SECONDS);
+
+            assertEquals(
+                    0L,
+                    deletionLockAcquired.getCount(),
+                    "Deletion should acquire the row lock after AI job creation commits."
+            );
+
+        } finally {
+            // Prevent a failed assertion from leaving the first test thread blocked.
+            allowJobTransactionToCommit.countDown();
+            executor.shutdownNow();
+            executor.awaitTermination(5, TimeUnit.SECONDS);
+        }
+
+        ObjectStatus finalStatus = transactionTemplate.execute(
+                transaction -> storedObjectRepository
+                        .findById(objectId)
+                        .orElseThrow()
+                        .getStatus()
+        );
+
+        assertEquals(ObjectStatus.DELETING, finalStatus);
+
+        // Once deletion has committed the DELETING state, another AI job
+        // request for the same object must be rejected.
+        assertThrows(
+                ObjectNotFoundException.class,
+                () -> transactionTemplate.execute(
+                        transaction -> aiJobService.createJob(
+                                ownerId,
+                                AiJobType.IMAGE_ANALYSIS,
+                                objectId,
+                                "{}"
+                        )
+                )
+        );
+    }
+
+    // TEST 1: CLAIM AN AVAILABLE JOB
+    // ============================================================
+
+    @Test
+    void shouldClaimAvailableImageAnalysisJob() {
+
+        // Arrange.
+        UUID ownerId = insertUser();
+
+        UUID jobId = insertJob(
+                ownerId,
+                AiJobType.IMAGE_ANALYSIS,
+                Instant.now().minusSeconds(10),
+                Instant.now(),
+                0,
+                3
+        );
+
+        // Act.
+        Optional<AiJob> result = transactionTemplate.execute(
+                transaction ->
+                        aiJobService.claimNextQueuedJob(
+                                AiJobType.IMAGE_ANALYSIS
+                        )
+        );
+
+        // Assert.
+        assertTrue(result.isPresent());
+
+        AiJob claimedJob = result.orElseThrow();
+
+        assertEquals(jobId, claimedJob.getId());
+
+        assertEquals(
+                AiJobStatus.RUNNING,
+                claimedJob.getStatus()
+        );
+
+        assertEquals(1, claimedJob.getAttemptCount());
+    }
+
+
+    // ============================================================
+    // TEST 2: TWO WORKERS CANNOT CLAIM THE SAME JOB
+    // ============================================================
+
+    @Test
+    void shouldPreventTwoWorkersFromClaimingTheSameJob()
+            throws Exception {
+
+        // Arrange: create exactly one available job.
+        UUID ownerId = insertUser();
+
+        UUID jobId = insertJob(
+                ownerId,
+                AiJobType.IMAGE_ANALYSIS,
+                Instant.now().minusSeconds(10),
+                Instant.now(),
+                0,
+                3
+        );
+
+        CountDownLatch firstWorkerClaimed =
+                new CountDownLatch(1);
+
+        CountDownLatch releaseFirstWorker =
+                new CountDownLatch(1);
+
+        ExecutorService executor =
+                Executors.newSingleThreadExecutor();
+
+        try {
+
+            /*
+             * Worker 1 claims the job and deliberately keeps
+             * its PostgreSQL transaction open.
+             *
+             * This keeps the row lock active while worker 2
+             * attempts to claim another job.
+             */
+            Future<Optional<AiJob>> firstWorker =
+                    executor.submit(() ->
+                            transactionTemplate.execute(transaction -> {
+
+                                Optional<AiJob> claimed =
+                                        aiJobService.claimNextQueuedJob(
+                                                AiJobType.IMAGE_ANALYSIS
+                                        );
+
+                                assertTrue(claimed.isPresent());
+
+                                firstWorkerClaimed.countDown();
+
+                                try {
+
+                                    if (!releaseFirstWorker.await(
+                                            10,
+                                            TimeUnit.SECONDS
+                                    )) {
+
+                                        throw new AssertionError(
+                                                "Worker 1 was not released."
+                                        );
+                                    }
+
+                                } catch (InterruptedException exception) {
+
+                                    Thread.currentThread().interrupt();
+
+                                    throw new RuntimeException(exception);
+                                }
+
+                                return claimed;
+                            })
+                    );
+
+            // Wait until worker 1 has successfully claimed the job.
+            assertTrue(
+                    firstWorkerClaimed.await(10, TimeUnit.SECONDS),
+                    "First worker did not claim the job."
+            );
+
+            // Worker 2 attempts to claim the same job.
+            Optional<AiJob> secondWorker =
+                    transactionTemplate.execute(
+                            transaction ->
+                                    aiJobService.claimNextQueuedJob(
+                                            AiJobType.IMAGE_ANALYSIS
+                                    )
+                    );
+
+            // SKIP LOCKED must make the locked job invisible.
+            assertTrue(
+                    secondWorker.isEmpty(),
+                    "Second worker must not claim the locked job."
+            );
+
+            // Allow worker 1 to finish its transaction.
+            releaseFirstWorker.countDown();
+
+            Optional<AiJob> firstResult =
+                    firstWorker.get(10, TimeUnit.SECONDS);
+
+            assertTrue(firstResult.isPresent());
+
+            assertEquals(
+                    jobId,
+                    firstResult.orElseThrow().getId()
+            );
+
+        } finally {
+
+            // Never leave worker 1 waiting if an assertion fails.
+            releaseFirstWorker.countDown();
+
+            executor.shutdownNow();
+        }
+    }
+
+
+    // ============================================================
+    // TEST 3: CONCURRENT WORKERS CLAIM DIFFERENT JOBS
+    // ============================================================
+
+    @Test
+    void shouldAllowConcurrentWorkersToClaimDifferentJobs()
+            throws Exception {
+
+        // Arrange: create two available VLM jobs.
+        UUID ownerId = insertUser();
+
+        Instant now = Instant.now();
+
+        UUID oldestJobId = insertJob(
+                ownerId,
+                AiJobType.IMAGE_ANALYSIS,
+                now.minusSeconds(20),
+                now,
+                0,
+                3
+        );
+
+        UUID secondJobId = insertJob(
+                ownerId,
+                AiJobType.IMAGE_ANALYSIS,
+                now.minusSeconds(10),
+                now,
+                0,
+                3
+        );
+
+        CountDownLatch firstWorkerClaimed =
+                new CountDownLatch(1);
+
+        CountDownLatch releaseFirstWorker =
+                new CountDownLatch(1);
+
+        ExecutorService executor =
+                Executors.newSingleThreadExecutor();
+
+        try {
+
+            Future<Optional<AiJob>> firstWorker =
+                    executor.submit(() ->
+                            transactionTemplate.execute(transaction -> {
+
+                                Optional<AiJob> claimed =
+                                        aiJobService.claimNextQueuedJob(
+                                                AiJobType.IMAGE_ANALYSIS
+                                        );
+
+                                firstWorkerClaimed.countDown();
+
+                                try {
+
+                                    if (!releaseFirstWorker.await(
+                                            10,
+                                            TimeUnit.SECONDS
+                                    )) {
+
+                                        throw new AssertionError(
+                                                "Worker 1 was not released."
+                                        );
+                                    }
+
+                                } catch (InterruptedException exception) {
+
+                                    Thread.currentThread().interrupt();
+
+                                    throw new RuntimeException(exception);
+                                }
+
+                                return claimed;
+                            })
+                    );
+
+            assertTrue(
+                    firstWorkerClaimed.await(10, TimeUnit.SECONDS)
+            );
+
+            // The second worker should skip the locked oldest job.
+            Optional<AiJob> secondWorker =
+                    transactionTemplate.execute(
+                            transaction ->
+                                    aiJobService.claimNextQueuedJob(
+                                            AiJobType.IMAGE_ANALYSIS
+                                    )
+                    );
+
+            assertTrue(secondWorker.isPresent());
+
+            assertEquals(
+                    secondJobId,
+                    secondWorker.orElseThrow().getId()
+            );
+
+            releaseFirstWorker.countDown();
+
+            Optional<AiJob> firstResult =
+                    firstWorker.get(10, TimeUnit.SECONDS);
+
+            assertTrue(firstResult.isPresent());
+
+            assertEquals(
+                    oldestJobId,
+                    firstResult.orElseThrow().getId()
+            );
+
+            // Neither worker may receive the same job.
+            assertNotEquals(
+                    firstResult.orElseThrow().getId(),
+                    secondWorker.orElseThrow().getId()
+            );
+
+        } finally {
+
+            releaseFirstWorker.countDown();
+
+            executor.shutdownNow();
+        }
+    }
+
+
+    // ============================================================
+    // TEST 4: JOB TYPE ISOLATION
+    // ============================================================
+
+    @Test
+    void shouldOnlyClaimJobsMatchingRequestedType() {
+
+        // Arrange.
+        UUID ownerId = insertUser();
+
+        // A document-indexing job is older.
+        insertJob(
+                ownerId,
+                AiJobType.DOCUMENT_INDEXING,
+                Instant.now().minusSeconds(30),
+                Instant.now(),
+                0,
+                3
+        );
+
+        // The VLM job is newer.
+        UUID vlmJobId = insertJob(
+                ownerId,
+                AiJobType.IMAGE_ANALYSIS,
+                Instant.now().minusSeconds(10),
+                Instant.now(),
+                0,
+                3
+        );
+
+        // Act.
+        Optional<AiJob> result = transactionTemplate.execute(
+                transaction ->
+                        aiJobService.claimNextQueuedJob(
+                                AiJobType.IMAGE_ANALYSIS
+                        )
+        );
+
+        // Assert.
+        assertTrue(result.isPresent());
+
+        assertEquals(
+                vlmJobId,
+                result.orElseThrow().getId()
+        );
+
+        assertEquals(
+                AiJobType.IMAGE_ANALYSIS,
+                result.orElseThrow().getJobType()
+        );
+    }
+
+
+    // ============================================================
+    // TEST 5: FUTURE RETRY JOBS ARE NOT CLAIMED
+    // ============================================================
+
+    @Test
+    void shouldNotClaimJobBeforeItsAvailableAtTimestamp() {
+
+        // Arrange.
+        UUID ownerId = insertUser();
+
+        insertJob(
+                ownerId,
+                AiJobType.IMAGE_ANALYSIS,
+                Instant.now().minusSeconds(10),
+                Instant.now().plusSeconds(120),
+                1,
+                3
+        );
+
+        // Act.
+        Optional<AiJob> result = transactionTemplate.execute(
+                transaction ->
+                        aiJobService.claimNextQueuedJob(
+                                AiJobType.IMAGE_ANALYSIS
+                        )
+        );
+
+        // Assert.
+        assertTrue(result.isEmpty());
+    }
+
+
+    // ============================================================
+    // TEST 6: EXHAUSTED JOBS ARE NOT CLAIMED
+    // ============================================================
+
+    @Test
+    void shouldNotClaimJobThatExhaustedItsAttempts() {
+
+        // Arrange.
+        UUID ownerId = insertUser();
+
+        insertJob(
+                ownerId,
+                AiJobType.IMAGE_ANALYSIS,
+                Instant.now().minusSeconds(10),
+                Instant.now(),
+                3,
+                3
+        );
+
+        // Act.
+        Optional<AiJob> result = transactionTemplate.execute(
+                transaction ->
+                        aiJobService.claimNextQueuedJob(
+                                AiJobType.IMAGE_ANALYSIS
+                        )
+        );
+
+        // Assert.
+        assertTrue(result.isEmpty());
+    }
+
+
+    // ============================================================
+    // DATABASE FIXTURES
+    // ============================================================
+
+    /**
+     * Inserts a valid user.
+     *
+     * ai_jobs.owner_id references users(id), so every test
+     * must create an owner before inserting an AI job.
+     */
+    private UUID insertUser() {
+
+        UUID ownerId = UUID.randomUUID();
+
+        jdbcTemplate.update(
+                """
+                INSERT INTO users (
+                    id,
+                    email,
+                    password_hash,
+                    role,
+                    enabled
+                )
+                VALUES (?, ?, ?, 'USER', TRUE)
+                """,
+                ownerId,
+                "ai-test-" + UUID.randomUUID() + "@example.test",
+                "test-password-hash"
+        );
+
+        return ownerId;
+    }
+
+
+    /**
+     * Inserts an AI job with the requested scheduling state.
+     *
+     * All other columns use their database defaults.
+     */
+    private UUID insertJob(
+            UUID ownerId,
+            AiJobType jobType,
+            Instant createdAt,
+            Instant availableAt,
+            int attemptCount,
+            int maxAttempts
+    ) {
+
+        UUID jobId = UUID.randomUUID();
+
+        jdbcTemplate.update(
+                """
+                INSERT INTO ai_jobs (
+                    id,
+                    owner_id,
+                    job_type,
+                    status,
+                    input_object_id,
+                    request_payload,
+                    attempt_count,
+                    max_attempts,
+                    available_at,
+                    created_at,
+                    updated_at
+                )
+                VALUES (
+                    ?, ?, ?, 'QUEUED', ?, '{}',
+                    ?, ?, ?, ?, ?
+                )
+                """,
+
+                jobId,
+                ownerId,
+                jobType.name(),
+                UUID.randomUUID(),
+                attemptCount,
+                maxAttempts,
+                Timestamp.from(availableAt),
+                Timestamp.from(createdAt),
+                Timestamp.from(createdAt)
+        );
+
+        return jobId;
+    }
+}

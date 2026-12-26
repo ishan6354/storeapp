@@ -36,6 +36,10 @@ services:
       timeout: 3s
       retries: 5
 
+    networks:
+      - default
+      - rag-backend
+
   storage-node-1:
     build:
       context: ./storage-node
@@ -203,6 +207,8 @@ services:
       APP_ENV: development
 
       LOG_LEVEL: INFO
+
+      REDIS_URL: redis://redis:6379/0
 
     # Java coordinator runs on the host.
     # Do not expose the internal RAG API to other machines.
