@@ -152,8 +152,13 @@ services:
         target: /models/vlm/paligemma-3b-pt-224-fp16
         read_only: true
 
-    # Give the container access to the NVIDIA GPU.
-    gpus: all
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [ gpu ]
 
     networks:
       - default
@@ -177,6 +182,50 @@ services:
     networks:
       - rag-backend
 
+  # Internal Python RAG service.
+  rag:
+    build:
+      context: ./ai/retrieval-augmented-generation
+      dockerfile: Dockerfile
+
+    container_name: storeapp-rag
+    restart: unless-stopped
+
+    environment:
+      OPENAI_API_KEY: ${OPENAI_API_KEY:?OPENAI_API_KEY must be set}
+
+      STOREAPP_RAG_SHARED_TOKEN: ${STOREAPP_RAG_SHARED_TOKEN:?STOREAPP_RAG_SHARED_TOKEN must be set}
+
+      QDRANT_URL: http://qdrant:6333
+
+      QDRANT_COLLECTION_NAME: storeapp_knowledge
+
+      APP_ENV: development
+
+      LOG_LEVEL: INFO
+
+    # Java coordinator runs on the host.
+    # Do not expose the internal RAG API to other machines.
+    ports:
+      - "127.0.0.1:8001:8001"
+
+    depends_on:
+      qdrant:
+        condition: service_started
+
+    networks:
+      - rag-backend
+      - rag-egress
+
+    healthcheck:
+      test: >-
+        python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/ready', timeout=5)"
+      interval: 10s
+      timeout: 6s
+      retries: 10
+      start_period: 30s
+
+
 volumes:
   postgres_data:
   storage_node_1_data:
@@ -194,3 +243,6 @@ networks:
     name: storeapp-rag-backend
     driver: bridge
     internal: true
+  rag-egress:
+    name: storeapp-rag-egress
+    driver: bridge

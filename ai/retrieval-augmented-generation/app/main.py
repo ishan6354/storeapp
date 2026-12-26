@@ -1,167 +1,227 @@
-from contextlib import asynccontextmanager
 import logging
 
+from contextlib import asynccontextmanager
 from dotenv import load_dotenv
-from fastapi import FastAPI, Request, HTTPException
-from fastapi.responses import JSONResponse
-from slowapi import Limiter
-from slowapi.util import get_remote_address
-from slowapi.errors import RateLimitExceeded
+
+from fastapi import (
+    Depends,
+    FastAPI,
+    HTTPException,
+    Request,
+)
+
+from app.auth import require_internal_service
+
+from app.schemas import (
+    DeleteIndexVersionRequest,
+    DeleteIndexVersionResponse,
+)
 
 from config.config import get_settings
-from app.models import ChatRequest, ChatResponse
-from .cache import ResponseCache
-from .agent import ProductionAgent
 
+from services.embedding_service import EmbeddingService
+from services.vector_store import VectorStore, VectorStoreError
 
-logger = logging.getLogger("uvicorn")
-
-# These components are initialized once when the FastAPI application starts.
-agent: ProductionAgent = None
-cache: ResponseCache = None
 
 load_dotenv()
 
+logger = logging.getLogger(__name__)
+
+
+# ================================================================
+# APPLICATION LIFECYCLE
+# ================================================================
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """
-    Initialize the RAG application components during startup.
-
-    The agent and response cache are reused across requests instead of
-    constructing new instances for every question.
-    """
-    global cache, agent
 
     settings = get_settings()
 
-    logger.info(
-        "Starting the RAG API...",
-        extra={
-            "extra_data": {
-                "environment": settings.app_env,
-                "primary_model": settings.model,
-            }
-        },
-    )
+    embedding_service = None
+    vector_store = None
 
-    cache = ResponseCache()
-    agent = ProductionAgent()
+    app.state.ready = False
 
-    logger.info("RAG components initialized successfully.")
-
-    yield
-
-    logger.info("Shutting down the RAG API...")
-
-
-# Apply request rate limiting using the client's IP address.
-limiter = Limiter(key_func=get_remote_address)
-
-app = FastAPI(lifespan=lifespan)
-
-app.state.limiter = limiter
-
-
-@app.exception_handler(RateLimitExceeded)
-async def rate_limit_handler(request: Request, exc: RateLimitExceeded):
-    """Return HTTP 429 when a client exceeds the configured rate limit."""
-
-    return JSONResponse(
-        status_code=429,
-        content={
-            "error": "Rate limit exceeded",
-            "detail": "Too many requests. Please try again later.",
-            "limit_policy": exc.detail,
-        },
-    )
-
-
-@app.post("/chat", response_model=ChatResponse)
-@limiter.limit(get_settings().rate_limit)
-async def chat(request: Request, body: ChatRequest):
-    """
-    Process a RAG question.
-
-    Document ownership and user authorization are responsibilities of
-    the StoreApp coordinator, not this Python service.
-    """
-
-    message = body.message
-
-    # Retrieve the documents relevant to the question.
-    top_docs = agent.peek_retrieval(message)
-
-    # Document IDs are included in the cache key so that changes in
-    # retrieved context do not incorrectly reuse an old answer.
-    top_doc_ids = [document["id"] for document in top_docs]
-
-    # Return a cached response when the question and retrieved documents
-    # match an existing cache entry.
-    cached = cache.get_with_meta(
-        message,
-        top_doc_ids=top_doc_ids,
-    )
-
-    if cached:
-        logger.info(
-            "RAG cache hit",
-            extra={
-                "extra_data": {
-                    "thread_id": body.thread_id,
-                }
-            },
-        )
-
-        return ChatResponse(
-            response=cached.get("response"),
-            thread_id=body.thread_id,
-            cached=True,
-            sources=cached.get("sources", []),
-            metadata={
-                "cache_key": "hit",
-            },
-        )
-
-    # Generate an answer using the retrieved document context.
     try:
-        result = await agent.async_invoke_with_context(
-            message,
-            top_docs,
+
+        if not settings.storeapp_rag_shared_token:
+            raise RuntimeError(
+                "STOREAPP_RAG_SHARED_TOKEN is not configured."
+            )
+
+        # --------------------------------------------------------
+        # EMBEDDING SERVICE
+        # --------------------------------------------------------
+
+        embedding_service = EmbeddingService(
+            api_key=settings.openai_api_key,
+            model=settings.embedding_model,
+            dimensions=settings.embedding_dim,
+            batch_size=settings.embedding_batch_size,
+            max_batch_tokens=settings.embedding_batch_token_limit,
+            max_input_tokens=settings.embedding_max_input_tokens,
+            timeout_seconds=settings.embedding_timeout_seconds,
+            max_retries=settings.embedding_max_retries,
         )
 
-    except Exception as exception:
-        logger.error(
-            "RAG agent invocation failed.",
-            extra={
-                "extra_data": {
-                    "thread_id": body.thread_id,
-                    "error": str(exception),
-                }
-            },
+        # --------------------------------------------------------
+        # QDRANT
+        # --------------------------------------------------------
+
+        vector_store = VectorStore(
+            url=settings.qdrant_url,
+            collection_name=settings.qdrant_collection_name,
+            vector_size=settings.embedding_dim,
+            timeout=settings.qdrant_timeout_seconds,
+            upsert_batch_size=settings.qdrant_upsert_batch_size,
+        )
+
+        # --------------------------------------------------------
+        # APPLICATION STATE
+        # --------------------------------------------------------
+
+        app.state.settings = settings
+        app.state.embedding_service = embedding_service
+        app.state.vector_store = vector_store
+
+        app.state.ready = True
+
+        logger.info(
+            "StoreApp RAG service initialized successfully."
+        )
+
+        yield
+
+    finally:
+
+        app.state.ready = False
+
+        if vector_store is not None:
+            vector_store.close()
+
+        if embedding_service is not None:
+
+            embedding_client = getattr(
+                embedding_service,
+                "client",
+                None,
+            )
+
+            close_client = getattr(
+                embedding_client,
+                "close",
+                None,
+            )
+
+            if callable(close_client):
+                close_client()
+
+        logger.info("StoreApp RAG service shut down.")
+
+
+# ================================================================
+# FASTAPI APPLICATION
+# ================================================================
+
+app = FastAPI(
+    title="StoreApp RAG Service",
+    description="Internal document indexing and retrieval service.",
+    version="1.0.0",
+    lifespan=lifespan,
+)
+
+
+# ================================================================
+# LIVENESS
+# ================================================================
+
+@app.get("/health")
+async def health():
+
+    return {
+        "status": "UP",
+        "service": "storeapp-rag",
+    }
+
+
+# ================================================================
+# READINESS
+# ================================================================
+
+@app.get("/ready")
+async def readiness(request: Request):
+
+    if not getattr(request.app.state, "ready", False):
+
+        raise HTTPException(
+            status_code=503,
+            detail="RAG service is not ready.",
+        )
+
+    vector_store = request.app.state.vector_store
+
+    if not vector_store.health_check():
+
+        raise HTTPException(
+            status_code=503,
+            detail="Qdrant is not available.",
+        )
+
+    return {
+        "status": "READY",
+        "service": "storeapp-rag",
+        "dependencies": {
+            "qdrant": "UP",
+            "embedding_client": "INITIALIZED",
+            "internal_authentication": "CONFIGURED",
+        },
+    }
+
+
+# ================================================================
+# VERSION-SPECIFIC QDRANT DELETION
+# ================================================================
+
+@app.post(
+    "/api/v1/rag/documents/delete",
+    response_model=DeleteIndexVersionResponse,
+)
+async def delete_index_version(
+        body: DeleteIndexVersionRequest,
+        request: Request,
+        _: None = Depends(require_internal_service),
+):
+    """
+    Delete exactly one indexing version.
+
+    The Java coordinator calls this endpoint after PostgreSQL
+    marks the corresponding version FAILED or SUPERSEDED.
+    """
+
+    vector_store = request.app.state.vector_store
+
+    try:
+
+        deleted_points = vector_store.delete_index_version(
+            owner_id=str(body.owner_id),
+            object_id=str(body.object_id),
+            index_version_id=str(body.index_version_id),
+            source_type=body.source_type,
+        )
+
+    except VectorStoreError:
+
+        logger.exception(
+            "Unable to delete Qdrant indexing version."
         )
 
         raise HTTPException(
-            status_code=500,
-            detail="An error occurred while processing your request.",
+            status_code=503,
+            detail="Qdrant cleanup is temporarily unavailable.",
         )
 
-    response_text = result["response"]
-
-    # Store the generated response for subsequent matching questions.
-    cache.set(
-        message,
-        response_text,
-        top_doc_ids=top_doc_ids,
-        sources=result.get("sources"),
-    )
-
-    return ChatResponse(
-        response=response_text,
-        thread_id=body.thread_id,
-        cached=False,
-        sources=result.get("sources", []),
-        metadata={
-            "retrieval_count": len(top_doc_ids),
-        },
+    return DeleteIndexVersionResponse(
+        index_version_id=body.index_version_id,
+        deleted_points=deleted_points,
+        status="COMPLETED",
     )

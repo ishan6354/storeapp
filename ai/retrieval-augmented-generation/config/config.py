@@ -88,6 +88,14 @@ class Settings(BaseSettings):
         case_sensitive=False,
     )
 
+    # ============================================================
+    # INTERNAL STOREAPP AUTHENTICATION
+    # ============================================================
+
+    # Shared secret used by the Java coordinator to authenticate
+    # requests to the internal Python RAG API.
+    storeapp_rag_shared_token: str | None = None
+
     @property
     def is_production(self) -> bool:
         return self.app_env.lower() == "production"

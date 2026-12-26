@@ -20,6 +20,23 @@ server:
 
 storeapp:
 
+  rag:
+    base-url: ${STOREAPP_RAG_BASE_URL:http://localhost:8001}
+    shared-token: ${STOREAPP_RAG_SHARED_TOKEN:}
+
+    cleanup:
+      # Keep disabled until the Python API is reachable.
+      enabled: false
+
+      interval-ms: 10000
+      batch-size: 20
+
+      # Must exceed the Python API's HTTP read timeout.
+      lease-seconds: 120
+
+      retry-base-seconds: 10
+      retry-max-seconds: 3600
+
   ai:
 
     jobs:
