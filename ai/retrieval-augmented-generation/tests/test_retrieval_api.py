@@ -142,6 +142,55 @@ class RetrievalApiTests(unittest.TestCase):
             source_type="document",
         )
 
+    def test_retrieval_endpoint_accepts_more_than_500_published_versions(self):
+
+        body = self.request_body()
+
+        body["published_versions"] = [
+            {
+                "index_version_id": str(uuid4()),
+                "attempt_number": 1,
+            }
+            for _ in range(501)
+        ]
+
+        response = self.client.post(
+            "/api/v1/rag/retrieve",
+            json=body,
+            headers=self.request_headers(),
+        )
+
+        self.assertEqual(response.status_code, 200)
+
+        self.assertEqual(
+            len(
+                self.retrieval_service.retrieve.call_args.kwargs[
+                    "published_versions"
+                ]
+            ),
+            501,
+        )
+
+    def test_retrieval_endpoint_rejects_more_than_10000_published_versions(self):
+
+        body = self.request_body()
+
+        body["published_versions"] = [
+            {
+                "index_version_id": str(uuid4()),
+                "attempt_number": 1,
+            }
+            for _ in range(10001)
+        ]
+
+        response = self.client.post(
+            "/api/v1/rag/retrieve",
+            json=body,
+            headers=self.request_headers(),
+        )
+
+        self.assertEqual(response.status_code, 422)
+        self.retrieval_service.retrieve.assert_not_called()
     def test_retrieval_endpoint_returns_cache_hit(self):
 
         self.retrieval_service.retrieve.return_value = (

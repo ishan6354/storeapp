@@ -483,6 +483,83 @@ class VectorStoreTests(unittest.TestCase):
             },
         )
 
+    def test_search_batches_more_than_500_versions_and_globally_ranks_results(self):
+
+        version_ids = [
+            str(uuid4())
+            for _ in range(501)
+        ]
+
+        documents = [
+            (
+                version_ids[0],
+                "First batch medium match.",
+                [0.8, 0.6, 0.0],
+            ),
+            (
+                version_ids[1],
+                "First batch lower match.",
+                [0.6, 0.8, 0.0],
+            ),
+            (
+                version_ids[500],
+                "Second batch highest match.",
+                [1.0, 0.0, 0.0],
+            ),
+        ]
+
+        for version_id, content, embedding in documents:
+
+            self.index_document(
+                self.owner_id,
+                self.object_id,
+                self.checksum,
+                [
+                    (
+                        self.create_chunk(0, content),
+                        embedding,
+                    )
+                ],
+                index_version_id=version_id,
+            )
+
+        published_versions = [
+            {
+                "index_version_id": version_id,
+                "attempt_number": 1,
+            }
+            for version_id in version_ids
+        ]
+
+        with patch.object(
+            self.client,
+            "query_points",
+            wraps=self.client.query_points,
+        ) as query_points:
+
+            results = self.store.search(
+                query_vector=[1.0, 0.0, 0.0],
+                owner_id=self.owner_id,
+                published_versions=published_versions,
+                limit=2,
+            )
+
+        # 501 versions must be split into two Qdrant queries.
+        self.assertEqual(query_points.call_count, 2)
+
+        # Results from separate batches must be globally ranked.
+        self.assertEqual(
+            [result["text"] for result in results],
+            [
+                "Second batch highest match.",
+                "First batch medium match.",
+            ],
+        )
+
+        self.assertGreaterEqual(
+            results[0]["score"],
+            results[1]["score"],
+        )
     # DOCUMENT DELETION
     # ============================================================
 

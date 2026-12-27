@@ -62,9 +62,10 @@ class RetrievalRequest(BaseModel):
     owner_id: UUID
 
     # Exact version/attempt pairs from published PostgreSQL manifests.
+    # Allow larger collections while keeping requests bounded.
     published_versions: list[PublishedIndexVersion] = Field(
         default_factory=list,
-        max_length=500,
+        max_length=10_000,
     )
 
     object_ids: list[UUID] | None = Field(

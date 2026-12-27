@@ -14,6 +14,9 @@ from utils.chunking import DocumentChunk
 logger = logging.getLogger(__name__)
 
 
+PUBLISHED_VERSION_QUERY_BATCH_SIZE = 500
+
+
 class VectorStoreError(RuntimeError):
     """Raised when an operation against Qdrant fails."""
 
@@ -512,77 +515,100 @@ class VectorStore:
                 )
             )
 
-        # Each nested filter represents one exact version/attempt pair.
-        published_pair_filters = [
-            models.Filter(
-                must=[
-                    models.FieldCondition(
-                        key="index_version_id",
-                        match=models.MatchValue(
-                            value=published_version["index_version_id"]
-                        ),
-                    ),
-                    models.FieldCondition(
-                        key="attempt_number",
-                        match=models.MatchValue(
-                            value=published_version["attempt_number"]
-                        ),
-                    ),
-                ]
-            )
-            for published_version in normalized_versions
-        ]
-
-        query_filter = models.Filter(
-            must=conditions,
-            should=published_pair_filters,
-        )
+        # Query published versions in bounded batches.
+        # This prevents excessively large Qdrant filters.
 
         try:
 
-            response = self.client.query_points(
-                collection_name=self.collection_name,
-                query=query_vector,
-                query_filter=query_filter,
-                limit=limit,
-                with_payload=True,
-                with_vectors=False,
-            )
-
             results = []
 
-            for point in response.points:
+            for batch_start in range(
+                    0,
+                    len(normalized_versions),
+                    PUBLISHED_VERSION_QUERY_BATCH_SIZE,
+            ):
 
-                payload = point.payload or {}
+                batch_end = (
+                    batch_start + PUBLISHED_VERSION_QUERY_BATCH_SIZE
+                )
 
-                results.append({
-                    "id": str(point.id),
-                    "score": float(point.score),
-                    "owner_id": payload.get("owner_id"),
-                    "object_id": payload.get("object_id"),
-                    "index_version_id": payload.get("index_version_id"),
-                    "attempt_number": payload.get("attempt_number"),
-                    "document_checksum": payload.get(
-                        "document_checksum"
-                    ),
-                    "source_type": payload.get("source_type"),
-                    "filename": payload.get("filename"),
-                    "chunk_index": payload.get("chunk_index"),
-                    "text": payload.get("text", ""),
-                    "source_locations": payload.get(
-                        "source_locations",
-                        [],
-                    ),
-                })
+                version_batch = normalized_versions[
+                    batch_start:batch_end
+                ]
 
-            return results
+                # Each nested filter represents one exact version/attempt pair.
+                published_pair_filters = [
+                    models.Filter(
+                        must=[
+                            models.FieldCondition(
+                                key="index_version_id",
+                                match=models.MatchValue(
+                                    value=published_version["index_version_id"]
+                                ),
+                            ),
+                            models.FieldCondition(
+                                key="attempt_number",
+                                match=models.MatchValue(
+                                    value=published_version["attempt_number"]
+                                ),
+                            ),
+                        ]
+                    )
+                    for published_version in version_batch
+                ]
+
+                query_filter = models.Filter(
+                    must=conditions,
+                    should=published_pair_filters,
+                )
+
+                response = self.client.query_points(
+                    collection_name=self.collection_name,
+                    query=query_vector,
+                    query_filter=query_filter,
+                    limit=limit,
+                    with_payload=True,
+                    with_vectors=False,
+                )
+
+                for point in response.points:
+
+                    payload = point.payload or {}
+
+                    results.append({
+                        "id": str(point.id),
+                        "score": float(point.score),
+                        "owner_id": payload.get("owner_id"),
+                        "object_id": payload.get("object_id"),
+                        "index_version_id": payload.get("index_version_id"),
+                        "attempt_number": payload.get("attempt_number"),
+                        "document_checksum": payload.get(
+                            "document_checksum"
+                        ),
+                        "source_type": payload.get("source_type"),
+                        "filename": payload.get("filename"),
+                        "chunk_index": payload.get("chunk_index"),
+                        "text": payload.get("text", ""),
+                        "source_locations": payload.get(
+                            "source_locations",
+                            [],
+                        ),
+                    })
+
+            # Qdrant uses COSINE distance: higher scores rank first.
+            # Merge all batches before applying the final top-k limit.
+            results.sort(
+                key=lambda result: result["score"],
+                reverse=True,
+            )
+
+            return results[:limit]
 
         except Exception as exception:
 
             raise VectorStoreError(
                 "Qdrant retrieval failed."
             ) from exception
-
     # ============================================================
     # DOCUMENT STATISTICS
     # ============================================================
