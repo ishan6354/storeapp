@@ -579,4 +579,325 @@ class RagClientTest {
         server.verify();
     }
 
+    @Test
+    void shouldGenerateAndValidateDocumentGroundedAnswer() {
+
+        server.expect(
+                        once(),
+                        requestTo(BASE_URL + "/api/v1/rag/answer")
+                )
+                .andExpect(method(HttpMethod.POST))
+                .andExpect(header(
+                        "Authorization",
+                        "Bearer " + TOKEN
+                ))
+                .andExpect(content().contentTypeCompatibleWith(
+                        MediaType.APPLICATION_JSON
+                ))
+                .andExpect(content().json(
+                        """
+                        {
+                            "query": "What is the retention period?",
+                            "owner_id": "11111111-1111-1111-1111-111111111111",
+                            "published_versions": [
+                                {
+                                    "index_version_id": "33333333-3333-3333-3333-333333333333",
+                                    "attempt_number": 2
+                                }
+                            ],
+                            "object_ids": [
+                                "22222222-2222-2222-2222-222222222222"
+                            ],
+                            "top_k": 5,
+                            "source_type": "document"
+                        }
+                        """
+                ))
+                .andRespond(withSuccess(
+                        """
+                        {
+                            "answer": "The retention period is seven years [S1].",
+                            "has_sufficient_evidence": true,
+                            "sources": [
+                                {
+                                    "source_id": "S1",
+                                    "object_id": "22222222-2222-2222-2222-222222222222",
+                                    "index_version_id": "33333333-3333-3333-3333-333333333333",
+                                    "attempt_number": 2,
+                                    "filename": "retention-policy.pdf",
+                                    "chunk_index": 3,
+                                    "excerpt": "Records must be retained for seven years.",
+                                    "source_locations": []
+                                }
+                            ],
+                            "retrieval_cache_hit": false
+                        }
+                        """,
+                        MediaType.APPLICATION_JSON
+                ));
+
+        RagAnswerResponse response = ragClient.answer(
+                OWNER_ID,
+                "What is the retention period?",
+                List.of(new RagPublishedVersion(VERSION_ID, 2)),
+                List.of(OBJECT_ID),
+                5,
+                "document"
+        );
+
+        assertEquals(
+                "The retention period is seven years [S1].",
+                response.answer()
+        );
+
+        assertTrue(response.hasSufficientEvidence());
+        assertFalse(response.retrievalCacheHit());
+
+        assertEquals(1, response.sources().size());
+
+        RagAnswerSource source = response.sources().get(0);
+
+        assertEquals("S1", source.sourceId());
+        assertEquals(OBJECT_ID, source.objectId());
+        assertEquals(VERSION_ID, source.indexVersionId());
+        assertEquals(2, source.attemptNumber());
+        assertEquals("retention-policy.pdf", source.filename());
+        assertEquals(3, source.chunkIndex());
+
+        server.verify();
+    }
+
+
+    @Test
+    void shouldAcceptInsufficientEvidenceWithoutSources() {
+
+        server.expect(
+                        once(),
+                        requestTo(BASE_URL + "/api/v1/rag/answer")
+                )
+                .andRespond(withSuccess(
+                        """
+                        {
+                            "answer": "I could not find sufficient evidence in your indexed documents.",
+                            "has_sufficient_evidence": false,
+                            "sources": [],
+                            "retrieval_cache_hit": false
+                        }
+                        """,
+                        MediaType.APPLICATION_JSON
+                ));
+
+        RagAnswerResponse response = ragClient.answer(
+                OWNER_ID,
+                "What is the policy?",
+                List.of(),
+                null,
+                5,
+                null
+        );
+
+        assertFalse(response.hasSufficientEvidence());
+        assertTrue(response.sources().isEmpty());
+
+        server.verify();
+    }
+
+
+    @Test
+    void shouldRejectAnswerSourceFromDifferentPublishedAttempt() {
+
+        server.expect(
+                        once(),
+                        requestTo(BASE_URL + "/api/v1/rag/answer")
+                )
+                .andRespond(withSuccess(
+                        """
+                        {
+                            "answer": "The policy states seven years [S1].",
+                            "has_sufficient_evidence": true,
+                            "sources": [
+                                {
+                                    "source_id": "S1",
+                                    "object_id": "22222222-2222-2222-2222-222222222222",
+                                    "index_version_id": "33333333-3333-3333-3333-333333333333",
+                                    "attempt_number": 1,
+                                    "filename": "policy.pdf",
+                                    "chunk_index": 0,
+                                    "excerpt": "Seven years.",
+                                    "source_locations": []
+                                }
+                            ],
+                            "retrieval_cache_hit": false
+                        }
+                        """,
+                        MediaType.APPLICATION_JSON
+                ));
+
+        assertThrows(
+                IllegalStateException.class,
+                () -> ragClient.answer(
+                        OWNER_ID,
+                        "What is the policy?",
+                        List.of(new RagPublishedVersion(VERSION_ID, 2)),
+                        List.of(OBJECT_ID),
+                        5,
+                        "document"
+                )
+        );
+
+        server.verify();
+    }
+
+
+    @Test
+    void shouldRejectAnswerSourceFromUnrequestedObject() {
+
+        UUID anotherObject = UUID.fromString(
+                "55555555-5555-5555-5555-555555555555"
+        );
+
+        server.expect(
+                        once(),
+                        requestTo(BASE_URL + "/api/v1/rag/answer")
+                )
+                .andRespond(withSuccess(
+                        """
+                        {
+                            "answer": "The policy states seven years [S1].",
+                            "has_sufficient_evidence": true,
+                            "sources": [
+                                {
+                                    "source_id": "S1",
+                                    "object_id": "55555555-5555-5555-5555-555555555555",
+                                    "index_version_id": "33333333-3333-3333-3333-333333333333",
+                                    "attempt_number": 2,
+                                    "filename": "policy.pdf",
+                                    "chunk_index": 0,
+                                    "excerpt": "Seven years.",
+                                    "source_locations": []
+                                }
+                            ],
+                            "retrieval_cache_hit": false
+                        }
+                        """,
+                        MediaType.APPLICATION_JSON
+                ));
+
+        assertThrows(
+                IllegalStateException.class,
+                () -> ragClient.answer(
+                        OWNER_ID,
+                        "What is the policy?",
+                        List.of(new RagPublishedVersion(VERSION_ID, 2)),
+                        List.of(OBJECT_ID),
+                        5,
+                        "document"
+                )
+        );
+
+        server.verify();
+    }
+
+
+    @Test
+    void shouldRejectCitationWithoutReturnedSource() {
+
+        server.expect(
+                        once(),
+                        requestTo(BASE_URL + "/api/v1/rag/answer")
+                )
+                .andRespond(withSuccess(
+                        """
+                        {
+                            "answer": "The retention period is seven years [S2].",
+                            "has_sufficient_evidence": true,
+                            "sources": [
+                                {
+                                    "source_id": "S1",
+                                    "object_id": "22222222-2222-2222-2222-222222222222",
+                                    "index_version_id": "33333333-3333-3333-3333-333333333333",
+                                    "attempt_number": 2,
+                                    "filename": "policy.pdf",
+                                    "chunk_index": 0,
+                                    "excerpt": "Seven years.",
+                                    "source_locations": []
+                                }
+                            ],
+                            "retrieval_cache_hit": false
+                        }
+                        """,
+                        MediaType.APPLICATION_JSON
+                ));
+
+        assertThrows(
+                IllegalStateException.class,
+                () -> ragClient.answer(
+                        OWNER_ID,
+                        "What is the retention period?",
+                        List.of(new RagPublishedVersion(VERSION_ID, 2)),
+                        List.of(OBJECT_ID),
+                        5,
+                        "document"
+                )
+        );
+
+        server.verify();
+    }
+
+
+    @Test
+    void shouldRejectDuplicateAnswerSourceIdentifiers() {
+
+        server.expect(
+                        once(),
+                        requestTo(BASE_URL + "/api/v1/rag/answer")
+                )
+                .andRespond(withSuccess(
+                        """
+                        {
+                            "answer": "The policy states seven years [S1].",
+                            "has_sufficient_evidence": true,
+                            "sources": [
+                                {
+                                    "source_id": "S1",
+                                    "object_id": "22222222-2222-2222-2222-222222222222",
+                                    "index_version_id": "33333333-3333-3333-3333-333333333333",
+                                    "attempt_number": 2,
+                                    "filename": "policy.pdf",
+                                    "chunk_index": 0,
+                                    "excerpt": "First excerpt.",
+                                    "source_locations": []
+                                },
+                                {
+                                    "source_id": "S1",
+                                    "object_id": "22222222-2222-2222-2222-222222222222",
+                                    "index_version_id": "33333333-3333-3333-3333-333333333333",
+                                    "attempt_number": 2,
+                                    "filename": "policy.pdf",
+                                    "chunk_index": 1,
+                                    "excerpt": "Second excerpt.",
+                                    "source_locations": []
+                                }
+                            ],
+                            "retrieval_cache_hit": false
+                        }
+                        """,
+                        MediaType.APPLICATION_JSON
+                ));
+
+        assertThrows(
+                IllegalStateException.class,
+                () -> ragClient.answer(
+                        OWNER_ID,
+                        "What is the policy?",
+                        List.of(new RagPublishedVersion(VERSION_ID, 2)),
+                        List.of(OBJECT_ID),
+                        5,
+                        "document"
+                )
+        );
+
+        server.verify();
+    }
+
 }

@@ -26,6 +26,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * HTTP client for communication between StoreApp and Python RAG.
@@ -37,6 +39,7 @@ public class RagClient {
 
     private final RestClient restClient;
     private final RestClient indexingRestClient;
+    private final RestClient answerRestClient;
     private final String sharedToken;
 
     @Autowired
@@ -50,7 +53,10 @@ public class RagClient {
             String sharedToken,
 
             @Value("${storeapp.rag.indexing-read-timeout-seconds:600}")
-            long indexingReadTimeoutSeconds
+            long indexingReadTimeoutSeconds,
+
+            @Value("${storeapp.rag.answer-read-timeout-seconds:180}")
+            long answerReadTimeoutSeconds
     ) {
 
         if (indexingReadTimeoutSeconds <= 0) {
@@ -59,9 +65,15 @@ public class RagClient {
             );
         }
 
+        if (answerReadTimeoutSeconds <= 0) {
+            throw new IllegalArgumentException(
+                    "RAG answer read timeout must be positive."
+            );
+        }
+
         this.sharedToken = sharedToken;
 
-        // Keep retrieval and deletion requests on their existing timeout.
+        // Normal retrieval and deletion client.
         SimpleClientHttpRequestFactory requestFactory =
                 new SimpleClientHttpRequestFactory();
 
@@ -73,7 +85,7 @@ public class RagClient {
                 .requestFactory(requestFactory)
                 .build();
 
-        // Document indexing can take considerably longer than retrieval.
+        // Document indexing client.
         SimpleClientHttpRequestFactory indexingRequestFactory =
                 new SimpleClientHttpRequestFactory();
 
@@ -87,10 +99,43 @@ public class RagClient {
                 .baseUrl(baseUrl)
                 .requestFactory(indexingRequestFactory)
                 .build();
+
+        // LLM answer-generation client.
+        SimpleClientHttpRequestFactory answerRequestFactory =
+                new SimpleClientHttpRequestFactory();
+
+        answerRequestFactory.setConnectTimeout(Duration.ofSeconds(5));
+
+        answerRequestFactory.setReadTimeout(
+                Duration.ofSeconds(answerReadTimeoutSeconds)
+        );
+
+        this.answerRestClient = builder.clone()
+                .baseUrl(baseUrl)
+                .requestFactory(answerRequestFactory)
+                .build();
     }
 
     /**
-     * Compatibility constructor for direct client construction in tests.
+     * Compatibility constructor for existing tests and callers.
+     */
+    public RagClient(
+            RestClient.Builder builder,
+            String baseUrl,
+            String sharedToken,
+            long indexingReadTimeoutSeconds
+    ) {
+        this(
+                builder,
+                baseUrl,
+                sharedToken,
+                indexingReadTimeoutSeconds,
+                180L
+        );
+    }
+
+    /**
+     * Compatibility constructor with default timeouts.
      */
     public RagClient(
             RestClient.Builder builder,
@@ -101,7 +146,8 @@ public class RagClient {
                 builder,
                 baseUrl,
                 sharedToken,
-                600L
+                600L,
+                180L
         );
     }
 
@@ -114,6 +160,7 @@ public class RagClient {
     ) {
         this.restClient = restClient;
         this.indexingRestClient = restClient;
+        this.answerRestClient = restClient;
         this.sharedToken = sharedToken;
     }
 
@@ -679,6 +726,128 @@ public class RagClient {
         }
     }
 
+
+
+    /**
+     * Generates a document-grounded answer using Python RAG.
+     *
+     * Only PostgreSQL-authorized published versions are supplied.
+     * Returned citations are checked against those exact versions
+     * and the requested object selection.
+     */
+    public RagAnswerResponse answer(
+            UUID ownerId,
+            String query,
+            List<RagPublishedVersion> publishedVersions,
+            List<UUID> objectIds,
+            int topK,
+            String sourceType
+    ) {
+
+        if (!isConfigured()) {
+            throw new IllegalStateException(
+                    "STOREAPP_RAG_SHARED_TOKEN is not configured."
+            );
+        }
+
+        Objects.requireNonNull(ownerId, "Owner ID is required.");
+        Objects.requireNonNull(
+                publishedVersions,
+                "Published versions are required."
+        );
+
+        if (query == null || query.isBlank()) {
+            throw new IllegalArgumentException(
+                    "Question cannot be empty."
+            );
+        }
+
+        if (topK < 1 || topK > 100) {
+            throw new IllegalArgumentException(
+                    "topK must be between 1 and 100."
+            );
+        }
+
+        if (objectIds != null && objectIds.stream().anyMatch(Objects::isNull)) {
+            throw new IllegalArgumentException(
+                    "Object IDs cannot contain null values."
+            );
+        }
+
+        if (sourceType != null
+                && !sourceType.equals("document")
+                && !sourceType.equals("image")) {
+
+            throw new IllegalArgumentException(
+                    "Invalid answer source type."
+            );
+        }
+
+        List<RagPublishedVersion> versions =
+                normalizePublishedVersions(publishedVersions);
+
+        List<UUID> objects = objectIds == null
+                ? null
+                : List.copyOf(new LinkedHashSet<>(objectIds));
+
+        Map<String, Object> requestBody = new LinkedHashMap<>();
+
+        requestBody.put("query", query.trim());
+        requestBody.put("owner_id", ownerId.toString());
+
+        requestBody.put(
+                "published_versions",
+                versions.stream()
+                        .map(version -> Map.<String, Object>of(
+                                "index_version_id",
+                                version.indexVersionId().toString(),
+                                "attempt_number",
+                                version.attemptNumber()
+                        ))
+                        .toList()
+        );
+
+        requestBody.put(
+                "object_ids",
+                objects == null
+                        ? null
+                        : objects.stream()
+                        .map(UUID::toString)
+                        .toList()
+        );
+
+        requestBody.put("top_k", topK);
+        requestBody.put("source_type", sourceType);
+
+        try {
+
+            JsonNode response = answerRestClient.post()
+                    .uri("/api/v1/rag/answer")
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .header(
+                            "Authorization",
+                            "Bearer " + sharedToken
+                    )
+                    .body(requestBody)
+                    .retrieve()
+                    .body(JsonNode.class);
+
+            return parseAnswerResponse(
+                    response,
+                    versions,
+                    objects,
+                    topK
+            );
+
+        } catch (RestClientException exception) {
+
+            throw new IllegalStateException(
+                    "Unable to generate a document-grounded answer from Python RAG.",
+                    exception
+            );
+        }
+    }
+
     private List<RagPublishedVersion> normalizePublishedVersions(
             List<RagPublishedVersion> publishedVersions
     ) {
@@ -862,6 +1031,170 @@ public class RagClient {
         );
     }
 
+    /**
+     * Validates the answer and every returned source.
+     *
+     * A source must belong to an authorized published version
+     * and, when supplied, one of the requested objects.
+     */
+    private RagAnswerResponse parseAnswerResponse(
+            JsonNode response,
+            List<RagPublishedVersion> expectedVersions,
+            List<UUID> expectedObjects,
+            int topK
+    ) {
+
+        if (response == null
+                || !response.path("answer").isTextual()
+                || !response.path("has_sufficient_evidence").isBoolean()
+                || !response.path("sources").isArray()
+                || !response.path("retrieval_cache_hit").isBoolean()) {
+
+            throw invalidAnswerResponse(
+                    "Missing or invalid answer response fields."
+            );
+        }
+
+        String answer = response.path("answer").asText();
+
+        if (answer.isBlank()) {
+            throw invalidAnswerResponse(
+                    "Answer cannot be empty."
+            );
+        }
+
+        boolean sufficientEvidence =
+                response.path("has_sufficient_evidence").asBoolean();
+
+        JsonNode sourceNodes = response.path("sources");
+
+        if (sourceNodes.size() > topK) {
+            throw invalidAnswerResponse(
+                    "Python RAG returned more sources than requested."
+            );
+        }
+
+        Set<RagPublishedVersion> allowedVersions =
+                Set.copyOf(expectedVersions);
+
+        Set<UUID> allowedObjects = expectedObjects == null
+                ? null
+                : Set.copyOf(expectedObjects);
+
+        List<RagAnswerSource> sources = new ArrayList<>();
+
+        Set<String> sourceIds = new LinkedHashSet<>();
+
+        for (JsonNode source : sourceNodes) {
+
+            String sourceId = answerRequiredText(source, "source_id");
+
+            // Python currently assigns identifiers such as S1, S2, S3.
+            if (!sourceId.matches("S[1-9][0-9]*")) {
+                throw invalidAnswerResponse(
+                        "A source has an invalid source identifier."
+                );
+            }
+
+            if (!sourceIds.add(sourceId)) {
+                throw invalidAnswerResponse(
+                        "Python RAG returned a duplicate source identifier."
+                );
+            }
+
+            UUID objectId = answerRequiredUuid(source, "object_id");
+
+            UUID versionId = answerRequiredUuid(
+                    source,
+                    "index_version_id"
+            );
+
+            int attemptNumber = answerRequiredPositiveInteger(
+                    source,
+                    "attempt_number"
+            );
+
+            RagPublishedVersion returnedVersion =
+                    new RagPublishedVersion(versionId, attemptNumber);
+
+            if (!allowedVersions.contains(returnedVersion)) {
+                throw invalidAnswerResponse(
+                        "A source belongs to an unpublished or unrequested "
+                                + "version/attempt pair."
+                );
+            }
+
+            if (allowedObjects != null
+                    && !allowedObjects.contains(objectId)) {
+
+                throw invalidAnswerResponse(
+                        "A source belongs to an unrequested object."
+                );
+            }
+
+            String filename = answerRequiredText(source, "filename");
+
+            String excerpt = answerRequiredText(source, "excerpt");
+
+            Integer chunkIndex = answerOptionalInteger(
+                    source,
+                    "chunk_index"
+            );
+
+            if (chunkIndex != null && chunkIndex < 0) {
+                throw invalidAnswerResponse(
+                        "A source has a negative chunk index."
+                );
+            }
+
+            List<JsonNode> locations =
+                    parseAnswerSourceLocations(source);
+
+            sources.add(
+                    new RagAnswerSource(
+                            sourceId,
+                            objectId,
+                            versionId,
+                            attemptNumber,
+                            filename,
+                            chunkIndex,
+                            excerpt,
+                            locations
+                    )
+            );
+        }
+
+        // Check that every inline citation references a returned source.
+        Pattern citationPattern = Pattern.compile("\\[(S[1-9][0-9]*)\\]");
+
+        Matcher matcher = citationPattern.matcher(answer);
+
+        Set<String> citedIds = new LinkedHashSet<>();
+
+        while (matcher.find()) {
+            citedIds.add(matcher.group(1));
+        }
+
+        if (!sourceIds.containsAll(citedIds)) {
+            throw invalidAnswerResponse(
+                    "The answer references a source that was not returned."
+            );
+        }
+
+        if (sufficientEvidence && citedIds.isEmpty()) {
+            throw invalidAnswerResponse(
+                    "An answer claiming sufficient evidence must contain citations."
+            );
+        }
+
+        return new RagAnswerResponse(
+                answer,
+                sufficientEvidence,
+                sources,
+                response.path("retrieval_cache_hit").asBoolean()
+        );
+    }
+
     private List<JsonNode> parseSourceLocations(JsonNode result) {
 
         JsonNode locations = result.path("source_locations");
@@ -974,6 +1307,107 @@ public class RagClient {
         }
 
         return value.asInt();
+    }
+
+    private String answerRequiredText(
+            JsonNode node,
+            String field
+    ) {
+
+        JsonNode value = node.path(field);
+
+        if (!value.isTextual()) {
+            throw invalidAnswerResponse(
+                    "Missing or invalid field " + field + "."
+            );
+        }
+
+        return value.asText();
+    }
+
+    private UUID answerRequiredUuid(
+            JsonNode node,
+            String field
+    ) {
+
+        String value = answerRequiredText(node, field);
+
+        try {
+            return UUID.fromString(value);
+        } catch (IllegalArgumentException exception) {
+            throw invalidAnswerResponse(
+                    "Invalid UUID in field " + field + "."
+            );
+        }
+    }
+
+    private int answerRequiredPositiveInteger(
+            JsonNode node,
+            String field
+    ) {
+
+        JsonNode value = node.path(field);
+
+        if (!value.isIntegralNumber()
+                || !value.canConvertToInt()
+                || value.asInt() < 1) {
+
+            throw invalidAnswerResponse(
+                    "Invalid positive integer field " + field + "."
+            );
+        }
+
+        return value.asInt();
+    }
+
+    private Integer answerOptionalInteger(
+            JsonNode node,
+            String field
+    ) {
+
+        JsonNode value = node.path(field);
+
+        if (value.isMissingNode() || value.isNull()) {
+            return null;
+        }
+
+        if (!value.isIntegralNumber() || !value.canConvertToInt()) {
+            throw invalidAnswerResponse(
+                    "Invalid integer field " + field + "."
+            );
+        }
+
+        return value.asInt();
+    }
+
+    private List<JsonNode> parseAnswerSourceLocations(JsonNode source) {
+
+        JsonNode locations = source.path("source_locations");
+
+        if (locations.isMissingNode() || locations.isNull()) {
+            return List.of();
+        }
+
+        if (!locations.isArray()) {
+            throw invalidAnswerResponse(
+                    "Invalid source_locations."
+            );
+        }
+
+        List<JsonNode> parsed = new ArrayList<>();
+
+        for (JsonNode location : locations) {
+            parsed.add(location.deepCopy());
+        }
+
+        return List.copyOf(parsed);
+    }
+
+    private IllegalStateException invalidAnswerResponse(String message) {
+
+        return new IllegalStateException(
+                "Python RAG returned an invalid answer response: " + message
+        );
     }
 
     private IllegalStateException invalidRetrievalResponse(

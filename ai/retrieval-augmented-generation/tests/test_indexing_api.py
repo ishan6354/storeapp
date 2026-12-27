@@ -11,7 +11,7 @@ from uuid import uuid4
 from fastapi.testclient import TestClient
 
 from app.auth import require_internal_service
-from app.main import app
+from app.main import MAX_INDEXING_UPLOAD_BYTES, app
 from config.config import get_settings
 
 from parsers.base import DocumentParseError
@@ -283,7 +283,40 @@ class IndexingApiTests(unittest.TestCase):
 
         self.ingestion_service.ingest_document.assert_not_called()
 
-    def test_rejects_oversized_document_and_cleans_temporary_file(self):
+
+    def test_rag_document_upload_limit_is_25_mib(self):
+
+        self.assertEqual(
+            MAX_INDEXING_UPLOAD_BYTES,
+            25 * 1024 * 1024,
+        )
+
+    def test_accepts_document_exactly_at_upload_limit(self):
+
+        content = b"12345678"
+        self.document_bytes = content
+
+        with patch(
+            "app.main.MAX_INDEXING_UPLOAD_BYTES",
+            len(content),
+        ):
+
+            response = self.client.post(
+                "/api/v1/rag/documents/index",
+                data=self.request_data(),
+                files=self.upload(content=content),
+                headers=self.request_headers(),
+            )
+
+        self.assertEqual(response.status_code, 200)
+
+        self.ingestion_service.ingest_document.assert_called_once()
+
+        # Temporary file must be removed after successful indexing.
+        self.assertIsNotNone(self.temporary_path)
+        self.assertFalse(self.temporary_path.exists())
+
+    def test_rejects_one_byte_over_limit_and_cleans_temp_file(self):
 
         created_paths = []
 
@@ -313,7 +346,7 @@ class IndexingApiTests(unittest.TestCase):
                 response = self.client.post(
                     "/api/v1/rag/documents/index",
                     data=self.request_data(),
-                    files=self.upload(content=b"0123456789"),
+                    files=self.upload(content=b"012345678"),
                     headers=self.request_headers(),
                 )
 

@@ -106,3 +106,27 @@ class RetrievalResponse(BaseModel):
 
     results: list[RetrievedChunkResponse]
     cache_hit: bool
+class AnswerRequest(RetrievalRequest):
+    """Authenticated request for document-grounded question answering."""
+
+
+class AnswerSourceResponse(BaseModel):
+    """Verified citation metadata from an actual retrieved chunk."""
+
+    source_id: str
+    object_id: UUID
+    index_version_id: UUID
+    attempt_number: int = Field(ge=1, strict=True)
+    filename: str
+    chunk_index: int | None = Field(default=None, ge=0, strict=True)
+    excerpt: str
+    source_locations: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class AnswerResponse(BaseModel):
+    """Grounded answer and its verified document citations."""
+
+    answer: str = Field(min_length=1)
+    has_sufficient_evidence: bool
+    sources: list[AnswerSourceResponse]
+    retrieval_cache_hit: bool

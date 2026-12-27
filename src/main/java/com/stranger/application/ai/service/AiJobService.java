@@ -36,7 +36,6 @@ import org.springframework.transaction.annotation.Transactional;
 import java.time.Instant;
 import java.util.Locale;
 import java.util.Optional;
-import java.util.Set;
 import java.util.UUID;
 
 
@@ -114,15 +113,6 @@ public class AiJobService {
      */
     @Value("${storeapp.ai.jobs.lease-duration-seconds:120}")
     private long aiJobLeaseDurationSeconds = 120L;
-    /**
-     * Maximum document size accepted by the RAG indexing pipeline.
-     *
-     * The default is 25 MiB.
-     * StoreApp can still store larger files; they simply cannot
-     * be submitted for RAG indexing.
-     */
-    @Value("${storeapp.ai.rag.max-document-size-bytes:26214400}")
-    private long ragMaxDocumentSizeBytes = 25L * 1024 * 1024;
 
     // Maximum number of abandoned jobs recovered in one transaction.
     private static final int MAX_AI_JOB_RECOVERY_BATCH_SIZE = 100;
@@ -321,81 +311,6 @@ if (jobType == AiJobType.DOCUMENT_INDEXING) {
         return savedJob;
     }
 
-    /**
-     * Validates an object before submitting it for RAG indexing.
-     *
-     * Supported formats:
-     *
-     * - PDF
-     * - TXT
-     * - Markdown
-     *
-     * We validate the filename extension here.
-     * The Python RAG service must independently validate
-     * the actual document contents before extraction.
-     */
-    private void validateDocumentIndexingInput(StoredObject object) {
-
-        // STEP 1: Validate the original filename.
-
-        String filename = object.getOriginalFilename();
-
-        if (filename == null || filename.isBlank()) {
-
-            throw new InvalidRequestException(
-                    "Document filename is missing."
-            );
-        }
-
-        // Extract the extension from the final filename suffix.
-        int extensionSeparator = filename.lastIndexOf('.');
-
-        if (extensionSeparator < 0
-                || extensionSeparator == filename.length() - 1) {
-
-            throw new InvalidRequestException(
-                    "Document must have a supported file extension."
-            );
-        }
-
-        String extension = filename
-                .substring(extensionSeparator + 1)
-                .toLowerCase(Locale.ROOT);
-
-        Set<String> supportedExtensions = Set.of(
-                "pdf",
-                "txt",
-                "md"
-        );
-
-        if (!supportedExtensions.contains(extension)) {
-
-            throw new InvalidRequestException(
-                    "Unsupported document format. Supported formats are PDF, TXT and Markdown."
-            );
-        }
-
-
-        // STEP 2: Validate document size.
-
-        long documentSize = object.getSizeBytes();
-
-        if (documentSize <= 0) {
-
-            throw new InvalidRequestException(
-                    "Document cannot be empty."
-            );
-        }
-
-        if (documentSize > ragMaxDocumentSizeBytes) {
-
-            throw new InvalidRequestException(
-                    "Document exceeds the maximum RAG indexing size of 25 MiB."
-            );
-        }
-    }
-
-
     // ============================================================
     // 2. DETERMINE WHETHER AN INPUT OBJECT IS REQUIRED
     // ============================================================
@@ -559,7 +474,7 @@ if (jobType == AiJobType.DOCUMENT_INDEXING) {
         }
 
         if (job.getStatus() == AiJobStatus.CANCELLED) {
-            markDocumentIndexManifestFailed(
+            markDocumentIndexManifestFailedIfPresent(
                     job,
                     "AI_JOB_CANCELLED",
                     "Document indexing was cancelled before processing started."
@@ -624,7 +539,7 @@ if (jobType == AiJobType.DOCUMENT_INDEXING) {
             );
         }
 
-        markDocumentIndexManifestFailed(
+        markDocumentIndexManifestFailedIfPresent(
                 job,
                 "AI_JOB_CANCELLED",
                 "Document indexing was cancelled."
@@ -1699,7 +1614,7 @@ if (jobType == AiJobType.DOCUMENT_INDEXING) {
                 continue;
             }
 
-            markDocumentIndexManifestFailed(
+            markDocumentIndexManifestFailedIfPresent(
                     job,
                     "AI_JOB_CANCELLED",
                     "Document indexing was cancelled after its worker lease expired."
@@ -1775,25 +1690,88 @@ if (jobType == AiJobType.DOCUMENT_INDEXING) {
      *
      * Retryable attempts must never call this method.
      */
+    /**
+     * Marks a document-indexing manifest as permanently failed.
+     *
+     * A manifest is mandatory for normal terminal failure transitions.
+     */
     private void markDocumentIndexManifestFailed(
             AiJob job,
             String errorCode,
             String errorMessage
     ) {
 
+        updateDocumentIndexManifestFailed(
+                job,
+                errorCode,
+                errorMessage,
+                true
+        );
+    }
+
+
+    /**
+     * Marks a document-indexing manifest as failed when one exists.
+     *
+     * Used by cancellation paths to support legacy jobs that may
+     * have been created before manifest creation was introduced.
+     */
+    private void markDocumentIndexManifestFailedIfPresent(
+            AiJob job,
+            String errorCode,
+            String errorMessage
+    ) {
+
+        updateDocumentIndexManifestFailed(
+                job,
+                errorCode,
+                errorMessage,
+                false
+        );
+    }
+
+
+    /**
+     * Performs the manifest failure transition.
+     *
+     * @param requireManifest whether a missing manifest is an error
+     */
+    private void updateDocumentIndexManifestFailed(
+            AiJob job,
+            String errorCode,
+            String errorMessage,
+            boolean requireManifest
+    ) {
+
         if (job.getJobType() != AiJobType.DOCUMENT_INDEXING) {
             return;
         }
 
-        DocumentIndexVersion manifest =
+        var manifestOptional =
                 documentIndexVersionRepository
-                        .findByAiJobIdForUpdate(job.getId())
-                        .orElseThrow(() ->
-                                new IllegalStateException(
-                                        "Document-indexing manifest was not found for terminal AI job "
-                                                + job.getId()
-                                )
-                        );
+                        .findByAiJobIdForUpdate(job.getId());
+
+        if (manifestOptional.isEmpty()) {
+
+            if (requireManifest) {
+                throw new IllegalStateException(
+                        "Document-indexing manifest was not found for terminal AI job "
+                                + job.getId()
+                );
+            }
+
+            org.slf4j.LoggerFactory.getLogger(AiJobService.class)
+                    .warn(
+                            "Document-indexing manifest was missing while "
+                                    + "finalizing cancellation for AI job {}. "
+                                    + "Skipping manifest update.",
+                            job.getId()
+                    );
+
+            return;
+        }
+
+        DocumentIndexVersion manifest = manifestOptional.get();
 
         if (manifest.getStatus() == DocumentIndexStatus.FAILED) {
             return;

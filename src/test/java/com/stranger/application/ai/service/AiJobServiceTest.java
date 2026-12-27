@@ -603,6 +603,45 @@ class AiJobServiceTest {
         verify(documentIndexVersionRepository).save(manifest);
     }
 
+    @Test
+    void shouldCancelLegacyQueuedRagJobWhenManifestIsMissing() {
+
+        AiJob job = new AiJob(
+                ownerId,
+                AiJobType.DOCUMENT_INDEXING,
+                objectId,
+                "{}",
+                3
+        );
+
+        when(aiJobRepository.findByIdAndOwnerIdForUpdate(
+                job.getId(),
+                ownerId
+        )).thenReturn(Optional.of(job));
+
+        when(documentIndexVersionRepository.findByAiJobIdForUpdate(
+                job.getId()
+        )).thenReturn(Optional.empty());
+
+        when(aiJobRepository.save(job)).thenReturn(job);
+
+        AiJob result = aiJobService.cancelJob(
+                job.getId(),
+                ownerId
+        );
+
+        assertEquals(AiJobStatus.CANCELLED, result.getStatus());
+        assertNotNull(result.getCancelledAt());
+
+        verify(documentIndexVersionRepository)
+                .findByAiJobIdForUpdate(job.getId());
+
+        verify(documentIndexVersionRepository, never())
+                .save(any(DocumentIndexVersion.class));
+
+        verify(aiJobRepository).save(job);
+    }
+
 
     @Test
     void shouldNotScheduleCleanupWhenRunningRagCancellationIsOnlyRequested() {
@@ -1377,6 +1416,93 @@ class AiJobServiceTest {
         verifyNoInteractions(aiJobRepository);
     }
 
+
+
+    @Test
+    void shouldAcceptDocumentExactlyAtMaximumRagIndexingSize() {
+
+        long maximumBytes = 25L * 1024 * 1024;
+
+        StoredObject storedObject = mock(StoredObject.class);
+
+        when(storedObject.getStatus())
+                .thenReturn(ObjectStatus.ACTIVE);
+
+        when(storedObject.getOriginalFilename())
+                .thenReturn("report.pdf");
+
+        when(storedObject.getSizeBytes())
+                .thenReturn(maximumBytes);
+
+        when(storedObject.getChecksumSha256())
+                .thenReturn("a".repeat(64));
+
+        when(objectRepository.findForAiJobCreation(
+                objectId,
+                ownerId
+        )).thenReturn(Optional.of(storedObject));
+
+        when(aiJobRepository.save(
+                ArgumentMatchers.any(AiJob.class)
+        )).thenAnswer(invocation -> invocation.getArgument(0));
+
+        AiJob result = aiJobService.createJob(
+                ownerId,
+                AiJobType.DOCUMENT_INDEXING,
+                objectId,
+                "{}"
+        );
+
+        assertEquals(AiJobType.DOCUMENT_INDEXING, result.getJobType());
+        assertEquals(AiJobStatus.QUEUED, result.getStatus());
+
+        verify(aiJobRepository).save(
+                ArgumentMatchers.any(AiJob.class)
+        );
+
+        verify(documentIndexVersionRepository).save(
+                ArgumentMatchers.any(DocumentIndexVersion.class)
+        );
+    }
+
+
+    @Test
+    void shouldRejectDocumentOneByteAboveMaximumRagIndexingSize() {
+
+        long maximumBytes = 25L * 1024 * 1024;
+
+        StoredObject storedObject = mock(StoredObject.class);
+
+        when(storedObject.getStatus())
+                .thenReturn(ObjectStatus.ACTIVE);
+
+        when(storedObject.getOriginalFilename())
+                .thenReturn("report.pdf");
+
+        when(storedObject.getSizeBytes())
+                .thenReturn(maximumBytes + 1);
+
+
+        when(objectRepository.findForAiJobCreation(
+                objectId,
+                ownerId
+        )).thenReturn(Optional.of(storedObject));
+
+        assertThrows(
+                InvalidRequestException.class,
+                () -> aiJobService.createJob(
+                        ownerId,
+                        AiJobType.DOCUMENT_INDEXING,
+                        objectId,
+                        "{}"
+                )
+        );
+
+        verifyNoInteractions(
+                aiJobRepository,
+                documentIndexVersionRepository
+        );
+    }
 
     // ============================================================
     // TEST HELPERS

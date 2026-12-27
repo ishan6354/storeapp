@@ -1,0 +1,16 @@
+# StoreApp RAG Q&A Test Document
+
+## Support Report Retention Policy
+
+Completed support reports are retained for 30 calendar days
+after the corresponding support case is closed.
+
+Draft support reports are retained for 7 calendar days.
+
+The retention period for completed reports begins on the
+date the support case is closed.
+
+## Document Purpose
+
+This document is a synthetic test fixture for verifying
+StoreApp document indexing and retrieval-augmented question answering.

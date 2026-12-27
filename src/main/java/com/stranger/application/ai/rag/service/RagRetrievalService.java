@@ -1,5 +1,6 @@
 package com.stranger.application.ai.rag.service;
 
+import com.stranger.application.ai.rag.client.RagAnswerResponse;
 import com.stranger.application.ai.rag.client.RagClient;
 import com.stranger.application.ai.rag.client.RagRetrievalResponse;
 import com.stranger.application.ai.rag.client.RagPublishedVersion;
@@ -148,6 +149,143 @@ public class RagRetrievalService {
                         ? null
                         : sourceType.toExternalValue()
         );
+    }
+
+    /**
+     * Generates an answer using the owner's published documents.
+     *
+     * Published versions are resolved from PostgreSQL rather than
+     * accepted directly from the caller.
+     *
+     * The same authorization rules used by retrieval apply here.
+     */
+    public RagAnswerResponse answer(
+            UUID ownerId,
+            String question,
+            List<UUID> objectIds,
+            int topK,
+            DocumentSourceType sourceType
+    ) {
+
+        if (ownerId == null) {
+            throw new IllegalArgumentException(
+                    "Owner ID is required."
+            );
+        }
+
+        if (question == null || question.isBlank()) {
+            throw new IllegalArgumentException(
+                    "Question cannot be empty."
+            );
+        }
+
+        if (question.length() > 8000) {
+            throw new IllegalArgumentException(
+                    "Question cannot exceed 8000 characters."
+            );
+        }
+
+        if (topK < 1 || topK > 100) {
+            throw new IllegalArgumentException(
+                    "topK must be between 1 and 100."
+            );
+        }
+
+        if (objectIds != null
+                && objectIds.stream().anyMatch(Objects::isNull)) {
+
+            throw new IllegalArgumentException(
+                    "Object IDs cannot contain null values."
+            );
+        }
+
+        List<UUID> selectedObjectIds = objectIds == null
+                ? null
+                : List.copyOf(new LinkedHashSet<>(objectIds));
+
+        // An explicitly empty selection must not become unrestricted.
+        if (selectedObjectIds != null
+                && selectedObjectIds.isEmpty()) {
+
+            return ragClient.answer(
+                    ownerId,
+                    question.trim(),
+                    List.of(),
+                    selectedObjectIds,
+                    topK,
+                    sourceType == null
+                            ? null
+                            : sourceType.toExternalValue()
+            );
+        }
+
+        List<RagPublishedVersion> publishedPairs =
+                resolvePublishedPairs(
+                        ownerId,
+                        selectedObjectIds,
+                        sourceType
+                );
+
+        // An empty published-version list is safe: Python returns
+        // an insufficient-evidence response without unrestricted retrieval.
+        return ragClient.answer(
+                ownerId,
+                question.trim(),
+                publishedPairs,
+                selectedObjectIds,
+                topK,
+                sourceType == null
+                        ? null
+                        : sourceType.toExternalValue()
+        );
+    }
+
+    /**
+     * Resolves exact published version/attempt pairs from PostgreSQL.
+     *
+     * Both retrieval and answer generation must use this method.
+     */
+    private List<RagPublishedVersion> resolvePublishedPairs(
+            UUID ownerId,
+            List<UUID> selectedObjectIds,
+            DocumentSourceType sourceType
+    ) {
+
+        List<DocumentIndexVersion> publishedVersions =
+                findPublishedVersions(
+                        ownerId,
+                        selectedObjectIds,
+                        sourceType
+                );
+
+        return publishedVersions.stream()
+                .map(version -> {
+
+                    Objects.requireNonNull(
+                            version,
+                            "Published version cannot be null."
+                    );
+
+                    Integer attemptNumber =
+                            version.getPublishedAttemptNumber();
+
+                    if (attemptNumber == null || attemptNumber < 1) {
+                        throw new IllegalStateException(
+                                "Published version has no valid "
+                                        + "published attempt number."
+                        );
+                    }
+
+                    return new RagPublishedVersion(
+                            Objects.requireNonNull(
+                                    version.getId(),
+                                    "Published version ID is required."
+                            ),
+                            attemptNumber
+                    );
+                })
+                .distinct()
+                .toList();
     }
 
     private List<DocumentIndexVersion> findPublishedVersions(

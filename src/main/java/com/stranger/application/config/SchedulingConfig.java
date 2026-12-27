@@ -63,4 +63,30 @@ public class SchedulingConfig {
 
         return scheduler;
     }
+
+    /**
+     * Dedicated scheduler for RAG question-answering requests.
+     *
+     * A slow LLM request must not occupy the schedulers
+     * used by document indexing and regular maintenance.
+     */
+    @Bean(name = "ragQuestionTaskScheduler")
+    public ThreadPoolTaskScheduler ragQuestionTaskScheduler() {
+
+        ThreadPoolTaskScheduler scheduler =
+                new ThreadPoolTaskScheduler();
+
+        scheduler.setPoolSize(1);
+
+        scheduler.setThreadNamePrefix(
+                "storeapp-rag-question-"
+        );
+
+        scheduler.setWaitForTasksToCompleteOnShutdown(true);
+
+        // Allows the default 180-second answer request to finish.
+        scheduler.setAwaitTerminationSeconds(240);
+
+        return scheduler;
+    }
 }

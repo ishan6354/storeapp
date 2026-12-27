@@ -3,6 +3,7 @@ package com.stranger.application.ai.validation;
 import com.stranger.application.domain.StoredObject;
 import com.stranger.application.exception.InvalidRequestException;
 
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 import java.util.Locale;
@@ -27,11 +28,14 @@ public class DocumentIndexingValidator {
             "md"
     );
 
+    @Value("${storeapp.ai.rag.max-document-size-bytes:26214400}")
+    private long maximumDocumentSizeBytes = 25L * 1024 * 1024;
+
     /**
      * Validates the document metadata stored by StoreApp.
      *
-     * This method deliberately does not impose another file-size limit.
-     * StoreApp's existing 100 MB upload limit remains applicable.
+     * Enforces the same maximum used by the Java RAG indexing pipeline.
+     * The general multipart transport limit remains independent.
      */
     public void validate(StoredObject object) {
 
@@ -71,10 +75,24 @@ public class DocumentIndexingValidator {
             );
         }
 
-        // ACTIVE stored objects should not represent empty documents.
-        if (object.getSizeBytes() <= 0) {
+        // Validate the actual stored document size before job creation.
+        long documentSize = object.getSizeBytes();
+
+        if (documentSize <= 0) {
             throw new InvalidRequestException(
                     "Document cannot be empty."
+            );
+        }
+
+        if (maximumDocumentSizeBytes <= 0) {
+            throw new IllegalStateException(
+                    "Maximum RAG document size must be positive."
+            );
+        }
+
+        if (documentSize > maximumDocumentSizeBytes) {
+            throw new InvalidRequestException(
+                    "Document exceeds the configured maximum RAG indexing size."
             );
         }
     }

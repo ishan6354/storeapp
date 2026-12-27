@@ -385,6 +385,58 @@ class RagDocumentIndexingWorkerTest {
     }
 
 
+
+    // ============================================================
+    // TEST: REJECT DOCUMENT ABOVE THE RAG SIZE LIMIT
+    // ============================================================
+
+    @Test
+    void shouldRejectOversizedDocumentBeforeCallingPython()
+            throws Exception {
+
+        arrangeValidJob();
+
+        // Keep the original object identity but simulate oversized metadata.
+        StoredObject oversizedMetadata = spy(storedObject);
+
+        doReturn(25L * 1024 * 1024 + 1)
+                .when(oversizedMetadata)
+                .getSizeBytes();
+
+        when(objectService.download(
+                storedObject.getId(),
+                OWNER_ID
+        )).thenReturn(
+                new ObjectDownload(
+                        oversizedMetadata,
+                        new ByteArrayResource(DOCUMENT_BYTES)
+                )
+        );
+
+        worker.processNextJob();
+
+        verify(aiJobService).failJobAndMaybeScheduleRetry(
+                eq(job.getId()),
+                eq(job.getLeaseToken()),
+                eq("INVALID_RAG_INDEXING_REQUEST"),
+                eq("The document does not satisfy RAG indexing requirements."),
+                isNull()
+        );
+
+        verify(objectService).download(
+                storedObject.getId(),
+                OWNER_ID
+        );
+
+        // Oversized documents must never reach Python or publication.
+        verifyNoInteractions(ragClient, publicationService);
+
+        assertEquals(
+                QdrantCleanupStatus.NOT_REQUIRED,
+                manifest.getQdrantCleanupStatus()
+        );
+    }
+
     // ============================================================
     // TEST 4: RETRY AFTER PYTHON SERVICE FAILURE
     // ============================================================

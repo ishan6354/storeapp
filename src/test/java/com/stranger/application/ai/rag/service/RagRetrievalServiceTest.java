@@ -1,5 +1,6 @@
 package com.stranger.application.ai.rag.service;
 
+import com.stranger.application.ai.rag.client.RagAnswerResponse;
 import com.stranger.application.ai.rag.client.RagClient;
 import com.stranger.application.ai.rag.client.RagRetrievalResponse;
 import com.stranger.application.ai.rag.client.RagPublishedVersion;
@@ -423,6 +424,350 @@ class RagRetrievalServiceTest {
                         OWNER_ID,
                         "   ",
                         null,
+                        TOP_K,
+                        null
+                )
+        );
+
+        verifyNoInteractions(indexVersionRepository);
+        verifyNoInteractions(ragClient);
+    }
+
+    // ============================================================
+// QUESTION ANSWERING
+// ============================================================
+
+    @Test
+    void shouldAnswerUsingPublishedVersionsForActiveObjects() {
+
+        RagAnswerResponse expectedAnswer = new RagAnswerResponse(
+                "The document contains the requested information.",
+                true,
+                List.of(),
+                false
+        );
+
+        when(indexVersionRepository.findAllPublishedForActiveObjects(
+                OWNER_ID,
+                DocumentIndexStatus.PUBLISHED,
+                ObjectStatus.ACTIVE
+        )).thenReturn(List.of(publishedVersion));
+
+        when(ragClient.answer(
+                OWNER_ID,
+                "summarize my documents",
+                List.of(new RagPublishedVersion(publishedVersion.getId(), 1)),
+                null,
+                TOP_K,
+                null
+        )).thenReturn(expectedAnswer);
+
+        RagAnswerResponse response = retrievalService.answer(
+                OWNER_ID,
+                " summarize my documents ",
+                null,
+                TOP_K,
+                null
+        );
+
+        assertSame(expectedAnswer, response);
+
+        verify(indexVersionRepository).findAllPublishedForActiveObjects(
+                OWNER_ID,
+                DocumentIndexStatus.PUBLISHED,
+                ObjectStatus.ACTIVE
+        );
+
+        verify(ragClient).answer(
+                OWNER_ID,
+                "summarize my documents",
+                List.of(new RagPublishedVersion(publishedVersion.getId(), 1)),
+                null,
+                TOP_K,
+                null
+        );
+    }
+
+
+    @Test
+    void shouldFilterAnswerVersionsBySelectedObjectsAndSourceType() {
+
+        RagAnswerResponse expectedAnswer = new RagAnswerResponse(
+                "The report contains the requested information.",
+                true,
+                List.of(),
+                false
+        );
+
+        when(indexVersionRepository
+                .findAllPublishedForActiveObjectsByObjectIdsAndSourceType(
+                        OWNER_ID,
+                        List.of(OBJECT_ID),
+                        DocumentSourceType.DOCUMENT,
+                        DocumentIndexStatus.PUBLISHED,
+                        ObjectStatus.ACTIVE
+                ))
+                .thenReturn(List.of(publishedVersion));
+
+        when(ragClient.answer(
+                OWNER_ID,
+                "find the report",
+                List.of(new RagPublishedVersion(publishedVersion.getId(), 1)),
+                List.of(OBJECT_ID),
+                TOP_K,
+                "document"
+        )).thenReturn(expectedAnswer);
+
+        RagAnswerResponse response = retrievalService.answer(
+                OWNER_ID,
+                "find the report",
+                List.of(OBJECT_ID),
+                TOP_K,
+                DocumentSourceType.DOCUMENT
+        );
+
+        assertSame(expectedAnswer, response);
+
+        verify(indexVersionRepository)
+                .findAllPublishedForActiveObjectsByObjectIdsAndSourceType(
+                        OWNER_ID,
+                        List.of(OBJECT_ID),
+                        DocumentSourceType.DOCUMENT,
+                        DocumentIndexStatus.PUBLISHED,
+                        ObjectStatus.ACTIVE
+                );
+
+        verify(ragClient).answer(
+                OWNER_ID,
+                "find the report",
+                List.of(new RagPublishedVersion(publishedVersion.getId(), 1)),
+                List.of(OBJECT_ID),
+                TOP_K,
+                "document"
+        );
+    }
+
+
+    @Test
+    void shouldForwardEmptyPublishedVersionsForInsufficientEvidenceAnswer() {
+
+        RagAnswerResponse expectedAnswer = new RagAnswerResponse(
+                "There is insufficient evidence in the indexed documents.",
+                false,
+                List.of(),
+                false
+        );
+
+        when(indexVersionRepository.findAllPublishedForActiveObjects(
+                OWNER_ID,
+                DocumentIndexStatus.PUBLISHED,
+                ObjectStatus.ACTIVE
+        )).thenReturn(List.of());
+
+        when(ragClient.answer(
+                OWNER_ID,
+                "find something",
+                List.of(),
+                null,
+                TOP_K,
+                null
+        )).thenReturn(expectedAnswer);
+
+        RagAnswerResponse response = retrievalService.answer(
+                OWNER_ID,
+                "find something",
+                null,
+                TOP_K,
+                null
+        );
+
+        assertSame(expectedAnswer, response);
+        assertFalse(response.hasSufficientEvidence());
+        assertTrue(response.sources().isEmpty());
+
+        verify(ragClient).answer(
+                OWNER_ID,
+                "find something",
+                List.of(),
+                null,
+                TOP_K,
+                null
+        );
+    }
+
+
+    @Test
+    void shouldNotQueryRepositoryForEmptyAnswerObjectSelection() {
+
+        RagAnswerResponse expectedAnswer = new RagAnswerResponse(
+                "There is insufficient evidence.",
+                false,
+                List.of(),
+                false
+        );
+
+        when(ragClient.answer(
+                OWNER_ID,
+                "find something",
+                List.of(),
+                List.of(),
+                TOP_K,
+                null
+        )).thenReturn(expectedAnswer);
+
+        RagAnswerResponse response = retrievalService.answer(
+                OWNER_ID,
+                "find something",
+                List.of(),
+                TOP_K,
+                null
+        );
+
+        assertSame(expectedAnswer, response);
+
+        verifyNoInteractions(indexVersionRepository);
+
+        verify(ragClient).answer(
+                OWNER_ID,
+                "find something",
+                List.of(),
+                List.of(),
+                TOP_K,
+                null
+        );
+    }
+
+
+    @Test
+    void shouldDeduplicateAnswerObjectIds() {
+
+        when(indexVersionRepository
+                .findAllPublishedForActiveObjectsByObjectIds(
+                        OWNER_ID,
+                        List.of(OBJECT_ID),
+                        DocumentIndexStatus.PUBLISHED,
+                        ObjectStatus.ACTIVE
+                ))
+                .thenReturn(List.of(publishedVersion));
+
+        when(ragClient.answer(
+                OWNER_ID,
+                "find something",
+                List.of(new RagPublishedVersion(publishedVersion.getId(), 1)),
+                List.of(OBJECT_ID),
+                TOP_K,
+                null
+        )).thenReturn(new RagAnswerResponse(
+                "Found relevant information.",
+                true,
+                List.of(),
+                false
+        ));
+
+        retrievalService.answer(
+                OWNER_ID,
+                "find something",
+                List.of(OBJECT_ID, OBJECT_ID),
+                TOP_K,
+                null
+        );
+
+        verify(ragClient).answer(
+                OWNER_ID,
+                "find something",
+                List.of(new RagPublishedVersion(publishedVersion.getId(), 1)),
+                List.of(OBJECT_ID),
+                TOP_K,
+                null
+        );
+    }
+
+
+    @Test
+    void shouldRejectQuestionLongerThan8000Characters() {
+
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> retrievalService.answer(
+                        OWNER_ID,
+                        "a".repeat(8001),
+                        null,
+                        TOP_K,
+                        null
+                )
+        );
+
+        verifyNoInteractions(indexVersionRepository);
+        verifyNoInteractions(ragClient);
+    }
+
+
+    @Test
+    void shouldRejectBlankAnswerQuestion() {
+
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> retrievalService.answer(
+                        OWNER_ID,
+                        "   ",
+                        null,
+                        TOP_K,
+                        null
+                )
+        );
+
+        verifyNoInteractions(indexVersionRepository);
+        verifyNoInteractions(ragClient);
+    }
+
+
+    @Test
+    void shouldRejectNullAnswerOwner() {
+
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> retrievalService.answer(
+                        null,
+                        "find something",
+                        null,
+                        TOP_K,
+                        null
+                )
+        );
+
+        verifyNoInteractions(indexVersionRepository);
+        verifyNoInteractions(ragClient);
+    }
+
+
+    @Test
+    void shouldRejectInvalidAnswerTopK() {
+
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> retrievalService.answer(
+                        OWNER_ID,
+                        "find something",
+                        null,
+                        101,
+                        null
+                )
+        );
+
+        verifyNoInteractions(indexVersionRepository);
+        verifyNoInteractions(ragClient);
+    }
+
+
+    @Test
+    void shouldRejectNullAnswerObjectIds() {
+
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> retrievalService.answer(
+                        OWNER_ID,
+                        "find something",
+                        java.util.Arrays.asList(OBJECT_ID, null),
                         TOP_K,
                         null
                 )

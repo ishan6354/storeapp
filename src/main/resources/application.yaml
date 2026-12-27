@@ -25,8 +25,8 @@ storeapp:
     shared-token: ${STOREAPP_RAG_SHARED_TOKEN:}
 
     cleanup:
-      # Keep disabled until the Python API is reachable.
-      enabled: false
+      # Enable when the Python RAG API and shared token are configured.
+      enabled: ${STOREAPP_RAG_CLEANUP_ENABLED:false}
 
       interval-ms: 10000
       batch-size: 20

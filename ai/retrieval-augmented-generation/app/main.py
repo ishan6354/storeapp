@@ -8,6 +8,10 @@ from app.cache import ResponseCache
 from contextlib import asynccontextmanager
 from dotenv import load_dotenv
 from services.retrieval_service import RetrievalService
+from services.answer_generation_service import (
+    AnswerGenerationError,
+    AnswerGenerationService,
+)
 
 from fastapi import (
     Depends,
@@ -27,6 +31,8 @@ from app.schemas import (
     IndexDocumentResponse,
     RetrievalRequest,
     RetrievalResponse,
+    AnswerRequest,
+    AnswerResponse,
 )
 
 from config.config import get_settings
@@ -54,8 +60,8 @@ load_dotenv()
 
 logger = logging.getLogger(__name__)
 
-# Match StoreApp's Spring multipart max-file-size: 100MB.
-MAX_INDEXING_UPLOAD_BYTES = 100 * 1024 * 1024
+# Enforce StoreApp's maximum RAG document indexing size: 25 MiB.
+MAX_INDEXING_UPLOAD_BYTES = 25 * 1024 * 1024
 
 # Uploads are copied and processed in bounded blocks.
 INDEXING_UPLOAD_BUFFER_SIZE = 64 * 1024
@@ -153,6 +159,12 @@ async def lifespan(app: FastAPI):
             response_cache=response_cache,
         )
 
+        # Reuse the existing OpenAI client for answer generation.
+        answer_generation_service = AnswerGenerationService(
+            client=embedding_service.client,
+            model=settings.model,
+        )
+
         # --------------------------------------------------------
         # DOCUMENT INGESTION PIPELINE
         # --------------------------------------------------------
@@ -176,6 +188,7 @@ async def lifespan(app: FastAPI):
         app.state.vector_store = vector_store
         app.state.response_cache = response_cache
         app.state.retrieval_service = retrieval_service
+        app.state.answer_generation_service = answer_generation_service
         app.state.ingestion_service = ingestion_service
         app.state.indexing_lifecycle = indexing_lifecycle
 
@@ -446,7 +459,7 @@ def index_document(
                 if total_bytes > MAX_INDEXING_UPLOAD_BYTES:
                     raise HTTPException(
                         status_code=413,
-                        detail="Document exceeds the 100 MB upload limit.",
+                        detail="Document exceeds the 25 MiB RAG indexing limit.",
                     )
 
                 temporary_file.write(block)
@@ -651,4 +664,99 @@ def retrieve_documents(
         raise HTTPException(
             status_code=503,
             detail="RAG retrieval is temporarily unavailable.",
+        )
+
+# ================================================================
+# DOCUMENT-GROUNDED QUESTION ANSWERING
+# ================================================================
+
+@app.post(
+    "/api/v1/rag/answer",
+    response_model=AnswerResponse,
+)
+def answer_question(
+        body: AnswerRequest,
+        request: Request,
+        _: None = Depends(require_internal_service),
+):
+    """
+    Generate an answer using only the owner's published documents.
+
+    Retrieval authorization remains controlled by the Java coordinator.
+    Citation metadata is constructed from actual Qdrant results.
+    """
+
+    retrieval_service = request.app.state.retrieval_service
+    answer_service = request.app.state.answer_generation_service
+
+    try:
+
+        retrieved_chunks, cache_hit = retrieval_service.retrieve(
+            query=body.query,
+            owner_id=str(body.owner_id),
+            published_versions=[
+                {
+                    "index_version_id": str(version.index_version_id),
+                    "attempt_number": version.attempt_number,
+                }
+                for version in body.published_versions
+            ],
+            object_ids=(
+                [
+                    str(object_id)
+                    for object_id in body.object_ids
+                ]
+                if body.object_ids is not None
+                else None
+            ),
+            top_k=body.top_k,
+            source_type=body.source_type,
+        )
+
+        generated = answer_service.generate(
+            query=body.query,
+            retrieved_chunks=retrieved_chunks,
+        )
+
+        return AnswerResponse(
+            answer=generated["answer"],
+            has_sufficient_evidence=generated[
+                "has_sufficient_evidence"
+            ],
+            sources=generated["sources"],
+            retrieval_cache_hit=cache_hit,
+        )
+
+    except ValueError as exception:
+
+        raise HTTPException(
+            status_code=422,
+            detail=str(exception),
+        ) from exception
+
+    except VectorStoreError:
+
+        logger.exception("Qdrant retrieval failed during answer generation.")
+
+        raise HTTPException(
+            status_code=503,
+            detail="Document retrieval is temporarily unavailable.",
+        )
+
+    except AnswerGenerationError:
+
+        logger.exception("RAG answer generation failed.")
+
+        raise HTTPException(
+            status_code=503,
+            detail="Answer generation is temporarily unavailable.",
+        )
+
+    except Exception:
+
+        logger.exception("Unexpected RAG answer endpoint failure.")
+
+        raise HTTPException(
+            status_code=503,
+            detail="RAG question answering is temporarily unavailable.",
         )
