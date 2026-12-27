@@ -72,6 +72,9 @@ public class DocumentIndexVersion {
     @Column(name = "chunk_count", nullable = false)
     private int chunkCount;
 
+    @Column(name = "published_attempt_number")
+    private Integer publishedAttemptNumber;
+
 
     // ============================================================
     // FAILURE INFORMATION
@@ -233,7 +236,7 @@ public class DocumentIndexVersion {
      * Must only be called after all chunks have been stored
      * and the corresponding AI job lease has been verified.
      */
-    public void publish(Instant now) {
+    public void publish(Instant now, int attemptNumber) {
 
         requireStatus(DocumentIndexStatus.INDEXING);
 
@@ -241,6 +244,12 @@ public class DocumentIndexVersion {
                 now,
                 "Publication timestamp cannot be null."
         );
+
+        if (attemptNumber < 1) {
+            throw new IllegalArgumentException(
+                    "Published attempt number must be positive."
+            );
+        }
 
         if (chunkCount <= 0) {
 
@@ -252,6 +261,7 @@ public class DocumentIndexVersion {
         this.status = DocumentIndexStatus.PUBLISHED;
 
         this.publishedAt = now;
+        this.publishedAttemptNumber = attemptNumber;
 
         this.failureCode = null;
 
@@ -299,6 +309,8 @@ public class DocumentIndexVersion {
         requireStatus(DocumentIndexStatus.INDEXING);
 
         this.status = DocumentIndexStatus.FAILED;
+
+        this.publishedAttemptNumber = null;
 
         this.failureCode = truncate(failureCode, 100);
 
@@ -531,6 +543,8 @@ public class DocumentIndexVersion {
         this.status = DocumentIndexStatus.INDEXING;
 
         this.chunkCount = 0;
+
+        this.publishedAttemptNumber = null;
 
         this.failureCode = null;
 

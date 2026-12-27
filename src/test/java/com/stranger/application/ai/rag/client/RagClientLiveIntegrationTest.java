@@ -1,6 +1,7 @@
 package com.stranger.application.ai.rag.client;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.web.client.RestClient;
 
 import java.util.UUID;
@@ -16,6 +17,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
  * - Running Qdrant service.
  * - A disposable Qdrant point created for this test.
  */
+@EnabledIfEnvironmentVariable(named = "STOREAPP_RUN_LIVE_RAG_TESTS", matches = "true")
 class RagClientLiveIntegrationTest {
 
     @Test

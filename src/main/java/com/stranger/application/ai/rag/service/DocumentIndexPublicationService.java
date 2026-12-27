@@ -70,6 +70,7 @@ public class DocumentIndexPublicationService {
     public DocumentIndexVersion publish(
             UUID indexVersionId,
             UUID leaseToken,
+            int expectedAttemptNumber,
             int chunkCount
     ) {
 
@@ -81,6 +82,13 @@ public class DocumentIndexPublicationService {
 
             throw new IllegalArgumentException(
                     "Index version ID and worker lease token are required."
+            );
+        }
+
+        if (expectedAttemptNumber < 1) {
+
+            throw new IllegalArgumentException(
+                    "Expected attempt number must be positive."
             );
         }
 
@@ -226,6 +234,14 @@ public class DocumentIndexPublicationService {
 
 
         // --------------------------------------------------------
+
+        // Verify that this worker owns the current indexing attempt.
+        if (aiJob.getAttemptCount() != expectedAttemptNumber) {
+
+            throw new AiJobLeaseLostException(
+                    "Worker attempt no longer matches the current AI job attempt."
+            );
+        }
         // STEP 8: VERIFY STOREAPP OBJECT
         // --------------------------------------------------------
 
@@ -318,7 +334,7 @@ public class DocumentIndexPublicationService {
 
         indexVersion.recordIndexedChunks(chunkCount);
 
-        indexVersion.publish(now);
+        indexVersion.publish(now, expectedAttemptNumber);
 
         indexVersionRepository.save(indexVersion);
 

@@ -46,4 +46,7 @@ databaseChangeLog:
 
   - include:
       file: changes/012-add-ai-job-cancelling-state.sql
+      relativeToChangelogFile: true 
+  - include:
+      file: changes/013-add-published-index-attempt.sql
       relativeToChangelogFile: true

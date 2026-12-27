@@ -2,6 +2,7 @@ package com.stranger.application.ai.rag.client;
 
 import tools.jackson.databind.JsonNode;
 
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.MediaType;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
@@ -30,6 +31,7 @@ public class RagClient {
     private final RestClient restClient;
     private final String sharedToken;
 
+    @Autowired
     public RagClient(
             RestClient.Builder builder,
 

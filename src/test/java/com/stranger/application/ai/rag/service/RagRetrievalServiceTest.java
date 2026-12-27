@@ -79,7 +79,7 @@ class RagRetrievalServiceTest {
                 );
 
         version.recordIndexedChunks(1);
-        version.publish(Instant.now());
+        version.publish(Instant.now(), 1);
 
         return version;
     }

@@ -202,11 +202,7 @@ class DocumentIndexPublicationServiceTest {
         )).thenReturn(Optional.empty());
 
         DocumentIndexVersion result =
-                publicationService.publish(
-                        versionId,
-                        leaseToken,
-                        12
-                );
+                publicationService.publish(versionId, leaseToken, 1, 12);
 
         assertEquals(
                 DocumentIndexStatus.PUBLISHED,
@@ -214,6 +210,8 @@ class DocumentIndexPublicationServiceTest {
         );
 
         assertEquals(12, result.getChunkCount());
+
+        assertEquals(1, result.getPublishedAttemptNumber());
 
         assertNotNull(result.getPublishedAt());
 
@@ -250,9 +248,7 @@ class DocumentIndexPublicationServiceTest {
 
         previousVersion.recordIndexedChunks(8);
 
-        previousVersion.publish(
-                Instant.now().minusSeconds(100)
-        );
+        previousVersion.publish(Instant.now().minusSeconds(100), 1);
 
         when(indexVersionRepository.findPublishedVersionForUpdate(
                 ownerId,
@@ -261,16 +257,14 @@ class DocumentIndexPublicationServiceTest {
                 DocumentIndexStatus.PUBLISHED
         )).thenReturn(Optional.of(previousVersion));
 
-        publicationService.publish(
-                versionId,
-                leaseToken,
-                12
-        );
+        publicationService.publish(versionId, leaseToken, 1, 12);
 
         assertEquals(
                 DocumentIndexStatus.SUPERSEDED,
                 previousVersion.getStatus()
         );
+
+        assertEquals(1, previousVersion.getPublishedAttemptNumber());
 
         assertEquals(
                 DocumentIndexStatus.PUBLISHED,
@@ -305,9 +299,41 @@ class DocumentIndexPublicationServiceTest {
 
         assertThrows(
                 AiJobLeaseLostException.class,
+                () -> publicationService.publish(versionId, leaseToken, 1, 12)
+        );
+
+        assertEquals(
+                DocumentIndexStatus.INDEXING,
+                indexVersion.getStatus()
+        );
+
+        verify(aiJobService, never()).completeJob(
+                any(),
+                any(),
+                any(),
+                any()
+        );
+    }
+
+
+    // ============================================================
+    // ============================================================
+    // REJECT A STALE INDEXING ATTEMPT
+    // ============================================================
+
+    @Test
+    void shouldRejectWorkerFromDifferentAttempt() {
+
+        stubCommonRepositories(aiJob);
+
+        assertEquals(1, aiJob.getAttemptCount());
+
+        assertThrows(
+                AiJobLeaseLostException.class,
                 () -> publicationService.publish(
                         versionId,
                         leaseToken,
+                        2,
                         12
                 )
         );
@@ -346,11 +372,7 @@ class DocumentIndexPublicationServiceTest {
 
         assertThrows(
                 IllegalStateException.class,
-                () -> publicationService.publish(
-                        versionId,
-                        leaseToken,
-                        12
-                )
+                () -> publicationService.publish(versionId, leaseToken, 1, 12)
         );
 
         assertEquals(
@@ -393,11 +415,7 @@ class DocumentIndexPublicationServiceTest {
 
         assertThrows(
                 IllegalStateException.class,
-                () -> publicationService.publish(
-                        versionId,
-                        leaseToken,
-                        12
-                )
+                () -> publicationService.publish(versionId, leaseToken, 1, 12)
         );
 
         assertEquals(
@@ -440,11 +458,7 @@ class DocumentIndexPublicationServiceTest {
 
         assertThrows(
                 IllegalStateException.class,
-                () -> publicationService.publish(
-                        versionId,
-                        leaseToken,
-                        12
-                )
+                () -> publicationService.publish(versionId, leaseToken, 1, 12)
         );
 
         assertEquals(
