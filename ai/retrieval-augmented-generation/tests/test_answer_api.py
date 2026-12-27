@@ -245,6 +245,33 @@ class AnswerApiTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 503)
 
+    def test_answer_endpoint_accepts_more_than_500_published_versions(self):
+
+        body = self.request_body()
+
+        body["published_versions"] = [
+            {
+                "index_version_id": str(uuid4()),
+                "attempt_number": 1,
+            }
+            for _ in range(501)
+        ]
+
+        response = self.client.post(
+            "/api/v1/rag/answer",
+            json=body,
+            headers=self.headers(),
+        )
+
+        self.assertEqual(response.status_code, 200)
+
+        forwarded_versions = (
+            self.retrieval_service.retrieve.call_args.kwargs[
+                "published_versions"
+            ]
+        )
+
+        self.assertEqual(len(forwarded_versions), 501)
     def test_forwards_exact_published_versions_to_retrieval(self):
 
         self.client.post(

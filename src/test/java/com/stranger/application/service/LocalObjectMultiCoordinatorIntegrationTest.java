@@ -3,7 +3,9 @@ package com.stranger.application.service;
 import com.stranger.application.ai.rag.service.RagObjectDeletionService;
 
 import com.stranger.application.cache.ObjectMetadataCacheService;
+import com.stranger.application.domain.ObjectStatus;
 import com.stranger.application.domain.StorageMode;
+import com.stranger.application.exception.ObjectStateConflictException;
 import com.stranger.application.metrics.StoreAppMetrics;
 import com.stranger.application.repository.StoredObjectRepository;
 import com.stranger.application.storage.LocalObjectStorageService;
@@ -13,12 +15,14 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.annotation.Import;
 import org.springframework.boot.data.jpa.test.autoconfigure.DataJpaTest;
 import org.springframework.boot.jdbc.test.autoconfigure.AutoConfigureTestDatabase;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -27,11 +31,18 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 import org.testcontainers.utility.DockerImageName;
 
+import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.charset.StandardCharsets;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.mock;
@@ -41,6 +52,7 @@ import static org.mockito.Mockito.mock;
         replace = AutoConfigureTestDatabase.Replace.NONE
 )
 @Testcontainers
+@Import(ObjectDeletionCoordinatorService.class)
 
 // Ensure repository operations commit independently.
 // This simulates separate requests handled by two coordinators.
@@ -58,6 +70,12 @@ class LocalObjectMultiCoordinatorIntegrationTest {
 
     @Autowired
     private StoredObjectRepository objectRepository;
+
+    @Autowired
+    private ObjectDeletionCoordinatorService realDeletionCoordinatorService;
+
+    @MockitoBean
+    private RagObjectDeletionService ragObjectDeletionService;
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
@@ -270,6 +288,176 @@ class LocalObjectMultiCoordinatorIntegrationTest {
     }
 
     // =========================================================
+
+    // =========================================================
+    // TEST: LOCAL UPLOAD AND CROSS-COORDINATOR DELETION
+    // =========================================================
+
+    @Test
+    @Timeout(value = 30, unit = TimeUnit.SECONDS)
+    void shouldRejectDeletionByAnotherCoordinatorWhileLocalUploadIsInProgress()
+            throws Exception {
+
+        Path sharedObjectsPath =
+                temporaryDirectory.resolve("concurrent-shared-objects");
+
+        Files.createDirectories(sharedObjectsPath);
+
+        UUID ownerId = UUID.randomUUID();
+        insertUser(ownerId);
+
+        byte[] contents = (
+                "Cross-coordinator local upload and deletion test."
+        ).getBytes(StandardCharsets.UTF_8);
+
+        CountDownLatch storageOperationStarted = new CountDownLatch(1);
+        CountDownLatch allowStorageToContinue = new CountDownLatch(1);
+
+        AtomicReference<UUID> uploadingObjectId =
+                new AtomicReference<>();
+
+        /*
+         * Pause coordinator 1 immediately before physical storage.
+         * The UPLOADING database record has already been persisted.
+         */
+        LocalObjectStorageService blockingStorage =
+                new LocalObjectStorageService(sharedObjectsPath.toString()) {
+
+                    @Override
+                    public String store(
+                            UUID objectId,
+                            InputStream input
+                    ) throws IOException {
+
+                        uploadingObjectId.set(objectId);
+                        storageOperationStarted.countDown();
+
+                        try {
+
+                            if (!allowStorageToContinue.await(
+                                    20,
+                                    TimeUnit.SECONDS
+                            )) {
+
+                                throw new IOException(
+                                        "Timed out waiting to continue local storage."
+                                );
+                            }
+
+                        } catch (InterruptedException exception) {
+
+                            Thread.currentThread().interrupt();
+
+                            throw new IOException(
+                                    "Local storage operation was interrupted.",
+                                    exception
+                            );
+                        }
+
+                        return super.store(objectId, input);
+                    }
+                };
+
+        ObjectService coordinatorOne =
+                createCoordinator(blockingStorage);
+
+        MockMultipartFile uploadedFile =
+                new MockMultipartFile(
+                        "file",
+                        "concurrent-object.txt",
+                        "text/plain",
+                        contents
+                );
+
+        ExecutorService executor =
+                Executors.newSingleThreadExecutor();
+
+        try {
+
+            Future<?> uploadFuture = executor.submit(
+                    () -> coordinatorOne.upload(
+                            uploadedFile,
+                            ownerId
+                    )
+            );
+
+            assertTrue(
+                    storageOperationStarted.await(
+                            10,
+                            TimeUnit.SECONDS
+                    ),
+                    "Coordinator 1 must reach the local storage operation."
+            );
+
+            UUID objectId = uploadingObjectId.get();
+
+            assertNotNull(objectId);
+
+            // Verify that the initial database state is committed.
+            assertEquals(
+                    ObjectStatus.UPLOADING,
+                    objectRepository.findById(objectId)
+                            .orElseThrow()
+                            .getStatus()
+            );
+
+            // Physical storage has not started yet.
+            assertFalse(
+                    Files.exists(sharedObjectsPath.resolve(objectId.toString()))
+            );
+
+            /*
+             * Coordinator 2 uses the real PostgreSQL-backed deletion
+             * coordinator instead of the mock used by the existing fixture.
+             */
+            assertThrows(
+                    ObjectStateConflictException.class,
+                    () -> realDeletionCoordinatorService.beginDeletion(objectId),
+                    "Deletion must be rejected while the object is UPLOADING."
+            );
+
+            var stillUploading = objectRepository.findById(objectId)
+                    .orElseThrow();
+
+            assertEquals(
+                    ObjectStatus.UPLOADING,
+                    stillUploading.getStatus()
+            );
+
+            assertNull(
+                    stillUploading.getDeletionLeaseToken(),
+                    "Rejected deletion must not acquire a lease."
+            );
+
+            // Resume coordinator 1's physical upload.
+            allowStorageToContinue.countDown();
+
+            uploadFuture.get(10, TimeUnit.SECONDS);
+
+            var activeObject = objectRepository.findById(objectId)
+                    .orElseThrow();
+
+            assertEquals(
+                    ObjectStatus.ACTIVE,
+                    activeObject.getStatus()
+            );
+
+            assertTrue(
+                    Files.isRegularFile(
+                            sharedObjectsPath.resolve(objectId.toString())
+                    ),
+                    "The uploaded file must exist in shared storage."
+            );
+
+        } finally {
+
+            allowStorageToContinue.countDown();
+
+            executor.shutdownNow();
+            executor.awaitTermination(5, TimeUnit.SECONDS);
+        }
+    }
+
 // USER DATABASE FIXTURE
 // =========================================================
 

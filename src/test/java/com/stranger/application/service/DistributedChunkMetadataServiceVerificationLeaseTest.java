@@ -517,6 +517,145 @@ void renewReplicaVerificationLease_shouldRejectRenewalAfterDeletionLeaseIsAcquir
     );
 }
 
+    // =========================================================
+    // DATABASE-LEVEL VERIFICATION FENCING TESTS
+    // =========================================================
+
+    @Test
+    void markReplicaVerified_shouldRejectStaleLeaseTokenAfterTakeover() {
+
+        UUID oldToken = UUID.randomUUID();
+        UUID currentToken = UUID.randomUUID();
+
+        UUID objectId = createObjectAndReplica(
+                "ACTIVE", "AVAILABLE",
+                currentToken, Instant.now().plus(Duration.ofMinutes(15)),
+                null, null, null, null
+        );
+
+        assertFalse(metadataService.markReplicaVerified(
+                objectId, 1, NODE_ID, oldToken
+        ));
+
+        assertEquals(currentToken, findVerificationState(objectId).token());
+        assertEquals("AVAILABLE", findReplicaStatus(objectId));
+    }
+
+    @Test
+    void markReplicaMissing_shouldRejectStaleLeaseTokenAfterTakeover() {
+
+        UUID oldToken = UUID.randomUUID();
+        UUID currentToken = UUID.randomUUID();
+
+        UUID objectId = createObjectAndReplica(
+                "ACTIVE", "AVAILABLE",
+                currentToken, Instant.now().plus(Duration.ofMinutes(15)),
+                null, null, null, null
+        );
+
+        assertFalse(metadataService.markReplicaMissing(
+                objectId, 1, NODE_ID, oldToken
+        ));
+
+        assertEquals(currentToken, findVerificationState(objectId).token());
+        assertEquals("AVAILABLE", findReplicaStatus(objectId));
+    }
+
+    @Test
+    void markReplicaCorrupt_shouldRejectStaleLeaseTokenAfterTakeover() {
+
+        UUID oldToken = UUID.randomUUID();
+        UUID currentToken = UUID.randomUUID();
+
+        UUID objectId = createObjectAndReplica(
+                "ACTIVE", "AVAILABLE",
+                currentToken, Instant.now().plus(Duration.ofMinutes(15)),
+                null, null, null, null
+        );
+
+        assertFalse(metadataService.markReplicaCorrupt(
+                objectId, 1, NODE_ID, oldToken
+        ));
+
+        assertEquals(currentToken, findVerificationState(objectId).token());
+        assertEquals("AVAILABLE", findReplicaStatus(objectId));
+    }
+
+    @Test
+    void markReplicaVerified_shouldRejectExpiredLease() {
+
+        UUID token = UUID.randomUUID();
+
+        UUID objectId = createObjectAndReplica(
+                "ACTIVE", "AVAILABLE",
+                token, Instant.now().minus(Duration.ofMinutes(5)),
+                null, null, null, null
+        );
+
+        assertFalse(metadataService.markReplicaVerified(
+                objectId, 1, NODE_ID, token
+        ));
+
+        assertEquals(token, findVerificationState(objectId).token());
+        assertEquals("AVAILABLE", findReplicaStatus(objectId));
+    }
+
+    @Test
+    void markReplicaMissing_shouldRejectExpiredLease() {
+
+        UUID token = UUID.randomUUID();
+
+        UUID objectId = createObjectAndReplica(
+                "ACTIVE", "AVAILABLE",
+                token, Instant.now().minus(Duration.ofMinutes(5)),
+                null, null, null, null
+        );
+
+        assertFalse(metadataService.markReplicaMissing(
+                objectId, 1, NODE_ID, token
+        ));
+
+        assertEquals(token, findVerificationState(objectId).token());
+        assertEquals("AVAILABLE", findReplicaStatus(objectId));
+    }
+
+    @Test
+    void markReplicaCorrupt_shouldRejectExpiredLease() {
+
+        UUID token = UUID.randomUUID();
+
+        UUID objectId = createObjectAndReplica(
+                "ACTIVE", "AVAILABLE",
+                token, Instant.now().minus(Duration.ofMinutes(5)),
+                null, null, null, null
+        );
+
+        assertFalse(metadataService.markReplicaCorrupt(
+                objectId, 1, NODE_ID, token
+        ));
+
+        assertEquals(token, findVerificationState(objectId).token());
+        assertEquals("AVAILABLE", findReplicaStatus(objectId));
+    }
+
+    @Test
+    void releaseReplicaVerification_shouldNotReleaseAnotherCoordinatorsLease() {
+
+        UUID oldToken = UUID.randomUUID();
+        UUID currentToken = UUID.randomUUID();
+
+        UUID objectId = createObjectAndReplica(
+                "ACTIVE", "AVAILABLE",
+                currentToken, Instant.now().plus(Duration.ofMinutes(15)),
+                null, null, null, null
+        );
+
+        assertFalse(metadataService.releaseReplicaVerification(
+                objectId, 1, NODE_ID, oldToken
+        ));
+
+        assertEquals(currentToken, findVerificationState(objectId).token());
+    }
     // DATABASE FIXTURE METHODS.
     // =========================================================
 
@@ -642,6 +781,21 @@ void renewReplicaVerificationLease_shouldRejectRenewalAfterDeletionLeaseIsAcquir
                 : Timestamp.from(instant);
     }
 
+    private String findReplicaStatus(UUID objectId) {
+
+        return jdbcTemplate.queryForObject(
+                """
+                SELECT status
+                FROM object_chunk_replicas
+                WHERE object_id = ?
+                  AND chunk_number = 1
+                  AND node_id = ?
+                """,
+                String.class,
+                objectId,
+                NODE_ID
+        );
+    }
     private VerificationLeaseState findVerificationState(UUID objectId) {
 
         // Read the persisted verification ownership information.

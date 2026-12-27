@@ -1,7 +1,6 @@
 import hashlib
 import json
 import logging
-import time
 
 from collections.abc import Sequence
 from typing import Any
@@ -274,18 +273,10 @@ class ResponseCache:
             source_type=source_type,
         )
 
+        # The Redis key already contains the complete retrieval identity.
+        # Avoid duplicating large published-version lists in the value.
         entry = {
             "response": response,
-            "timestamp": time.time(),
-            "query": query,
-            "owner_id": str(owner_id),
-            "published_versions": self._normalize_published_versions(
-                published_versions
-            ),
-            "top_doc_ids": self._normalize_ids(
-                top_doc_ids
-            ),
-            "sources": list(sources or []),
         }
 
         try:

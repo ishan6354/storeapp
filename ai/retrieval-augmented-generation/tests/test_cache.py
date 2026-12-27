@@ -128,6 +128,45 @@ class ResponseCacheTests(unittest.TestCase):
 
         self.assertEqual(first_key, second_key)
 
+    def test_cache_keys_support_10000_published_versions(self):
+
+        versions = [
+            {
+                "index_version_id": f"version-{index:05d}",
+                "attempt_number": 1,
+            }
+            for index in range(10000)
+        ]
+
+        first_key = self.cache._make_key(
+            "large collection query",
+            owner_id=self.owner_id,
+            published_versions=versions,
+        )
+
+        self.assertTrue(
+            first_key.startswith(self.cache.KEY_PREFIX + ":")
+        )
+
+        # SHA-256 keeps the Redis key a fixed size.
+        self.assertEqual(
+            len(first_key.rsplit(":", 1)[1]),
+            64,
+        )
+
+        changed_versions = [
+            dict(version) for version in versions
+        ]
+
+        changed_versions[-1]["attempt_number"] = 2
+
+        second_key = self.cache._make_key(
+            "large collection query",
+            owner_id=self.owner_id,
+            published_versions=changed_versions,
+        )
+
+        self.assertNotEqual(first_key, second_key)
     def test_set_stores_json_with_ttl(self):
 
         result = self.cache.set(
@@ -154,13 +193,10 @@ class ResponseCacheTests(unittest.TestCase):
         )
 
         self.assertEqual(
-            entry["owner_id"],
-            self.owner_id,
-        )
-
-        self.assertEqual(
-            entry["published_versions"],
-            self.published_versions,
+            entry,
+            {
+                "response": "Cached response.",
+            },
         )
 
     def test_get_returns_cached_metadata(self):
