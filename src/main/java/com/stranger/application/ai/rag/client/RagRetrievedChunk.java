@@ -11,6 +11,7 @@ public record RagRetrievedChunk(
         UUID ownerId,
         UUID objectId,
         UUID indexVersionId,
+        int attemptNumber,
         String documentChecksum,
         String sourceType,
         String filename,

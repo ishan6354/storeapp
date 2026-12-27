@@ -1,4 +1,9 @@
 import logging
+import tempfile
+
+from pathlib import Path
+from typing import Literal
+from uuid import UUID
 from app.cache import ResponseCache
 from contextlib import asynccontextmanager
 from dotenv import load_dotenv
@@ -7,8 +12,11 @@ from services.retrieval_service import RetrievalService
 from fastapi import (
     Depends,
     FastAPI,
+    File,
+    Form,
     HTTPException,
     Request,
+    UploadFile,
 )
 
 from app.auth import require_internal_service
@@ -16,19 +24,47 @@ from app.auth import require_internal_service
 from app.schemas import (
     DeleteIndexVersionRequest,
     DeleteIndexVersionResponse,
+    IndexDocumentResponse,
     RetrievalRequest,
     RetrievalResponse,
 )
 
 from config.config import get_settings
 
+from parsers.base import DocumentParseError
+from parsers.registry import DocumentParserRegistry
+
 from services.embedding_service import EmbeddingService
+from services.ingestion_service import (
+    DocumentChecksumMismatchError,
+    IngestionService,
+    IngestionServiceError,
+)
+from services.indexing_lifecycle import (
+    IndexingAttemptStale,
+    IndexingLifecycleCoordinator,
+    IndexingLifecycleUnavailable,
+    IndexingVersionTerminal,
+)
 from services.vector_store import VectorStore, VectorStoreError
+from utils.chunking import DocumentChunker
 
 
 load_dotenv()
 
 logger = logging.getLogger(__name__)
+
+# Match StoreApp's Spring multipart max-file-size: 100MB.
+MAX_INDEXING_UPLOAD_BYTES = 100 * 1024 * 1024
+
+# Uploads are copied and processed in bounded blocks.
+INDEXING_UPLOAD_BUFFER_SIZE = 64 * 1024
+
+SUPPORTED_INDEXING_EXTENSIONS = frozenset({
+    ".pdf",
+    ".txt",
+    ".md",
+})
 
 
 # ================================================================
@@ -43,6 +79,8 @@ async def lifespan(app: FastAPI):
     embedding_service = None
     vector_store = None
     response_cache = None
+    ingestion_service = None
+    indexing_lifecycle = None
 
     app.state.ready = False
 
@@ -54,6 +92,18 @@ async def lifespan(app: FastAPI):
             raise RuntimeError(
                 "STOREAPP_RAG_SHARED_TOKEN is not configured."
             )
+
+        # Mandatory Redis coordination for indexing lifecycle.
+        indexing_lifecycle = IndexingLifecycleCoordinator(
+            redis_url=settings.redis_url,
+        )
+
+        indexing_lifecycle.ping()
+        indexing_lifecycle.verify_durable_configuration()
+
+        logger.info(
+            "Indexing lifecycle coordination initialized."
+        )
 
             # --------------------------------------------------------
         # REDIS RESPONSE CACHE
@@ -104,6 +154,20 @@ async def lifespan(app: FastAPI):
         )
 
         # --------------------------------------------------------
+        # DOCUMENT INGESTION PIPELINE
+        # --------------------------------------------------------
+
+        parser_registry = DocumentParserRegistry()
+        document_chunker = DocumentChunker()
+
+        ingestion_service = IngestionService(
+            parser_registry=parser_registry,
+            chunker=document_chunker,
+            embedding_service=embedding_service,
+            vector_store=vector_store,
+        )
+
+        # --------------------------------------------------------
         # APPLICATION STATE
         # --------------------------------------------------------
 
@@ -112,6 +176,8 @@ async def lifespan(app: FastAPI):
         app.state.vector_store = vector_store
         app.state.response_cache = response_cache
         app.state.retrieval_service = retrieval_service
+        app.state.ingestion_service = ingestion_service
+        app.state.indexing_lifecycle = indexing_lifecycle
 
         app.state.ready = True
 
@@ -123,11 +189,13 @@ async def lifespan(app: FastAPI):
 
     finally:
 
+        app.state.ready = False
+
         if response_cache is not None:
             response_cache.close()
 
-
-        app.state.ready = False
+        if indexing_lifecycle is not None:
+            indexing_lifecycle.close()
 
         if vector_store is not None:
             vector_store.close()
@@ -200,6 +268,17 @@ async def readiness(request: Request):
             detail="Qdrant is not available.",
         )
 
+    try:
+
+        request.app.state.indexing_lifecycle.ping()
+
+    except IndexingLifecycleUnavailable as exception:
+
+        raise HTTPException(
+            status_code=503,
+            detail="Indexing lifecycle coordination is unavailable.",
+        ) from exception
+
     redis_available = request.app.state.response_cache.ping()
 
     return {
@@ -209,6 +288,7 @@ async def readiness(request: Request):
             "qdrant": "UP",
             "embedding_client": "INITIALIZED",
             "internal_authentication": "CONFIGURED",
+            "redis_coordination": "UP",
         },
         "redis_cache": (
             "UP" if redis_available else "DEGRADED"
@@ -224,7 +304,7 @@ async def readiness(request: Request):
     "/api/v1/rag/documents/delete",
     response_model=DeleteIndexVersionResponse,
 )
-async def delete_index_version(
+def delete_index_version(
         body: DeleteIndexVersionRequest,
         request: Request,
         _: None = Depends(require_internal_service),
@@ -237,17 +317,31 @@ async def delete_index_version(
     """
 
     vector_store = request.app.state.vector_store
+    lifecycle = request.app.state.indexing_lifecycle
 
     try:
 
-        deleted_points = vector_store.delete_index_version(
-            owner_id=str(body.owner_id),
-            object_id=str(body.object_id),
-            index_version_id=str(body.index_version_id),
-            source_type=body.source_type,
+        with lifecycle.terminal_cleanup(body.index_version_id):
+
+            deleted_points = vector_store.delete_index_version(
+                owner_id=str(body.owner_id),
+                object_id=str(body.object_id),
+                index_version_id=str(body.index_version_id),
+                source_type=body.source_type,
+            )
+
+    except IndexingLifecycleUnavailable as exception:
+
+        logger.exception(
+            "Unable to establish the terminal indexing fence."
         )
 
-    except VectorStoreError:
+        raise HTTPException(
+            status_code=503,
+            detail="Indexing lifecycle coordination is unavailable.",
+        ) from exception
+
+    except VectorStoreError as exception:
 
         logger.exception(
             "Unable to delete Qdrant indexing version."
@@ -256,13 +350,229 @@ async def delete_index_version(
         raise HTTPException(
             status_code=503,
             detail="Qdrant cleanup is temporarily unavailable.",
-        )
+        ) from exception
 
     return DeleteIndexVersionResponse(
         index_version_id=body.index_version_id,
         deleted_points=deleted_points,
         status="COMPLETED",
     )
+# ================================================================
+# DOCUMENT INDEXING
+# ================================================================
+
+@app.post(
+    "/api/v1/rag/documents/index",
+    response_model=IndexDocumentResponse,
+)
+def index_document(
+        request: Request,
+        document: UploadFile = File(...),
+        owner_id: UUID = Form(...),
+        object_id: UUID = Form(...),
+        ai_job_id: UUID = Form(...),
+        index_version_id: UUID = Form(...),
+        attempt_number: int = Form(..., ge=1),
+        document_checksum: str = Form(..., min_length=64, max_length=64),
+        source_type: Literal["document"] = Form("document"),
+        _: None = Depends(require_internal_service),
+):
+    """
+    Index one document belonging to a StoreApp object.
+
+    The coordinator supplies trusted object metadata and the exact
+    indexing attempt. The upload is copied to a temporary file in
+    bounded blocks before IngestionService processes it.
+    """
+
+    temporary_path = None
+
+    try:
+
+        # --------------------------------------------------------
+        # 1. VALIDATE ORIGINAL FILENAME
+        # --------------------------------------------------------
+
+        filename = document.filename or ""
+
+        if (
+                not filename
+                or len(filename) > 255
+                or filename in {".", ".."}
+                or "/" in filename
+                or "\\" in filename
+                or "\x00" in filename
+                or "\r" in filename
+                or "\n" in filename
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail="A valid original document filename is required.",
+            )
+
+        extension = Path(filename).suffix.lower()
+
+        if extension not in SUPPORTED_INDEXING_EXTENSIONS:
+            raise HTTPException(
+                status_code=415,
+                detail="Only PDF, TXT and Markdown documents are supported.",
+            )
+
+        # --------------------------------------------------------
+        # 2. COPY UPLOAD TO TEMPORARY STORAGE
+        # --------------------------------------------------------
+
+        total_bytes = 0
+
+        with tempfile.NamedTemporaryFile(
+                prefix="storeapp-rag-",
+                suffix=".upload",
+                delete=False,
+        ) as temporary_file:
+
+            temporary_path = Path(temporary_file.name)
+
+            while True:
+
+                block = document.file.read(
+                    INDEXING_UPLOAD_BUFFER_SIZE
+                )
+
+                if not block:
+                    break
+
+                total_bytes += len(block)
+
+                if total_bytes > MAX_INDEXING_UPLOAD_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail="Document exceeds the 100 MB upload limit.",
+                    )
+
+                temporary_file.write(block)
+
+        if total_bytes <= 0:
+            raise HTTPException(
+                status_code=422,
+                detail="Document cannot be empty.",
+            )
+
+        # --------------------------------------------------------
+        # 3. EXECUTE THE EXISTING INGESTION PIPELINE
+        # --------------------------------------------------------
+
+        try:
+
+            with request.app.state.indexing_lifecycle.indexing(
+                str(index_version_id),
+                attempt_number,
+            ):
+
+                result = request.app.state.ingestion_service.ingest_document(
+                    owner_id=str(owner_id),
+                    object_id=str(object_id),
+                    index_version_id=str(index_version_id),
+                    filename=filename,
+                    file_path=temporary_path,
+                    expected_checksum=document_checksum,
+                    source_type=source_type,
+                    attempt_number=attempt_number,
+                )
+
+        except IndexingVersionTerminal as exception:
+
+            raise HTTPException(
+                status_code=409,
+                detail="This indexing version is permanently terminal.",
+            ) from exception
+
+        except IndexingAttemptStale as exception:
+
+            raise HTTPException(
+                status_code=409,
+                detail=str(exception),
+            ) from exception
+
+        except IndexingLifecycleUnavailable as exception:
+
+            logger.exception(
+                "Indexing lifecycle coordination is unavailable."
+            )
+
+            raise HTTPException(
+                status_code=503,
+                detail="Indexing lifecycle coordination is unavailable.",
+            ) from exception
+
+        return IndexDocumentResponse(
+            owner_id=owner_id,
+            object_id=object_id,
+            ai_job_id=ai_job_id,
+            index_version_id=index_version_id,
+            attempt_number=result.attempt_number,
+            filename=result.filename,
+            document_checksum=result.document_checksum,
+            chunks_indexed=result.chunks_indexed,
+            bytes_indexed=result.bytes_indexed,
+            source_type="document",
+            status="COMPLETED",
+        )
+
+    except HTTPException:
+        raise
+
+    except DocumentChecksumMismatchError as exception:
+
+        raise HTTPException(
+            status_code=422,
+            detail="Document checksum does not match StoreApp metadata.",
+        ) from exception
+
+    except (DocumentParseError, IngestionServiceError, ValueError) as exception:
+
+        logger.warning(
+            "Document indexing was rejected: %s",
+            exception,
+        )
+
+        raise HTTPException(
+            status_code=422,
+            detail=str(exception),
+        ) from exception
+
+    except VectorStoreError as exception:
+
+        logger.exception("Qdrant document indexing failed.")
+
+        raise HTTPException(
+            status_code=503,
+            detail="Document indexing storage is temporarily unavailable.",
+        ) from exception
+
+    except Exception as exception:
+
+        logger.exception("Unexpected document indexing failure.")
+
+        raise HTTPException(
+            status_code=503,
+            detail="Document indexing is temporarily unavailable.",
+        ) from exception
+
+    finally:
+
+        # Remove the temporary file on success and every failure path.
+        if temporary_path is not None:
+
+            try:
+                temporary_path.unlink(missing_ok=True)
+
+            except OSError:
+                logger.exception(
+                    "Unable to remove temporary indexing upload: %s",
+                    temporary_path,
+                )
+
+
 # ================================================================
 # DOCUMENT RETRIEVAL
 # ================================================================
@@ -280,7 +590,7 @@ def retrieve_documents(
     Retrieve relevant chunks for the authenticated StoreApp coordinator.
 
     The coordinator is responsible for supplying the owner's
-    currently published PostgreSQL indexing versions.
+    currently published PostgreSQL indexing versions and attempts.
     """
 
     retrieval_service = request.app.state.retrieval_service
@@ -290,9 +600,12 @@ def retrieve_documents(
         results, cache_hit = retrieval_service.retrieve(
             query=body.query,
             owner_id=str(body.owner_id),
-            index_version_ids=[
-                str(version_id)
-                for version_id in body.index_version_ids
+            published_versions=[
+                {
+                    "index_version_id": str(version.index_version_id),
+                    "attempt_number": version.attempt_number,
+                }
+                for version in body.published_versions
             ],
             object_ids=(
                 [

@@ -33,6 +33,21 @@ class RagClientLiveRetrievalIntegrationTest {
                 requiredEnvironmentVariable("RAG_LIVE_VERSION_ID")
         );
 
+        String configuredAttemptNumber =
+                System.getenv("RAG_LIVE_ATTEMPT_NUMBER");
+
+        int attemptNumber =
+                configuredAttemptNumber == null
+                        || configuredAttemptNumber.isBlank()
+                        ? 1
+                        : Integer.parseInt(configuredAttemptNumber);
+
+        if (attemptNumber < 1) {
+            throw new IllegalArgumentException(
+                    "RAG_LIVE_ATTEMPT_NUMBER must be positive."
+            );
+        }
+
         String query = requiredEnvironmentVariable(
                 "RAG_LIVE_QUERY"
         );
@@ -54,7 +69,7 @@ class RagClientLiveRetrievalIntegrationTest {
                     client.retrieve(
                             ownerId,
                             query,
-                            List.of(versionId),
+                            List.of(new RagPublishedVersion(versionId, attemptNumber)),
                             List.of(objectId),
                             5,
                             "document"
@@ -73,6 +88,7 @@ class RagClientLiveRetrievalIntegrationTest {
             assertEquals(ownerId, firstChunk.ownerId());
             assertEquals(objectId, firstChunk.objectId());
             assertEquals(versionId, firstChunk.indexVersionId());
+            assertEquals(attemptNumber, firstChunk.attemptNumber());
 
             assertEquals(
                     expectedText,
@@ -84,7 +100,7 @@ class RagClientLiveRetrievalIntegrationTest {
                     client.retrieve(
                             ownerId,
                             query,
-                            List.of(versionId),
+                            List.of(new RagPublishedVersion(versionId, attemptNumber)),
                             List.of(objectId),
                             5,
                             "document"

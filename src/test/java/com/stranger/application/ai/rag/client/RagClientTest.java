@@ -2,6 +2,7 @@ package com.stranger.application.ai.rag.client;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
@@ -12,6 +13,9 @@ import org.springframework.web.client.RestClient;
 import org.springframework.util.StreamUtils;
 
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -38,9 +42,15 @@ class RagClientTest {
     private static final UUID VERSION_ID =
             UUID.fromString("33333333-3333-3333-3333-333333333333");
 
+    private static final UUID AI_JOB_ID =
+            UUID.fromString("44444444-4444-4444-4444-444444444444");
+
     private RagClient ragClient;
 
     private MockRestServiceServer server;
+
+    @TempDir
+    private Path tempDirectory;
 
     @BeforeEach
     void setUp() {
@@ -203,6 +213,118 @@ class RagClientTest {
     }
 
     @Test
+    void shouldSendExactPublishedVersionAttemptAndParseIt() {
+
+        server.expect(
+                        once(),
+                        requestTo(BASE_URL + "/api/v1/rag/retrieve")
+                )
+                .andExpect(method(HttpMethod.POST))
+                .andExpect(header(
+                        "Authorization",
+                        "Bearer " + TOKEN
+                ))
+                .andExpect(content().json(
+                        """
+                        {
+                            "query": "summarize my documents",
+                            "owner_id": "11111111-1111-1111-1111-111111111111",
+                            "published_versions": [
+                                {
+                                    "index_version_id": "33333333-3333-3333-3333-333333333333",
+                                    "attempt_number": 2
+                                }
+                            ],
+                            "object_ids": [
+                                "22222222-2222-2222-2222-222222222222"
+                            ],
+                            "top_k": 5,
+                            "source_type": "document"
+                        }
+                        """
+                ))
+                .andRespond(withSuccess(
+                        """
+                        {
+                            "results": [
+                                {
+                                    "id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+                                    "score": 0.98,
+                                    "owner_id": "11111111-1111-1111-1111-111111111111",
+                                    "object_id": "22222222-2222-2222-2222-222222222222",
+                                    "index_version_id": "33333333-3333-3333-3333-333333333333",
+                                    "attempt_number": 2,
+                                    "source_type": "document",
+                                    "text": "Published attempt content.",
+                                    "source_locations": []
+                                }
+                            ],
+                            "cache_hit": false
+                        }
+                        """,
+                        MediaType.APPLICATION_JSON
+                ));
+
+        RagRetrievalResponse response = ragClient.retrieve(
+                OWNER_ID,
+                "summarize my documents",
+                List.of(new RagPublishedVersion(VERSION_ID, 2)),
+                List.of(OBJECT_ID),
+                5,
+                "document"
+        );
+
+        assertEquals(1, response.results().size());
+        assertEquals(2, response.results().get(0).attemptNumber());
+
+        server.verify();
+    }
+
+    @Test
+    void shouldRejectChunkFromDifferentPublishedAttempt() {
+
+        server.expect(
+                        once(),
+                        requestTo(BASE_URL + "/api/v1/rag/retrieve")
+                )
+                .andRespond(withSuccess(
+                        """
+                        {
+                            "results": [
+                                {
+                                    "id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+                                    "score": 0.98,
+                                    "owner_id": "11111111-1111-1111-1111-111111111111",
+                                    "object_id": "22222222-2222-2222-2222-222222222222",
+                                    "index_version_id": "33333333-3333-3333-3333-333333333333",
+                                    "attempt_number": 1,
+                                    "source_type": "document",
+                                    "text": "Stale attempt content.",
+                                    "source_locations": []
+                                }
+                            ],
+                            "cache_hit": false
+                        }
+                        """,
+                        MediaType.APPLICATION_JSON
+                ));
+
+        assertThrows(
+                IllegalStateException.class,
+                () -> ragClient.retrieve(
+                        OWNER_ID,
+                        "summarize my documents",
+                        List.of(new RagPublishedVersion(VERSION_ID, 2)),
+                        List.of(OBJECT_ID),
+                        5,
+                        "document"
+                )
+        );
+
+        server.verify();
+    }
+
+    @Test
     void shouldRejectMissingSharedToken() {
 
         RagClient unconfiguredClient = new RagClient(
@@ -221,4 +343,240 @@ class RagClientTest {
                 )
         );
     }
+
+    private String indexingResponse(
+            int attemptNumber,
+            String checksum,
+            long bytes
+    ) {
+
+        return "{"
+                + "\"owner_id\":\"" + OWNER_ID + "\","
+                + "\"object_id\":\"" + OBJECT_ID + "\","
+                + "\"ai_job_id\":\"" + AI_JOB_ID + "\","
+                + "\"index_version_id\":\"" + VERSION_ID + "\","
+                + "\"attempt_number\":" + attemptNumber + ","
+                + "\"filename\":\"notes.txt\","
+                + "\"document_checksum\":\"" + checksum + "\","
+                + "\"chunks_indexed\":4,"
+                + "\"bytes_indexed\":" + bytes + ","
+                + "\"source_type\":\"document\","
+                + "\"status\":\"COMPLETED\""
+                + "}";
+    }
+
+
+    @Test
+    void shouldUploadDocumentAndValidateIndexingResponse()
+            throws Exception {
+
+        Path document = tempDirectory.resolve("notes.txt");
+        Files.writeString(document, "RAG indexing test document.");
+
+        long expectedBytes = Files.size(document);
+        String checksum = "a".repeat(64);
+
+        server.expect(
+                        once(),
+                        requestTo(BASE_URL + "/api/v1/rag/documents/index")
+                )
+                .andExpect(method(HttpMethod.POST))
+                .andExpect(header(
+                        "Authorization",
+                        "Bearer " + TOKEN
+                ))
+                .andExpect(content().contentTypeCompatibleWith(
+                        MediaType.MULTIPART_FORM_DATA
+                ))
+                .andExpect(content().string(
+                        org.hamcrest.Matchers.allOf(
+                                org.hamcrest.Matchers.containsString(
+                                        "name=\"document\""
+                                ),
+                                org.hamcrest.Matchers.containsString(
+                                        "filename=\"notes.txt\""
+                                ),
+                                org.hamcrest.Matchers.containsString(
+                                        OWNER_ID.toString()
+                                ),
+                                org.hamcrest.Matchers.containsString(
+                                        OBJECT_ID.toString()
+                                ),
+                                org.hamcrest.Matchers.containsString(
+                                        AI_JOB_ID.toString()
+                                ),
+                                org.hamcrest.Matchers.containsString(
+                                        VERSION_ID.toString()
+                                ),
+                                org.hamcrest.Matchers.containsString(
+                                        checksum
+                                )
+                        )
+                ))
+                .andRespond(withSuccess(
+                        indexingResponse(2, checksum, expectedBytes),
+                        MediaType.APPLICATION_JSON
+                ));
+
+        RagIndexingResponse response = ragClient.indexDocument(
+                document,
+                "notes.txt",
+                OWNER_ID,
+                OBJECT_ID,
+                AI_JOB_ID,
+                VERSION_ID,
+                2,
+                checksum,
+                expectedBytes
+        );
+
+        assertEquals(OWNER_ID, response.ownerId());
+        assertEquals(OBJECT_ID, response.objectId());
+        assertEquals(AI_JOB_ID, response.aiJobId());
+        assertEquals(VERSION_ID, response.indexVersionId());
+        assertEquals(2, response.attemptNumber());
+        assertEquals(4, response.chunksIndexed());
+        assertEquals(expectedBytes, response.bytesIndexed());
+        assertEquals("COMPLETED", response.status());
+
+        server.verify();
+    }
+
+
+    @Test
+    void shouldRejectIndexingResponseWithDifferentAttempt()
+            throws Exception {
+
+        Path document = tempDirectory.resolve("notes.txt");
+        Files.writeString(document, "Test document.");
+
+        long expectedBytes = Files.size(document);
+        String checksum = "a".repeat(64);
+
+        server.expect(
+                        once(),
+                        requestTo(BASE_URL + "/api/v1/rag/documents/index")
+                )
+                .andRespond(withSuccess(
+                        indexingResponse(1, checksum, expectedBytes),
+                        MediaType.APPLICATION_JSON
+                ));
+
+        assertThrows(
+                IllegalStateException.class,
+                () -> ragClient.indexDocument(
+                        document,
+                        "notes.txt",
+                        OWNER_ID,
+                        OBJECT_ID,
+                        AI_JOB_ID,
+                        VERSION_ID,
+                        2,
+                        checksum,
+                        expectedBytes
+                )
+        );
+
+        server.verify();
+    }
+
+
+    @Test
+    void shouldRejectDocumentWhenActualSizeDiffersFromExpectedSize()
+            throws Exception {
+
+        Path document = tempDirectory.resolve("notes.txt");
+        Files.writeString(document, "Test document.");
+
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> ragClient.indexDocument(
+                        document,
+                        "notes.txt",
+                        OWNER_ID,
+                        OBJECT_ID,
+                        AI_JOB_ID,
+                        VERSION_ID,
+                        1,
+                        "a".repeat(64),
+                        9999
+                )
+        );
+
+        server.verify();
+    }
+
+
+    @Test
+    void shouldRejectIndexingWhenSharedTokenIsMissing()
+            throws Exception {
+
+        RagClient unconfiguredClient = new RagClient(
+                RestClient.builder()
+                        .baseUrl(BASE_URL)
+                        .build(),
+                ""
+        );
+
+        Path document = tempDirectory.resolve("notes.txt");
+        Files.writeString(document, "Test document.");
+
+        assertThrows(
+                IllegalStateException.class,
+                () -> unconfiguredClient.indexDocument(
+                        document,
+                        "notes.txt",
+                        OWNER_ID,
+                        OBJECT_ID,
+                        AI_JOB_ID,
+                        VERSION_ID,
+                        1,
+                        "a".repeat(64),
+                        Files.size(document)
+                )
+        );
+    }
+
+
+    @Test
+    void shouldRejectInvalidIndexingResponseChecksum()
+            throws Exception {
+
+        Path document = tempDirectory.resolve("notes.txt");
+        Files.writeString(document, "Test document.");
+
+        long expectedBytes = Files.size(document);
+        String checksum = "a".repeat(64);
+
+        server.expect(
+                        once(),
+                        requestTo(BASE_URL + "/api/v1/rag/documents/index")
+                )
+                .andRespond(withSuccess(
+                        indexingResponse(
+                                1,
+                                "b".repeat(64),
+                                expectedBytes
+                        ),
+                        MediaType.APPLICATION_JSON
+                ));
+
+        assertThrows(
+                IllegalStateException.class,
+                () -> ragClient.indexDocument(
+                        document,
+                        "notes.txt",
+                        OWNER_ID,
+                        OBJECT_ID,
+                        AI_JOB_ID,
+                        VERSION_ID,
+                        1,
+                        checksum,
+                        expectedBytes
+                )
+        );
+
+        server.verify();
+    }
+
 }

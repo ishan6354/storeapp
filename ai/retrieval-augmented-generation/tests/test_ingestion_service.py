@@ -144,6 +144,7 @@ class FakeVectorStore:
         self.received_chunks = []
 
         self.received_index_version_id = None
+        self.received_attempt_number = None
 
     def upsert_chunks(
             self,
@@ -154,6 +155,7 @@ class FakeVectorStore:
             filename,
             chunks_with_embeddings,
             source_type="document",
+            attempt_number=1,
     ):
 
         if self.fail_upsert:
@@ -163,6 +165,7 @@ class FakeVectorStore:
             )
 
         self.received_index_version_id = index_version_id
+        self.received_attempt_number = attempt_number
 
         # Consume the iterable, simulating Qdrant receiving
         # and processing all the embedded chunks.
@@ -253,7 +256,7 @@ class IngestionServiceTests(unittest.TestCase):
     # COMMON TEST HELPER
     # ============================================================
 
-    def _ingest(self):
+    def _ingest(self, attempt_number=1):
 
         return self.service.ingest_document(
             owner_id="owner-123",
@@ -262,6 +265,7 @@ class IngestionServiceTests(unittest.TestCase):
             filename="document.txt",
             file_path=self.document_path,
             expected_checksum=self.checksum,
+            attempt_number=attempt_number,
         )
 
     # ============================================================
@@ -322,6 +326,28 @@ class IngestionServiceTests(unittest.TestCase):
         self.assertEqual(
             self.vector_store.received_index_version_id,
             self.index_version_id,
+        )
+
+    # ============================================================
+    def test_attempt_number_reaches_vector_store(self):
+
+        result = self._ingest(attempt_number=2)
+
+        self.assertEqual(result.attempt_number, 2)
+
+        self.assertEqual(
+            self.vector_store.received_attempt_number,
+            2,
+        )
+
+    def test_invalid_attempt_number_is_rejected(self):
+
+        with self.assertRaises(ValueError):
+            self._ingest(attempt_number=0)
+
+        self.assertEqual(
+            self.vector_store.received_chunks,
+            [],
         )
 
     # ============================================================

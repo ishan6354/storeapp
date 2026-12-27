@@ -35,6 +35,23 @@ public interface DocumentIndexVersionRepository
     Optional<DocumentIndexVersion> findByAiJobId(UUID aiJobId);
 
 
+    /**
+     * Locks the manifest associated with an AI job.
+     *
+     * Terminal AI-job transitions use this lookup so manifest
+     * failure and cleanup scheduling occur transactionally.
+     */
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("""
+        SELECT indexVersion
+        FROM DocumentIndexVersion indexVersion
+        WHERE indexVersion.aiJobId = :aiJobId
+        """)
+    Optional<DocumentIndexVersion> findByAiJobIdForUpdate(
+            @Param("aiJobId") UUID aiJobId
+    );
+
+
     // ============================================================
     // FIND A VERSION BELONGING TO A USER
     // ============================================================

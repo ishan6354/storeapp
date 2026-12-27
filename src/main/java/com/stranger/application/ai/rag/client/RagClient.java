@@ -2,19 +2,26 @@ package com.stranger.application.ai.rag.client;
 
 import tools.jackson.databind.JsonNode;
 
+import org.springframework.core.io.FileSystemResource;
+
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.MediaType;
+import org.springframework.http.client.MultipartBodyBuilder;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -29,6 +36,7 @@ import java.util.UUID;
 public class RagClient {
 
     private final RestClient restClient;
+    private final RestClient indexingRestClient;
     private final String sharedToken;
 
     @Autowired
@@ -39,11 +47,21 @@ public class RagClient {
             String baseUrl,
 
             @Value("${storeapp.rag.shared-token:}")
-            String sharedToken
+            String sharedToken,
+
+            @Value("${storeapp.rag.indexing-read-timeout-seconds:600}")
+            long indexingReadTimeoutSeconds
     ) {
+
+        if (indexingReadTimeoutSeconds <= 0) {
+            throw new IllegalArgumentException(
+                    "RAG indexing read timeout must be positive."
+            );
+        }
 
         this.sharedToken = sharedToken;
 
+        // Keep retrieval and deletion requests on their existing timeout.
         SimpleClientHttpRequestFactory requestFactory =
                 new SimpleClientHttpRequestFactory();
 
@@ -54,6 +72,37 @@ public class RagClient {
                 .baseUrl(baseUrl)
                 .requestFactory(requestFactory)
                 .build();
+
+        // Document indexing can take considerably longer than retrieval.
+        SimpleClientHttpRequestFactory indexingRequestFactory =
+                new SimpleClientHttpRequestFactory();
+
+        indexingRequestFactory.setConnectTimeout(Duration.ofSeconds(5));
+
+        indexingRequestFactory.setReadTimeout(
+                Duration.ofSeconds(indexingReadTimeoutSeconds)
+        );
+
+        this.indexingRestClient = builder.clone()
+                .baseUrl(baseUrl)
+                .requestFactory(indexingRequestFactory)
+                .build();
+    }
+
+    /**
+     * Compatibility constructor for direct client construction in tests.
+     */
+    public RagClient(
+            RestClient.Builder builder,
+            String baseUrl,
+            String sharedToken
+    ) {
+        this(
+                builder,
+                baseUrl,
+                sharedToken,
+                600L
+        );
     }
 
     /**
@@ -64,11 +113,373 @@ public class RagClient {
             String sharedToken
     ) {
         this.restClient = restClient;
+        this.indexingRestClient = restClient;
         this.sharedToken = sharedToken;
     }
 
     public boolean isConfigured() {
         return sharedToken != null && !sharedToken.isBlank();
+    }
+
+
+    /**
+     * Uploads one document to the Python RAG indexing endpoint.
+     *
+     * The request is file-backed so the document is not loaded
+     * completely into Java heap memory.
+     *
+     * The response is checked against the original request before
+     * it can be used by the indexing worker.
+     */
+    public RagIndexingResponse indexDocument(
+            Path documentPath,
+            String filename,
+            UUID ownerId,
+            UUID objectId,
+            UUID aiJobId,
+            UUID indexVersionId,
+            int attemptNumber,
+            String documentChecksum,
+            long expectedBytes
+    ) {
+
+        if (!isConfigured()) {
+            throw new IllegalStateException(
+                    "STOREAPP_RAG_SHARED_TOKEN is not configured."
+            );
+        }
+
+        if (documentPath == null
+                || ownerId == null
+                || objectId == null
+                || aiJobId == null
+                || indexVersionId == null) {
+
+            throw new IllegalArgumentException(
+                    "Document path and all indexing identifiers are required."
+            );
+        }
+
+        if (attemptNumber < 1) {
+            throw new IllegalArgumentException(
+                    "Indexing attempt number must be positive."
+            );
+        }
+
+        if (expectedBytes <= 0) {
+            throw new IllegalArgumentException(
+                    "Expected document size must be positive."
+            );
+        }
+
+        if (filename == null
+                || filename.isBlank()
+                || filename.length() > 255
+                || filename.equals(".")
+                || filename.equals("..")
+                || filename.contains("/")
+                || filename.contains("\\")
+                || filename.indexOf('\0') >= 0
+                || filename.indexOf('\r') >= 0
+                || filename.indexOf('\n') >= 0) {
+
+            throw new IllegalArgumentException(
+                    "Invalid original document filename."
+            );
+        }
+
+        String normalizedFilename =
+                filename.toLowerCase(Locale.ROOT);
+
+        int extensionSeparator = normalizedFilename.lastIndexOf('.');
+
+        if (extensionSeparator <= 0) {
+            throw new IllegalArgumentException(
+                    "Document must have a supported extension."
+            );
+        }
+
+        String extension =
+                normalizedFilename.substring(extensionSeparator + 1);
+
+        if (!extension.equals("pdf")
+                && !extension.equals("txt")
+                && !extension.equals("md")) {
+
+            throw new IllegalArgumentException(
+                    "Only PDF, TXT and Markdown documents are supported."
+            );
+        }
+
+        if (documentChecksum == null
+                || !documentChecksum.matches("[0-9a-fA-F]{64}")) {
+
+            throw new IllegalArgumentException(
+                    "A valid SHA-256 document checksum is required."
+            );
+        }
+
+        if (!Files.isRegularFile(documentPath)) {
+            throw new IllegalArgumentException(
+                    "Document path does not reference a regular file."
+            );
+        }
+
+        final long actualBytes;
+
+        try {
+            actualBytes = Files.size(documentPath);
+        } catch (IOException exception) {
+            throw new IllegalStateException(
+                    "Unable to inspect the document before indexing.",
+                    exception
+            );
+        }
+
+        if (actualBytes <= 0 || actualBytes != expectedBytes) {
+            throw new IllegalArgumentException(
+                    "Temporary document size does not match StoreApp metadata."
+            );
+        }
+
+        String normalizedChecksum =
+                documentChecksum.toLowerCase(Locale.ROOT);
+
+        MultipartBodyBuilder bodyBuilder =
+                new MultipartBodyBuilder();
+
+        bodyBuilder.part(
+                "document",
+                new FileSystemResource(documentPath)
+        )
+                .filename(filename)
+                .contentType(MediaType.APPLICATION_OCTET_STREAM);
+
+        bodyBuilder.part("owner_id", ownerId.toString());
+        bodyBuilder.part("object_id", objectId.toString());
+        bodyBuilder.part("ai_job_id", aiJobId.toString());
+        bodyBuilder.part("index_version_id", indexVersionId.toString());
+        bodyBuilder.part("attempt_number", attemptNumber);
+        bodyBuilder.part("document_checksum", normalizedChecksum);
+        bodyBuilder.part("source_type", "document");
+
+        try {
+
+            JsonNode response = indexingRestClient.post()
+                    .uri("/api/v1/rag/documents/index")
+                    .contentType(MediaType.MULTIPART_FORM_DATA)
+                    .header(
+                            "Authorization",
+                            "Bearer " + sharedToken
+                    )
+                    .body(bodyBuilder.build())
+                    .retrieve()
+                    .body(JsonNode.class);
+
+            return parseIndexingResponse(
+                    response,
+                    ownerId,
+                    objectId,
+                    aiJobId,
+                    indexVersionId,
+                    attemptNumber,
+                    filename,
+                    normalizedChecksum,
+                    expectedBytes
+            );
+
+        } catch (RestClientException exception) {
+
+            throw new IllegalStateException(
+                    "Unable to index the document using Python RAG.",
+                    exception
+            );
+        }
+    }
+
+    /**
+     * Validates the Python indexing response against the submitted request.
+     */
+    private RagIndexingResponse parseIndexingResponse(
+            JsonNode response,
+            UUID expectedOwnerId,
+            UUID expectedObjectId,
+            UUID expectedAiJobId,
+            UUID expectedVersionId,
+            int expectedAttemptNumber,
+            String expectedFilename,
+            String expectedChecksum,
+            long expectedBytes
+    ) {
+
+        if (response == null) {
+            throw invalidIndexingResponse(
+                    "Python RAG returned an empty response."
+            );
+        }
+
+        UUID ownerId = requiredIndexingUuid(response, "owner_id");
+        UUID objectId = requiredIndexingUuid(response, "object_id");
+        UUID aiJobId = requiredIndexingUuid(response, "ai_job_id");
+
+        UUID indexVersionId =
+                requiredIndexingUuid(response, "index_version_id");
+
+        int attemptNumber =
+                requiredIndexingPositiveInteger(response, "attempt_number");
+
+        String filename =
+                requiredIndexingText(response, "filename");
+
+        String checksum =
+                requiredIndexingText(response, "document_checksum");
+
+        int chunksIndexed =
+                requiredIndexingPositiveInteger(response, "chunks_indexed");
+
+        long bytesIndexed =
+                requiredIndexingPositiveLong(response, "bytes_indexed");
+
+        String sourceType =
+                requiredIndexingText(response, "source_type");
+
+        String status =
+                requiredIndexingText(response, "status");
+
+        if (!expectedOwnerId.equals(ownerId)
+                || !expectedObjectId.equals(objectId)
+                || !expectedAiJobId.equals(aiJobId)
+                || !expectedVersionId.equals(indexVersionId)
+                || expectedAttemptNumber != attemptNumber) {
+
+            throw invalidIndexingResponse(
+                    "Returned identifiers or attempt do not match the request."
+            );
+        }
+
+        if (!expectedFilename.equals(filename)) {
+            throw invalidIndexingResponse(
+                    "Returned filename does not match the uploaded document."
+            );
+        }
+
+        if (!expectedChecksum.equalsIgnoreCase(checksum)) {
+            throw invalidIndexingResponse(
+                    "Returned checksum does not match the uploaded document."
+            );
+        }
+
+        if (bytesIndexed != expectedBytes) {
+            throw invalidIndexingResponse(
+                    "Returned document size does not match StoreApp metadata."
+            );
+        }
+
+        if (!"document".equals(sourceType)) {
+            throw invalidIndexingResponse(
+                    "Unexpected indexing source type."
+            );
+        }
+
+        if (!"COMPLETED".equals(status)) {
+            throw invalidIndexingResponse(
+                    "Python RAG did not report completed indexing."
+            );
+        }
+
+        return new RagIndexingResponse(
+                ownerId,
+                objectId,
+                aiJobId,
+                indexVersionId,
+                attemptNumber,
+                filename,
+                checksum,
+                chunksIndexed,
+                bytesIndexed,
+                sourceType,
+                status
+        );
+    }
+
+    private UUID requiredIndexingUuid(
+            JsonNode node,
+            String field
+    ) {
+
+        String value = requiredIndexingText(node, field);
+
+        try {
+            return UUID.fromString(value);
+        } catch (IllegalArgumentException exception) {
+            throw invalidIndexingResponse(
+                    "Invalid UUID in field " + field + "."
+            );
+        }
+    }
+
+    private String requiredIndexingText(
+            JsonNode node,
+            String field
+    ) {
+
+        JsonNode value = node.path(field);
+
+        if (!value.isTextual() || value.asText().isBlank()) {
+            throw invalidIndexingResponse(
+                    "Missing or invalid text field " + field + "."
+            );
+        }
+
+        return value.asText();
+    }
+
+    private int requiredIndexingPositiveInteger(
+            JsonNode node,
+            String field
+    ) {
+
+        JsonNode value = node.path(field);
+
+        if (!value.isIntegralNumber()
+                || !value.canConvertToInt()
+                || value.asInt() < 1) {
+
+            throw invalidIndexingResponse(
+                    "Invalid positive integer field " + field + "."
+            );
+        }
+
+        return value.asInt();
+    }
+
+    private long requiredIndexingPositiveLong(
+            JsonNode node,
+            String field
+    ) {
+
+        JsonNode value = node.path(field);
+
+        if (!value.isIntegralNumber()
+                || !value.canConvertToLong()
+                || value.asLong() < 1) {
+
+            throw invalidIndexingResponse(
+                    "Invalid positive long field " + field + "."
+            );
+        }
+
+        return value.asLong();
+    }
+
+    private IllegalStateException invalidIndexingResponse(
+            String message
+    ) {
+
+        return new IllegalStateException(
+                "Python RAG returned an invalid indexing response: "
+                        + message
+        );
     }
 
     /**
@@ -152,7 +563,7 @@ public class RagClient {
     public RagRetrievalResponse retrieve(
             UUID ownerId,
             String query,
-            List<UUID> indexVersionIds,
+            List<RagPublishedVersion> publishedVersions,
             List<UUID> objectIds,
             int topK,
             String sourceType
@@ -165,8 +576,10 @@ public class RagClient {
         }
 
         Objects.requireNonNull(ownerId, "Owner ID is required.");
-        Objects.requireNonNull(indexVersionIds,
-                "Published index version IDs are required.");
+        Objects.requireNonNull(
+                publishedVersions,
+                "Published versions are required."
+        );
 
         if (query == null || query.isBlank()) {
             throw new IllegalArgumentException(
@@ -189,9 +602,8 @@ public class RagClient {
             );
         }
 
-        List<UUID> versions = List.copyOf(
-                new LinkedHashSet<>(indexVersionIds)
-        );
+        List<RagPublishedVersion> versions =
+                normalizePublishedVersions(publishedVersions);
 
         List<UUID> objects = objectIds == null
                 ? null
@@ -213,9 +625,14 @@ public class RagClient {
         requestBody.put("owner_id", ownerId.toString());
 
         requestBody.put(
-                "index_version_ids",
+                "published_versions",
                 versions.stream()
-                        .map(UUID::toString)
+                        .map(version -> Map.<String, Object>of(
+                                "index_version_id",
+                                version.indexVersionId().toString(),
+                                "attempt_number",
+                                version.attemptNumber()
+                        ))
                         .toList()
         );
 
@@ -262,10 +679,46 @@ public class RagClient {
         }
     }
 
+    private List<RagPublishedVersion> normalizePublishedVersions(
+            List<RagPublishedVersion> publishedVersions
+    ) {
+
+        Map<UUID, Integer> attemptsByVersion = new LinkedHashMap<>();
+
+        for (RagPublishedVersion publishedVersion : publishedVersions) {
+
+            Objects.requireNonNull(
+                    publishedVersion,
+                    "Published version cannot be null."
+            );
+
+            Integer previousAttempt = attemptsByVersion.putIfAbsent(
+                    publishedVersion.indexVersionId(),
+                    publishedVersion.attemptNumber()
+            );
+
+            if (previousAttempt != null
+                    && previousAttempt != publishedVersion.attemptNumber()) {
+
+                throw new IllegalArgumentException(
+                        "Conflicting attempts supplied for one index version."
+                );
+            }
+        }
+
+        return attemptsByVersion.entrySet()
+                .stream()
+                .map(entry -> new RagPublishedVersion(
+                        entry.getKey(),
+                        entry.getValue()
+                ))
+                .toList();
+    }
+
     private RagRetrievalResponse parseRetrievalResponse(
             JsonNode response,
             UUID expectedOwnerId,
-            List<UUID> expectedVersionIds,
+            List<RagPublishedVersion> expectedPublishedVersions,
             List<UUID> expectedObjectIds,
             int topK,
             String expectedSourceType
@@ -288,7 +741,7 @@ public class RagClient {
             );
         }
 
-        Set<UUID> allowedVersions = Set.copyOf(expectedVersionIds);
+        Set<RagPublishedVersion> allowedVersions = Set.copyOf(expectedPublishedVersions);
 
         Set<UUID> allowedObjects = expectedObjectIds == null
                 ? null
@@ -305,6 +758,10 @@ public class RagClient {
                     result,
                     "index_version_id"
             );
+            int attemptNumber = requiredPositiveInteger(
+                    result,
+                    "attempt_number"
+            );
 
             if (!expectedOwnerId.equals(ownerId)) {
                 throw invalidRetrievalResponse(
@@ -312,9 +769,13 @@ public class RagClient {
                 );
             }
 
-            if (!allowedVersions.contains(versionId)) {
+            RagPublishedVersion returnedPair =
+                    new RagPublishedVersion(versionId, attemptNumber);
+
+            if (!allowedVersions.contains(returnedPair)) {
                 throw invalidRetrievalResponse(
-                        "A result belongs to an unpublished or unrequested version."
+                        "A result belongs to an unpublished or unrequested "
+                                + "version/attempt pair."
                 );
             }
 
@@ -384,6 +845,7 @@ public class RagClient {
                             ownerId,
                             objectId,
                             versionId,
+                            attemptNumber,
                             checksum,
                             returnedSourceType,
                             filename,
@@ -473,6 +935,25 @@ public class RagClient {
         }
 
         return value.asText();
+    }
+
+    private int requiredPositiveInteger(
+            JsonNode node,
+            String field
+    ) {
+
+        JsonNode value = node.path(field);
+
+        if (!value.isIntegralNumber()
+                || !value.canConvertToInt()
+                || value.asInt() < 1) {
+
+            throw invalidRetrievalResponse(
+                    "Missing or invalid positive integer field " + field + "."
+            );
+        }
+
+        return value.asInt();
     }
 
     private Integer optionalInteger(

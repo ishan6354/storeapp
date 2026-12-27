@@ -197,6 +197,15 @@ class VectorStore:
                 wait=True,
             )
 
+        if "attempt_number" not in existing_indexes:
+
+            self.client.create_payload_index(
+                collection_name=self.collection_name,
+                field_name="attempt_number",
+                field_schema=models.PayloadSchemaType.INTEGER,
+                wait=True,
+            )
+
     # ============================================================
     # DETERMINISTIC IDENTIFIERS
     # ============================================================
@@ -208,6 +217,7 @@ class VectorStore:
             index_version_id: str,
             document_checksum: str,
             source_type: str,
+            attempt_number: int,
             chunk_index: int,
     ) -> str:
         """
@@ -226,6 +236,7 @@ class VectorStore:
             f"{index_version_id}:"
             f"{document_checksum}:"
             f"{source_type}:"
+            f"{attempt_number}:"
             f"{chunk_index}"
         )
 
@@ -251,6 +262,7 @@ class VectorStore:
                 tuple[DocumentChunk, list[float]]
             ],
             source_type: str = "document",
+            attempt_number: int = 1,
     ) -> int:
         """
         Store embedded chunks belonging to one indexing version.
@@ -260,8 +272,16 @@ class VectorStore:
         Input remains incremental and uploads use bounded batches.
         """
 
-        self._validate_identity(
-            owner_id,
+        if (
+                isinstance(attempt_number, bool)
+                or not isinstance(attempt_number, int)
+                or attempt_number < 1
+        ):
+            raise ValueError(
+                "Attempt number must be a positive integer."
+            )
+
+        self._validate_identity(            owner_id,
             object_id,
             index_version_id,
             document_checksum,
@@ -283,6 +303,7 @@ class VectorStore:
                     index_version_id,
                     document_checksum,
                     source_type,
+                    attempt_number,
                     chunk.chunk_index,
                 )
 
@@ -292,6 +313,7 @@ class VectorStore:
                     "index_version_id": index_version_id,
                     "document_checksum": document_checksum,
                     "source_type": source_type,
+                    "attempt_number": attempt_number,
                     "filename": filename,
                     "chunk_index": chunk.chunk_index,
                     "token_count": chunk.token_count,
@@ -338,16 +360,45 @@ class VectorStore:
             raise VectorStoreError(
                 f"Unable to index document {object_id}."
             ) from exception
+    @staticmethod
+    def _require_completed_update(
+            result: models.UpdateResult | None,
+            operation: str,
+    ) -> None:
+        """
+        Accept a Qdrant write only after explicit completion.
+
+        ACKNOWLEDGED and WAIT_TIMEOUT do not prove that the
+        operation has finished applying.
+        """
+
+        status = getattr(result, "status", None)
+
+        if status != models.UpdateStatus.COMPLETED:
+
+            status_value = getattr(status, "value", str(status))
+            operation_id = getattr(result, "operation_id", None)
+
+            raise VectorStoreError(
+                f"Qdrant {operation} was not confirmed complete "
+                f"(status={status_value}, operation_id={operation_id})."
+            )
+
     def _upload_batch(
             self,
             points: list[models.PointStruct],
     ) -> None:
-        """Upload one bounded batch and wait for confirmation."""
+        """Upload one bounded batch and verify completion."""
 
-        self.client.upsert(
+        result = self.client.upsert(
             collection_name=self.collection_name,
             points=points,
             wait=True,
+        )
+
+        self._require_completed_update(
+            result,
+            "upsert",
         )
 
     # ============================================================
@@ -358,7 +409,7 @@ class VectorStore:
             self,
             query_vector: list[float],
             owner_id: str,
-            index_version_ids: list[str],
+            published_versions: list[dict[str, Any]],
             limit: int = 5,
             object_ids: list[str] | None = None,
             source_type: str | None = None,
@@ -377,17 +428,26 @@ class VectorStore:
         if not owner_id:
             raise ValueError("Owner ID is required for retrieval.")
 
-        if not isinstance(index_version_ids, list):
-            raise ValueError("Index version IDs must be a list.")
+        if not isinstance(published_versions, list):
+            raise ValueError("Published versions must be a list.")
 
         if not 1 <= limit <= 100:
             raise ValueError("Search limit must be between 1 and 100.")
 
-        # Never search Qdrant without an explicit published-version list.
-        if not index_version_ids:
+        # Never search without explicit published version/attempt pairs.
+        if not published_versions:
             return []
 
-        for version_id in index_version_ids:
+        normalized_versions = []
+        seen_versions = {}
+
+        for published_version in published_versions:
+
+            if not isinstance(published_version, dict):
+                raise ValueError("Each published version must be an object.")
+
+            version_id = published_version.get("index_version_id")
+            attempt_number = published_version.get("attempt_number")
 
             if not isinstance(version_id, str):
                 raise ValueError("Every index version ID must be a string.")
@@ -399,6 +459,31 @@ class VectorStore:
                     "Invalid index version UUID."
                 ) from exception
 
+            if (
+                isinstance(attempt_number, bool)
+                or not isinstance(attempt_number, int)
+                or attempt_number < 1
+            ):
+                raise ValueError(
+                    "Published attempt number must be a positive integer."
+                )
+
+            previous_attempt = seen_versions.get(version_id)
+
+            if previous_attempt is not None:
+                if previous_attempt != attempt_number:
+                    raise ValueError(
+                        "A published version cannot have conflicting attempts."
+                    )
+                continue
+
+            seen_versions[version_id] = attempt_number
+
+            normalized_versions.append({
+                "index_version_id": version_id,
+                "attempt_number": attempt_number,
+            })
+
         if object_ids is not None and not object_ids:
             return []
 
@@ -406,10 +491,6 @@ class VectorStore:
             models.FieldCondition(
                 key="owner_id",
                 match=models.MatchValue(value=owner_id),
-            ),
-            models.FieldCondition(
-                key="index_version_id",
-                match=models.MatchAny(any=index_version_ids),
             ),
         ]
 
@@ -431,8 +512,30 @@ class VectorStore:
                 )
             )
 
+        # Each nested filter represents one exact version/attempt pair.
+        published_pair_filters = [
+            models.Filter(
+                must=[
+                    models.FieldCondition(
+                        key="index_version_id",
+                        match=models.MatchValue(
+                            value=published_version["index_version_id"]
+                        ),
+                    ),
+                    models.FieldCondition(
+                        key="attempt_number",
+                        match=models.MatchValue(
+                            value=published_version["attempt_number"]
+                        ),
+                    ),
+                ]
+            )
+            for published_version in normalized_versions
+        ]
+
         query_filter = models.Filter(
-            must=conditions
+            must=conditions,
+            should=published_pair_filters,
         )
 
         try:
@@ -458,6 +561,7 @@ class VectorStore:
                     "owner_id": payload.get("owner_id"),
                     "object_id": payload.get("object_id"),
                     "index_version_id": payload.get("index_version_id"),
+                    "attempt_number": payload.get("attempt_number"),
                     "document_checksum": payload.get(
                         "document_checksum"
                     ),
@@ -669,10 +773,9 @@ class VectorStore:
                 exact=True,
             ).count
 
-            if deleted_count == 0:
-                return 0
-
-            self.client.delete(
+            # Always submit deletion, including when count is zero.
+            # Previously accepted writes may not yet be visible to count.
+            delete_result = self.client.delete(
                 collection_name=self.collection_name,
                 points_selector=models.FilterSelector(
                     filter=query_filter
@@ -680,7 +783,15 @@ class VectorStore:
                 wait=True,
             )
 
+            self._require_completed_update(
+                delete_result,
+                "deletion",
+            )
+
             return deleted_count
+
+        except VectorStoreError:
+            raise
 
         except Exception as exception:
 

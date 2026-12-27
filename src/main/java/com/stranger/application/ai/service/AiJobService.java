@@ -6,6 +6,7 @@ import com.stranger.application.ai.domain.AiJobType;
 import com.stranger.application.ai.repository.AiJobRepository;
 import com.stranger.application.ai.rag.repository.DocumentIndexVersionRepository;
 import com.stranger.application.ai.rag.domain.DocumentSourceType;
+import com.stranger.application.ai.rag.domain.DocumentIndexStatus;
 import com.stranger.application.ai.rag.domain.DocumentIndexVersion;
 
 import com.stranger.application.ai.rag.repository.DocumentIndexVersionRepository;
@@ -557,6 +558,14 @@ if (jobType == AiJobType.DOCUMENT_INDEXING) {
             );
         }
 
+        if (job.getStatus() == AiJobStatus.CANCELLED) {
+            markDocumentIndexManifestFailed(
+                    job,
+                    "AI_JOB_CANCELLED",
+                    "Document indexing was cancelled before processing started."
+            );
+        }
+
         AiJob updatedJob = aiJobRepository.save(job);
 
         /*
@@ -614,6 +623,12 @@ if (jobType == AiJobType.DOCUMENT_INDEXING) {
                             + "the worker no longer owns a valid lease."
             );
         }
+
+        markDocumentIndexManifestFailed(
+                job,
+                "AI_JOB_CANCELLED",
+                "Document indexing was cancelled."
+        );
 
         AiJob updatedJob = aiJobRepository.save(job);
 
@@ -961,6 +976,12 @@ if (jobType == AiJobType.DOCUMENT_INDEXING) {
                 return updatedJob;
             }
 
+            markDocumentIndexManifestFailed(
+                    job,
+                    errorCode,
+                    errorMessage
+            );
+
             return aiJobRepository.save(job);
 
         } catch (IllegalStateException exception) {
@@ -1140,6 +1161,12 @@ if (jobType == AiJobType.DOCUMENT_INDEXING) {
 
             // Record the failure information on the job.
             job.fail(
+                    errorCode,
+                    errorMessage
+            );
+
+            markDocumentIndexManifestFailed(
+                    job,
                     errorCode,
                     errorMessage
             );
@@ -1611,6 +1638,14 @@ if (jobType == AiJobType.DOCUMENT_INDEXING) {
              * save() executes inside the same transaction as the
              * row-locking query.
              */
+            if (job.getAttemptCount() >= job.getMaxAttempts()) {
+                markDocumentIndexManifestFailed(
+                        job,
+                        "AI_WORKER_LEASE_EXPIRED",
+                        "The AI worker lease expired and no indexing attempts remain."
+                );
+            }
+
             aiJobRepository.save(job);
 
             recoveredCount++;
@@ -1663,6 +1698,12 @@ if (jobType == AiJobType.DOCUMENT_INDEXING) {
             if (!recovered) {
                 continue;
             }
+
+            markDocumentIndexManifestFailed(
+                    job,
+                    "AI_JOB_CANCELLED",
+                    "Document indexing was cancelled after its worker lease expired."
+            );
 
             aiJobRepository.save(job);
 
@@ -1721,4 +1762,53 @@ if (jobType == AiJobType.DOCUMENT_INDEXING) {
                         recoveryTime
                 );
     }
+
+    // ============================================================
+    // TERMINAL RAG MANIFEST FAILURE
+    // ============================================================
+
+    /**
+     * Marks a document-indexing manifest as permanently failed.
+     *
+     * This method must be called inside the transaction that
+     * performs the corresponding terminal AI-job transition.
+     *
+     * Retryable attempts must never call this method.
+     */
+    private void markDocumentIndexManifestFailed(
+            AiJob job,
+            String errorCode,
+            String errorMessage
+    ) {
+
+        if (job.getJobType() != AiJobType.DOCUMENT_INDEXING) {
+            return;
+        }
+
+        DocumentIndexVersion manifest =
+                documentIndexVersionRepository
+                        .findByAiJobIdForUpdate(job.getId())
+                        .orElseThrow(() ->
+                                new IllegalStateException(
+                                        "Document-indexing manifest was not found for terminal AI job "
+                                                + job.getId()
+                                )
+                        );
+
+        if (manifest.getStatus() == DocumentIndexStatus.FAILED) {
+            return;
+        }
+
+        if (manifest.getStatus() != DocumentIndexStatus.INDEXING) {
+            throw new IllegalStateException(
+                    "Cannot fail a document-indexing manifest in state "
+                            + manifest.getStatus()
+            );
+        }
+
+        manifest.markFailed(errorCode, errorMessage);
+
+        documentIndexVersionRepository.save(manifest);
+    }
+
 }

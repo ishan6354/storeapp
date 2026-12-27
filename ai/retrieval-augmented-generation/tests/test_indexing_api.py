@@ -1,0 +1,543 @@
+import tempfile
+import unittest
+
+from contextlib import contextmanager, nullcontext
+
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+from fastapi.testclient import TestClient
+
+from app.auth import require_internal_service
+from app.main import app
+from config.config import get_settings
+
+from parsers.base import DocumentParseError
+
+from services.ingestion_service import (
+    DocumentChecksumMismatchError,
+    IngestionServiceError,
+)
+
+from services.indexing_lifecycle import (
+    IndexingAttemptStale,
+    IndexingLifecycleUnavailable,
+    IndexingVersionTerminal,
+)
+from services.vector_store import VectorStoreError
+
+
+class IndexingApiTests(unittest.TestCase):
+
+    def setUp(self):
+
+        self.owner_id = uuid4()
+        self.object_id = uuid4()
+        self.ai_job_id = uuid4()
+        self.version_id = uuid4()
+
+        self.checksum = "a" * 64
+        self.document_bytes = b"StoreApp indexing test document."
+
+        self.ingestion_service = Mock()
+
+        self.temporary_path = None
+
+        self.ingestion_service.ingest_document.side_effect = (
+            self.fake_successful_ingestion
+        )
+
+        self.previous_ingestion_service = getattr(
+            app.state,
+            "ingestion_service",
+            None,
+        )
+
+        self.previous_indexing_lifecycle = getattr(
+            app.state,
+            "indexing_lifecycle",
+            None,
+        )
+
+        self.previous_vector_store = getattr(
+            app.state,
+            "vector_store",
+            None,
+        )
+
+        self.indexing_lifecycle = Mock()
+        self.indexing_lifecycle.indexing.side_effect = (
+            lambda version_id, attempt_number: nullcontext()
+        )
+        self.indexing_lifecycle.terminal_cleanup.side_effect = (
+            lambda version_id: nullcontext()
+        )
+
+        self.vector_store = Mock()
+        self.vector_store.delete_index_version.return_value = 0
+
+        self.previous_overrides = (
+            app.dependency_overrides.copy()
+        )
+
+        app.state.ingestion_service = self.ingestion_service
+        app.state.indexing_lifecycle = self.indexing_lifecycle
+        app.state.vector_store = self.vector_store
+
+        app.dependency_overrides[get_settings] = (
+            lambda: SimpleNamespace(
+                storeapp_rag_shared_token="test-token"
+            )
+        )
+
+        self.client = TestClient(app)
+
+    def tearDown(self):
+
+        self.client.close()
+
+        app.dependency_overrides.clear()
+        app.dependency_overrides.update(
+            self.previous_overrides
+        )
+
+        if self.previous_ingestion_service is None:
+            if hasattr(app.state, "ingestion_service"):
+                delattr(app.state, "ingestion_service")
+        else:
+            app.state.ingestion_service = (
+                self.previous_ingestion_service
+            )
+
+        if self.previous_indexing_lifecycle is None:
+            if hasattr(app.state, "indexing_lifecycle"):
+                delattr(app.state, "indexing_lifecycle")
+        else:
+            app.state.indexing_lifecycle = (
+                self.previous_indexing_lifecycle
+            )
+
+        if self.previous_vector_store is None:
+            if hasattr(app.state, "vector_store"):
+                delattr(app.state, "vector_store")
+        else:
+            app.state.vector_store = self.previous_vector_store
+
+    def request_headers(self):
+
+        return {
+            "Authorization": "Bearer test-token",
+        }
+
+    def request_data(self):
+
+        return {
+            "owner_id": str(self.owner_id),
+            "object_id": str(self.object_id),
+            "ai_job_id": str(self.ai_job_id),
+            "index_version_id": str(self.version_id),
+            "attempt_number": "2",
+            "document_checksum": self.checksum,
+            "source_type": "document",
+        }
+
+    def upload(self, filename="report.pdf", content=None):
+
+        if content is None:
+            content = self.document_bytes
+
+        return {
+            "document": (
+                filename,
+                content,
+                "application/pdf",
+            )
+        }
+
+    def fake_successful_ingestion(self, **kwargs):
+
+        self.temporary_path = Path(kwargs["file_path"])
+
+        # The temporary document must exist during ingestion.
+        self.assertTrue(self.temporary_path.is_file())
+
+        return SimpleNamespace(
+            owner_id=kwargs["owner_id"],
+            object_id=kwargs["object_id"],
+            index_version_id=kwargs["index_version_id"],
+            attempt_number=kwargs["attempt_number"],
+            filename=kwargs["filename"],
+            document_checksum=kwargs["expected_checksum"],
+            chunks_indexed=3,
+            bytes_indexed=len(self.document_bytes),
+            source_type=kwargs["source_type"],
+        )
+
+    def test_successfully_indexes_document(self):
+
+        response = self.client.post(
+            "/api/v1/rag/documents/index",
+            data=self.request_data(),
+            files=self.upload(),
+            headers=self.request_headers(),
+        )
+
+        self.assertEqual(response.status_code, 200)
+
+        body = response.json()
+
+        self.assertEqual(body["owner_id"], str(self.owner_id))
+        self.assertEqual(body["object_id"], str(self.object_id))
+        self.assertEqual(body["ai_job_id"], str(self.ai_job_id))
+        self.assertEqual(body["index_version_id"], str(self.version_id))
+        self.assertEqual(body["attempt_number"], 2)
+        self.assertEqual(body["chunks_indexed"], 3)
+        self.assertEqual(body["document_checksum"], self.checksum)
+        self.assertEqual(body["status"], "COMPLETED")
+
+        self.ingestion_service.ingest_document.assert_called_once()
+
+        call = self.ingestion_service.ingest_document.call_args.kwargs
+
+        self.assertEqual(call["owner_id"], str(self.owner_id))
+        self.assertEqual(call["object_id"], str(self.object_id))
+        self.assertEqual(call["index_version_id"], str(self.version_id))
+        self.assertEqual(call["attempt_number"], 2)
+        self.assertEqual(call["expected_checksum"], self.checksum)
+        self.assertEqual(call["filename"], "report.pdf")
+
+        # Temporary file must be removed after successful indexing.
+        self.assertFalse(self.temporary_path.exists())
+
+    def test_indexing_requires_authentication(self):
+
+        response = self.client.post(
+            "/api/v1/rag/documents/index",
+            data=self.request_data(),
+            files=self.upload(),
+        )
+
+        self.assertEqual(response.status_code, 401)
+
+        self.ingestion_service.ingest_document.assert_not_called()
+
+    def test_rejects_unsupported_document_format(self):
+
+        response = self.client.post(
+            "/api/v1/rag/documents/index",
+            data=self.request_data(),
+            files=self.upload(
+                filename="image.png",
+            ),
+            headers=self.request_headers(),
+        )
+
+        self.assertEqual(response.status_code, 415)
+
+        self.ingestion_service.ingest_document.assert_not_called()
+
+    def test_rejects_zero_attempt_number(self):
+
+        data = self.request_data()
+        data["attempt_number"] = "0"
+
+        response = self.client.post(
+            "/api/v1/rag/documents/index",
+            data=data,
+            files=self.upload(),
+            headers=self.request_headers(),
+        )
+
+        self.assertEqual(response.status_code, 422)
+
+        self.ingestion_service.ingest_document.assert_not_called()
+
+    def test_rejects_invalid_owner_uuid(self):
+
+        data = self.request_data()
+        data["owner_id"] = "invalid-uuid"
+
+        response = self.client.post(
+            "/api/v1/rag/documents/index",
+            data=data,
+            files=self.upload(),
+            headers=self.request_headers(),
+        )
+
+        self.assertEqual(response.status_code, 422)
+
+        self.ingestion_service.ingest_document.assert_not_called()
+
+    def test_rejects_empty_document(self):
+
+        response = self.client.post(
+            "/api/v1/rag/documents/index",
+            data=self.request_data(),
+            files=self.upload(content=b""),
+            headers=self.request_headers(),
+        )
+
+        self.assertEqual(response.status_code, 422)
+
+        self.ingestion_service.ingest_document.assert_not_called()
+
+    def test_rejects_oversized_document_and_cleans_temporary_file(self):
+
+        created_paths = []
+
+        original_named_temporary_file = tempfile.NamedTemporaryFile
+
+        def track_temporary_file(*args, **kwargs):
+
+            temporary_file = original_named_temporary_file(
+                *args,
+                **kwargs,
+            )
+
+            created_paths.append(Path(temporary_file.name))
+
+            return temporary_file
+
+        with patch(
+            "app.main.tempfile.NamedTemporaryFile",
+            side_effect=track_temporary_file,
+        ):
+
+            with patch(
+                "app.main.MAX_INDEXING_UPLOAD_BYTES",
+                8,
+            ):
+
+                response = self.client.post(
+                    "/api/v1/rag/documents/index",
+                    data=self.request_data(),
+                    files=self.upload(content=b"0123456789"),
+                    headers=self.request_headers(),
+                )
+
+        self.assertEqual(response.status_code, 413)
+
+        self.ingestion_service.ingest_document.assert_not_called()
+
+        # Confirm that the temporary file was created.
+        self.assertEqual(len(created_paths), 1)
+
+        # Confirm that the endpoint removed it after rejection.
+        self.assertFalse(created_paths[0].exists())
+
+    def test_checksum_mismatch_returns_unprocessable_entity(self):
+
+        def fail_ingestion(**kwargs):
+            self.temporary_path = Path(kwargs["file_path"])
+
+            raise DocumentChecksumMismatchError(
+                "Checksum mismatch."
+            )
+
+        self.ingestion_service.ingest_document.side_effect = (
+            fail_ingestion
+        )
+
+        response = self.client.post(
+            "/api/v1/rag/documents/index",
+            data=self.request_data(),
+            files=self.upload(),
+            headers=self.request_headers(),
+        )
+
+        self.assertEqual(response.status_code, 422)
+
+        self.assertIsNotNone(self.temporary_path)
+        self.assertFalse(self.temporary_path.exists())
+
+    def test_parser_failure_returns_unprocessable_entity(self):
+
+        def fail_ingestion(**kwargs):
+            self.temporary_path = Path(kwargs["file_path"])
+
+            raise DocumentParseError(
+                "Document parsing failed."
+            )
+
+        self.ingestion_service.ingest_document.side_effect = (
+            fail_ingestion
+        )
+
+        response = self.client.post(
+            "/api/v1/rag/documents/index",
+            data=self.request_data(),
+            files=self.upload(),
+            headers=self.request_headers(),
+        )
+
+        self.assertEqual(response.status_code, 422)
+
+        self.assertIsNotNone(self.temporary_path)
+        self.assertFalse(self.temporary_path.exists())
+
+    def test_empty_indexing_result_returns_unprocessable_entity(self):
+
+        def fail_ingestion(**kwargs):
+            self.temporary_path = Path(kwargs["file_path"])
+
+            raise IngestionServiceError(
+                "No searchable chunks."
+            )
+
+        self.ingestion_service.ingest_document.side_effect = (
+            fail_ingestion
+        )
+
+        response = self.client.post(
+            "/api/v1/rag/documents/index",
+            data=self.request_data(),
+            files=self.upload(),
+            headers=self.request_headers(),
+        )
+
+        self.assertEqual(response.status_code, 422)
+
+        self.assertFalse(self.temporary_path.exists())
+
+    def test_qdrant_failure_returns_service_unavailable(self):
+
+        def fail_ingestion(**kwargs):
+            self.temporary_path = Path(kwargs["file_path"])
+
+            raise VectorStoreError(
+                "Qdrant unavailable."
+            )
+
+        self.ingestion_service.ingest_document.side_effect = (
+            fail_ingestion
+        )
+
+        response = self.client.post(
+            "/api/v1/rag/documents/index",
+            data=self.request_data(),
+            files=self.upload(),
+            headers=self.request_headers(),
+        )
+
+        self.assertEqual(response.status_code, 503)
+
+        self.assertFalse(self.temporary_path.exists())
+
+
+    def test_terminal_version_is_rejected_before_ingestion(self):
+
+        def reject(*args, **kwargs):
+            raise IndexingVersionTerminal("Version is terminal.")
+
+        self.indexing_lifecycle.indexing.side_effect = reject
+
+        response = self.client.post(
+            "/api/v1/rag/documents/index",
+            data=self.request_data(),
+            files=self.upload(),
+            headers=self.request_headers(),
+        )
+
+        self.assertEqual(response.status_code, 409)
+        self.ingestion_service.ingest_document.assert_not_called()
+
+    def test_stale_attempt_is_rejected_before_ingestion(self):
+
+        def reject(*args, **kwargs):
+            raise IndexingAttemptStale("Attempt is stale.")
+
+        self.indexing_lifecycle.indexing.side_effect = reject
+
+        response = self.client.post(
+            "/api/v1/rag/documents/index",
+            data=self.request_data(),
+            files=self.upload(),
+            headers=self.request_headers(),
+        )
+
+        self.assertEqual(response.status_code, 409)
+        self.ingestion_service.ingest_document.assert_not_called()
+
+    def test_redis_coordination_failure_rejects_indexing(self):
+
+        def reject(*args, **kwargs):
+            raise IndexingLifecycleUnavailable("Redis unavailable.")
+
+        self.indexing_lifecycle.indexing.side_effect = reject
+
+        response = self.client.post(
+            "/api/v1/rag/documents/index",
+            data=self.request_data(),
+            files=self.upload(),
+            headers=self.request_headers(),
+        )
+
+        self.assertEqual(response.status_code, 503)
+        self.ingestion_service.ingest_document.assert_not_called()
+
+    def test_deletion_fences_version_before_qdrant_delete(self):
+
+        events = []
+
+        @contextmanager
+        def terminal_context(version_id):
+            events.append("fence-enter")
+            yield
+            events.append("fence-exit")
+
+        def delete_version(**kwargs):
+            events.append("qdrant-delete")
+            return 0
+
+        self.indexing_lifecycle.terminal_cleanup.side_effect = (
+            terminal_context
+        )
+
+        self.vector_store.delete_index_version.side_effect = (
+            delete_version
+        )
+
+        response = self.client.post(
+            "/api/v1/rag/documents/delete",
+            json={
+                "owner_id": str(self.owner_id),
+                "object_id": str(self.object_id),
+                "index_version_id": str(self.version_id),
+                "source_type": "document",
+            },
+            headers=self.request_headers(),
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["deleted_points"], 0)
+
+        self.assertEqual(
+            events,
+            ["fence-enter", "qdrant-delete", "fence-exit"],
+        )
+
+    def test_deletion_is_rejected_when_redis_is_unavailable(self):
+
+        def reject(*args, **kwargs):
+            raise IndexingLifecycleUnavailable("Redis unavailable.")
+
+        self.indexing_lifecycle.terminal_cleanup.side_effect = reject
+
+        response = self.client.post(
+            "/api/v1/rag/documents/delete",
+            json={
+                "owner_id": str(self.owner_id),
+                "object_id": str(self.object_id),
+                "index_version_id": str(self.version_id),
+                "source_type": "document",
+            },
+            headers=self.request_headers(),
+        )
+
+        self.assertEqual(response.status_code, 503)
+        self.vector_store.delete_index_version.assert_not_called()
+
+if __name__ == "__main__":
+    unittest.main()

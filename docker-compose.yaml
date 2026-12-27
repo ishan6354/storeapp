@@ -27,8 +27,21 @@ services:
     container_name: redis
     restart: unless-stopped
 
+    # Persist permanent indexing lifecycle markers.
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - always
+      - --maxmemory-policy
+      - noeviction
+
     ports:
       - "127.0.0.1:6380:6379"
+
+    volumes:
+      - redis_data:/data
 
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
@@ -218,6 +231,8 @@ services:
     depends_on:
       qdrant:
         condition: service_started
+      redis:
+        condition: service_healthy
 
     networks:
       - rag-backend
@@ -234,6 +249,7 @@ services:
 
 volumes:
   postgres_data:
+  redis_data:
   storage_node_1_data:
   storage_node_2_data:
   storage_node_3_data:

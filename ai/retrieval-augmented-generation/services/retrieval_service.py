@@ -42,10 +42,69 @@ class RetrievalService:
         return list(dict.fromkeys(str(value) for value in values))
 
     @staticmethod
+    def _normalize_published_versions(
+        values: Sequence[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """
+        Normalize exact published version/attempt pairs.
+
+        A single version cannot be published for two different attempts.
+        Identical duplicate pairs are safely collapsed.
+        """
+        if not isinstance(values, Sequence) or isinstance(
+            values, (str, bytes, bytearray)
+        ):
+            raise ValueError("Published versions must be a sequence.")
+
+        normalized: dict[str, int] = {}
+
+        for value in values:
+            if not isinstance(value, dict):
+                raise ValueError(
+                    "Each published version must be a dictionary."
+                )
+
+            version_id = value.get("index_version_id")
+            attempt_number = value.get("attempt_number")
+
+            if not isinstance(version_id, str) or not version_id.strip():
+                raise ValueError("Index version ID is required.")
+
+            if (
+                isinstance(attempt_number, bool)
+                or not isinstance(attempt_number, int)
+                or attempt_number <= 0
+            ):
+                raise ValueError(
+                    "Published attempt number must be a positive integer."
+                )
+
+            version_id = version_id.strip()
+            existing_attempt = normalized.get(version_id)
+
+            if (
+                existing_attempt is not None
+                and existing_attempt != attempt_number
+            ):
+                raise ValueError(
+                    "Conflicting attempts supplied for one index version."
+                )
+
+            normalized[version_id] = attempt_number
+
+        return [
+            {
+                "index_version_id": version_id,
+                "attempt_number": normalized[version_id],
+            }
+            for version_id in sorted(normalized)
+        ]
+
+    @staticmethod
     def _is_valid_cached_results(
         results: Any,
         owner_id: str,
-        index_version_ids: list[str],
+        published_versions: list[dict[str, Any]],
         object_ids: list[str] | None,
         source_type: str | None,
         top_k: int,
@@ -54,7 +113,13 @@ class RetrievalService:
         if not isinstance(results, list) or len(results) > top_k:
             return False
 
-        allowed_versions = set(index_version_ids)
+        allowed_pairs = {
+            (
+                version["index_version_id"],
+                version["attempt_number"],
+            )
+            for version in published_versions
+        }
         allowed_objects = (
             set(object_ids) if object_ids is not None else None
         )
@@ -67,7 +132,16 @@ class RetrievalService:
             if result.get("owner_id") != owner_id:
                 return False
 
-            if result.get("index_version_id") not in allowed_versions:
+            attempt_number = result.get("attempt_number")
+
+            if (
+                isinstance(attempt_number, bool)
+                or not isinstance(attempt_number, int)
+                or (
+                    result.get("index_version_id"),
+                    attempt_number,
+                ) not in allowed_pairs
+            ):
                 return False
 
             if (
@@ -88,7 +162,7 @@ class RetrievalService:
         self,
         query: str,
         owner_id: str,
-        index_version_ids: Sequence[str],
+        published_versions: Sequence[dict[str, Any]],
         object_ids: Sequence[str] | None = None,
         top_k: int = 5,
         source_type: str | None = None,
@@ -115,7 +189,9 @@ class RetrievalService:
         if source_type not in (None, "document", "image"):
             raise ValueError("Invalid source type.")
 
-        versions = self._normalize_ids(index_version_ids)
+        versions = self._normalize_published_versions(
+            published_versions
+        )
 
         objects = (
             self._normalize_ids(object_ids)
@@ -140,7 +216,7 @@ class RetrievalService:
         cached_entry = self.response_cache.get_with_meta(
             normalized_query,
             owner_id=owner_id,
-            index_version_ids=versions,
+            published_versions=versions,
             top_doc_ids=objects,
             top_k=top_k,
             source_type=source_type,
@@ -186,7 +262,7 @@ class RetrievalService:
         results = self.vector_store.search(
             query_vector=query_vector,
             owner_id=owner_id,
-            index_version_ids=versions,
+            published_versions=versions,
             limit=top_k,
             object_ids=objects,
             source_type=source_type,
@@ -208,7 +284,7 @@ class RetrievalService:
                 normalized_query,
                 serialized_results,
                 owner_id=owner_id,
-                index_version_ids=versions,
+                published_versions=versions,
                 top_doc_ids=objects,
                 top_k=top_k,
                 source_type=source_type,

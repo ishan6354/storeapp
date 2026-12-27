@@ -37,6 +37,7 @@ class IngestionResult:
     owner_id: str
     object_id: str
     index_version_id: str
+    attempt_number: int
     filename: str
     document_checksum: str
     chunks_indexed: int
@@ -116,6 +117,7 @@ class IngestionService:
             file_path: str | Path,
             expected_checksum: str,
             source_type: str = "document",
+            attempt_number: int = 1,
     ) -> IngestionResult:
         """
         Index one document belonging to a StoreApp object.
@@ -150,6 +152,15 @@ class IngestionService:
 
         if not isinstance(filename, str) or not filename.strip():
             raise ValueError("Document filename is required.")
+
+        if (
+                isinstance(attempt_number, bool)
+                or not isinstance(attempt_number, int)
+                or attempt_number < 1
+        ):
+            raise ValueError(
+                "Attempt number must be a positive integer."
+            )
 
         if not isinstance(source_type, str) or not source_type.strip():
             raise ValueError("Document source type is required.")
@@ -236,6 +247,7 @@ class IngestionService:
             filename=filename,
             chunks_with_embeddings=chunks_with_embeddings,
             source_type=source_type,
+            attempt_number=attempt_number,
         )
 
         # Empty documents should not replace previously indexed
@@ -274,6 +286,7 @@ class IngestionService:
             owner_id=owner_id,
             object_id=object_id,
             index_version_id=index_version_id,
+            attempt_number=attempt_number,
             filename=filename,
             document_checksum=expected_checksum,
             chunks_indexed=indexed_count,

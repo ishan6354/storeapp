@@ -125,6 +125,7 @@ class RagRetrievalControllerTest {
                 OWNER_ID,
                 OBJECT_ID,
                 VERSION_ID,
+                1,
                 "test-document-checksum",
                 "document",
                 "report.pdf",
@@ -214,6 +215,9 @@ class RagRetrievalControllerTest {
 
                 .andExpect(jsonPath("$.results[0].indexVersionId")
                         .value(VERSION_ID.toString()))
+
+                .andExpect(jsonPath("$.results[0].attemptNumber")
+                        .value(1))
 
                 .andExpect(jsonPath("$.results[0].text")
                         .value("Example retrieved document content."));

@@ -21,20 +21,22 @@ class ResponseCacheTests(unittest.TestCase):
         )
 
         self.owner_id = "owner-1"
-        self.version_ids = ["version-1"]
+        self.published_versions = [
+            {"index_version_id": "version-1", "attempt_number": 1}
+        ]
 
     def test_cache_keys_are_scoped_by_owner(self):
 
         first_key = self.cache._make_key(
             "hello world",
             owner_id="owner-1",
-            index_version_ids=self.version_ids,
+            published_versions=self.published_versions,
         )
 
         second_key = self.cache._make_key(
             "hello world",
             owner_id="owner-2",
-            index_version_ids=self.version_ids,
+            published_versions=self.published_versions,
         )
 
         self.assertNotEqual(first_key, second_key)
@@ -44,29 +46,84 @@ class ResponseCacheTests(unittest.TestCase):
         first_key = self.cache._make_key(
             "hello world",
             owner_id=self.owner_id,
-            index_version_ids=["version-1"],
+            published_versions=[
+                {"index_version_id": "version-1", "attempt_number": 1}
+            ],
         )
 
         second_key = self.cache._make_key(
             "hello world",
             owner_id=self.owner_id,
-            index_version_ids=["version-2"],
+            published_versions=[
+                {"index_version_id": "version-2", "attempt_number": 1}
+            ],
         )
 
         self.assertNotEqual(first_key, second_key)
+
+    def test_cache_keys_are_scoped_by_published_attempt(self):
+        first_key = self.cache._make_key(
+            "hello world",
+            owner_id=self.owner_id,
+            published_versions=[
+                {"index_version_id": "version-1", "attempt_number": 1}
+            ],
+        )
+
+        second_key = self.cache._make_key(
+            "hello world",
+            owner_id=self.owner_id,
+            published_versions=[
+                {"index_version_id": "version-1", "attempt_number": 2}
+            ],
+        )
+
+        self.assertNotEqual(first_key, second_key)
+
+    def test_published_version_order_does_not_change_key(self):
+        first_key = self.cache._make_key(
+            "hello world",
+            owner_id=self.owner_id,
+            published_versions=[
+                {"index_version_id": "version-1", "attempt_number": 1},
+                {"index_version_id": "version-2", "attempt_number": 3},
+            ],
+        )
+
+        second_key = self.cache._make_key(
+            "hello world",
+            owner_id=self.owner_id,
+            published_versions=[
+                {"index_version_id": "version-2", "attempt_number": 3},
+                {"index_version_id": "version-1", "attempt_number": 1},
+            ],
+        )
+
+        self.assertEqual(first_key, second_key)
+
+    def test_conflicting_attempts_are_rejected(self):
+        with self.assertRaises(ValueError):
+            self.cache._make_key(
+                "hello world",
+                owner_id=self.owner_id,
+                published_versions=[
+                    {"index_version_id": "version-1", "attempt_number": 1},
+                    {"index_version_id": "version-1", "attempt_number": 2},
+                ],
+            )
 
     def test_normalized_queries_produce_same_key(self):
 
         first_key = self.cache._make_key(
             " HELLO    WORLD ",
             owner_id=self.owner_id,
-            index_version_ids=self.version_ids,
+            published_versions=self.published_versions,
         )
 
         second_key = self.cache._make_key(
             "hello world",
             owner_id=self.owner_id,
-            index_version_ids=self.version_ids,
+            published_versions=self.published_versions,
         )
 
         self.assertEqual(first_key, second_key)
@@ -77,7 +134,7 @@ class ResponseCacheTests(unittest.TestCase):
             "hello world",
             "Cached response.",
             owner_id=self.owner_id,
-            index_version_ids=self.version_ids,
+            published_versions=self.published_versions,
             sources=[{"object_id": "object-1"}],
         )
 
@@ -101,6 +158,11 @@ class ResponseCacheTests(unittest.TestCase):
             self.owner_id,
         )
 
+        self.assertEqual(
+            entry["published_versions"],
+            self.published_versions,
+        )
+
     def test_get_returns_cached_metadata(self):
 
         self.redis.get.return_value = json.dumps({
@@ -113,7 +175,7 @@ class ResponseCacheTests(unittest.TestCase):
         result = self.cache.get_with_meta(
             "hello world",
             owner_id=self.owner_id,
-            index_version_ids=self.version_ids,
+            published_versions=self.published_versions,
         )
 
         self.assertIsNotNone(result)
@@ -140,7 +202,7 @@ class ResponseCacheTests(unittest.TestCase):
         result = self.cache.get_with_meta(
             "hello world",
             owner_id=self.owner_id,
-            index_version_ids=self.version_ids,
+            published_versions=self.published_versions,
         )
 
         self.assertIsNone(result)
@@ -158,7 +220,7 @@ class ResponseCacheTests(unittest.TestCase):
             "hello world",
             "Cached response.",
             owner_id=self.owner_id,
-            index_version_ids=self.version_ids,
+            published_versions=self.published_versions,
         )
 
         self.assertFalse(result)

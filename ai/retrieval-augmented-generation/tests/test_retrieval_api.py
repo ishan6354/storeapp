@@ -29,6 +29,7 @@ class RetrievalApiTests(unittest.TestCase):
                 "owner_id": str(self.owner_id),
                 "object_id": str(self.object_id),
                 "index_version_id": str(self.version_id),
+                "attempt_number": 1,
                 "document_checksum": "checksum-1",
                 "source_type": "document",
                 "filename": "report.pdf",
@@ -89,8 +90,11 @@ class RetrievalApiTests(unittest.TestCase):
         return {
             "query": "What is in the report?",
             "owner_id": str(self.owner_id),
-            "index_version_ids": [
-                str(self.version_id)
+            "published_versions": [
+                {
+                    "index_version_id": str(self.version_id),
+                    "attempt_number": 1,
+                }
             ],
             "object_ids": [
                 str(self.object_id)
@@ -119,7 +123,24 @@ class RetrievalApiTests(unittest.TestCase):
             str(self.owner_id),
         )
 
-        self.retrieval_service.retrieve.assert_called_once()
+        self.assertEqual(
+            body["results"][0]["attempt_number"],
+            1,
+        )
+
+        self.retrieval_service.retrieve.assert_called_once_with(
+            query="What is in the report?",
+            owner_id=str(self.owner_id),
+            published_versions=[
+                {
+                    "index_version_id": str(self.version_id),
+                    "attempt_number": 1,
+                }
+            ],
+            object_ids=[str(self.object_id)],
+            top_k=5,
+            source_type="document",
+        )
 
     def test_retrieval_endpoint_returns_cache_hit(self):
 
@@ -136,6 +157,48 @@ class RetrievalApiTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.json()["cache_hit"])
+
+    def test_retrieval_endpoint_rejects_zero_attempt_number(self):
+
+        body = self.request_body()
+        body["published_versions"][0]["attempt_number"] = 0
+
+        response = self.client.post(
+            "/api/v1/rag/retrieve",
+            json=body,
+            headers=self.request_headers(),
+        )
+
+        self.assertEqual(response.status_code, 422)
+        self.retrieval_service.retrieve.assert_not_called()
+
+    def test_retrieval_endpoint_rejects_boolean_attempt_number(self):
+
+        body = self.request_body()
+        body["published_versions"][0]["attempt_number"] = True
+
+        response = self.client.post(
+            "/api/v1/rag/retrieve",
+            json=body,
+            headers=self.request_headers(),
+        )
+
+        self.assertEqual(response.status_code, 422)
+        self.retrieval_service.retrieve.assert_not_called()
+
+    def test_retrieval_endpoint_rejects_legacy_version_ids(self):
+
+        body = self.request_body()
+        body["index_version_ids"] = [str(self.version_id)]
+
+        response = self.client.post(
+            "/api/v1/rag/retrieve",
+            json=body,
+            headers=self.request_headers(),
+        )
+
+        self.assertEqual(response.status_code, 422)
+        self.retrieval_service.retrieve.assert_not_called()
 
     def test_retrieval_endpoint_requires_authentication(self):
 

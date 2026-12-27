@@ -1,0 +1,254 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: postgres
+    restart: unless-stopped
+
+    environment:
+      POSTGRES_DB: storeapp
+      POSTGRES_USER: ishan
+      POSTGRES_PASSWORD: ishan6354
+
+    ports:
+      - "127.0.0.1:5433:5432"
+
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ishan -d storeapp"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+
+  redis:
+    image: redis:7-alpine
+    container_name: redis
+    restart: unless-stopped
+
+    ports:
+      - "127.0.0.1:6380:6379"
+
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+    networks:
+      - default
+      - rag-backend
+
+  storage-node-1:
+    build:
+      context: ./storage-node
+    container_name: storeapp-storage-node-1
+    environment:
+      NODE_ID: storage-node-1
+      STORAGE_ROOT: /storage
+      SERVER_PORT: 8080
+      STOREAPP_NODE_TOKEN: ${STOREAPP_NODE_TOKEN:?STOREAPP_NODE_TOKEN must be set}
+    ports:
+      - "127.0.0.1:8081:8080"
+    volumes:
+      - storage_node_1_data:/storage
+    networks:
+      - default
+
+  storage-node-2:
+    build:
+      context: ./storage-node
+    container_name: storeapp-storage-node-2
+    environment:
+      NODE_ID: storage-node-2
+      STORAGE_ROOT: /storage
+      SERVER_PORT: 8080
+      STOREAPP_NODE_TOKEN: ${STOREAPP_NODE_TOKEN:?STOREAPP_NODE_TOKEN must be set}
+    ports:
+      - "127.0.0.1:8082:8080"
+    volumes:
+      - storage_node_2_data:/storage
+    networks:
+      - default
+
+  storage-node-3:
+    build:
+      context: ./storage-node
+    container_name: storeapp-storage-node-3
+    environment:
+      NODE_ID: storage-node-3
+      STORAGE_ROOT: /storage
+      SERVER_PORT: 8080
+      STOREAPP_NODE_TOKEN: ${STOREAPP_NODE_TOKEN:?STOREAPP_NODE_TOKEN must be set}
+    ports:
+      - "127.0.0.1:8083:8080"
+    volumes:
+      - storage_node_3_data:/storage
+    networks:
+      - default
+
+  # Collects application metrics from the StoreApp coordinator.
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: storeapp-prometheus
+    restart: unless-stopped
+
+    ports:
+      - "127.0.0.1:9090:9090"
+
+    volumes:
+      # Mount Prometheus configuration as read-only.
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+
+      # Mount the dedicated scraping password as read-only.
+      - ./.secrets/prometheus-password:/etc/prometheus/prometheus-password:ro
+
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+
+    extra_hosts:
+      host.docker.internal: "host-gateway"
+
+    networks:
+      - default
+
+  # Provides dashboards and visualizations for collected metrics.
+  grafana:
+    image: grafana/grafana:latest
+    container_name: storeapp-grafana
+    restart: unless-stopped
+
+    ports:
+      - "127.0.0.1:3000:3000"
+
+    volumes:
+      # Persist Grafana dashboards and configuration.
+      - grafana_data:/var/lib/grafana
+
+    depends_on:
+      - prometheus
+
+    networks:
+      - default
+  # Runs the local PaliGemma vision-language model.
+  vlm:
+    build:
+      context: ./ai/vision-language-model
+      dockerfile: Dockerfile
+
+    container_name: storeapp-vlm
+    restart: unless-stopped
+
+    environment:
+      # Location of the model inside the container.
+      MODEL_PATH: /models/vlm/paligemma-3b-pt-224-fp16
+
+    ports:
+      # Only expose the inference API to the local machine.
+      - "127.0.0.1:8000:8000"
+
+    volumes:
+      # Use the model already downloaded in the StoreApp repository.
+      # Read-only prevents the container from modifying model files.
+      - type: bind
+        source: ./models/vlm/paligemma-3b-pt-224-fp16
+        target: /models/vlm/paligemma-3b-pt-224-fp16
+        read_only: true
+
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [ gpu ]
+
+    networks:
+      - default
+  # Persistent vector database for StoreApp RAG.
+  qdrant:
+    image: qdrant/qdrant:v1.21.0
+    container_name: storeapp-qdrant
+    restart: unless-stopped
+
+    environment:
+      QDRANT__TELEMETRY_DISABLED: "true"
+
+    # Qdrant is accessible only to containers on rag-backend.
+    # No host ports are published.
+    expose:
+      - "6333"
+
+    volumes:
+      - qdrant_data:/qdrant/storage
+
+    networks:
+      - rag-backend
+
+  # Internal Python RAG service.
+  rag:
+    build:
+      context: ./ai/retrieval-augmented-generation
+      dockerfile: Dockerfile
+
+    container_name: storeapp-rag
+    restart: unless-stopped
+
+    environment:
+      OPENAI_API_KEY: ${OPENAI_API_KEY:?OPENAI_API_KEY must be set}
+
+      STOREAPP_RAG_SHARED_TOKEN: ${STOREAPP_RAG_SHARED_TOKEN:?STOREAPP_RAG_SHARED_TOKEN must be set}
+
+      QDRANT_URL: http://qdrant:6333
+
+      QDRANT_COLLECTION_NAME: storeapp_knowledge
+
+      APP_ENV: development
+
+      LOG_LEVEL: INFO
+
+      REDIS_URL: redis://redis:6379/0
+
+    # Java coordinator runs on the host.
+    # Do not expose the internal RAG API to other machines.
+    ports:
+      - "127.0.0.1:8001:8001"
+
+    depends_on:
+      qdrant:
+        condition: service_started
+
+    networks:
+      - rag-backend
+      - rag-egress
+
+    healthcheck:
+      test: >-
+        python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/ready', timeout=5)"
+      interval: 10s
+      timeout: 6s
+      retries: 10
+      start_period: 30s
+
+
+volumes:
+  postgres_data:
+  storage_node_1_data:
+  storage_node_2_data:
+  storage_node_3_data:
+  grafana_data:
+  qdrant_data:
+
+
+networks:
+  default:
+    name: storeapp-network
+    driver: bridge
+  rag-backend:
+    name: storeapp-rag-backend
+    driver: bridge
+    internal: true
+  rag-egress:
+    name: storeapp-rag-egress
+    driver: bridge

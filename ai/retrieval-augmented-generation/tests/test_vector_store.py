@@ -1,10 +1,12 @@
 import unittest
 
+from unittest.mock import patch
+
 from uuid import uuid4
 
-from qdrant_client import QdrantClient
+from qdrant_client import QdrantClient, models
 
-from services.vector_store import VectorStore
+from services.vector_store import VectorStore, VectorStoreError
 
 from utils.chunking import DocumentChunk
 
@@ -69,6 +71,7 @@ class VectorStoreTests(unittest.TestCase):
             checksum,
             chunks,
             index_version_id=None,
+            attempt_number=1,
     ):
         """
         Insert document chunks belonging to one indexing version.
@@ -95,6 +98,7 @@ class VectorStoreTests(unittest.TestCase):
             document_checksum=checksum,
             filename="report.pdf",
             chunks_with_embeddings=records,
+            attempt_number=attempt_number,
         )
 
     # ============================================================
@@ -159,7 +163,7 @@ class VectorStoreTests(unittest.TestCase):
         results = self.store.search(
             query_vector=[1.0, 0.0, 0.0],
             owner_id=self.owner_id,
-            index_version_ids=[self.index_version_id],
+            published_versions=[{"index_version_id": self.index_version_id, "attempt_number": 1}],
             limit=10,
         )
 
@@ -213,7 +217,7 @@ class VectorStoreTests(unittest.TestCase):
         results = self.store.search(
             query_vector=[1.0, 0.0, 0.0],
             owner_id=self.owner_id,
-            index_version_ids=[self.index_version_id],
+            published_versions=[{"index_version_id": self.index_version_id, "attempt_number": 1}],
             limit=10,
         )
 
@@ -269,9 +273,7 @@ class VectorStoreTests(unittest.TestCase):
         results = self.store.search(
             query_vector=[1.0, 0.0, 0.0],
             owner_id=self.owner_id,
-            index_version_ids=[
-                self.other_object_index_version_id
-            ],
+            published_versions=[{"index_version_id": self.other_object_index_version_id, "attempt_number": 1}],
             object_ids=[self.other_object_id],
             limit=10,
         )
@@ -377,13 +379,13 @@ class VectorStoreTests(unittest.TestCase):
         first_results = self.store.search(
             query_vector=[1.0, 0.0, 0.0],
             owner_id=self.owner_id,
-            index_version_ids=[first_version_id],
+            published_versions=[{"index_version_id": first_version_id, "attempt_number": 1}],
         )
 
         second_results = self.store.search(
             query_vector=[0.0, 1.0, 0.0],
             owner_id=self.owner_id,
-            index_version_ids=[second_version_id],
+            published_versions=[{"index_version_id": second_version_id, "attempt_number": 1}],
         )
 
         self.assertEqual(len(first_results), 1)
@@ -400,6 +402,87 @@ class VectorStoreTests(unittest.TestCase):
         )
 
     # ============================================================
+
+    def test_search_matches_exact_published_version_attempt_pairs(self):
+
+        indexed_attempts = [
+            (
+                self.index_version_id,
+                1,
+                "Version A stale attempt.",
+            ),
+            (
+                self.index_version_id,
+                2,
+                "Version A published attempt.",
+            ),
+            (
+                self.other_index_version_id,
+                1,
+                "Version B published attempt.",
+            ),
+            (
+                self.other_index_version_id,
+                2,
+                "Version B stale attempt.",
+            ),
+        ]
+
+        for version_id, attempt_number, content in indexed_attempts:
+
+            self.index_document(
+                self.owner_id,
+                self.object_id,
+                self.checksum,
+                [
+                    (
+                        self.create_chunk(0, content),
+                        [1.0, 0.0, 0.0],
+                    )
+                ],
+                index_version_id=version_id,
+                attempt_number=attempt_number,
+            )
+
+        results = self.store.search(
+            query_vector=[1.0, 0.0, 0.0],
+            owner_id=self.owner_id,
+            published_versions=[
+                {
+                    "index_version_id": self.index_version_id,
+                    "attempt_number": 2,
+                },
+                {
+                    "index_version_id": self.other_index_version_id,
+                    "attempt_number": 1,
+                },
+            ],
+            limit=10,
+        )
+
+        actual_pairs = {
+            (
+                result["index_version_id"],
+                result["attempt_number"],
+            )
+            for result in results
+        }
+
+        expected_pairs = {
+            (self.index_version_id, 2),
+            (self.other_index_version_id, 1),
+        }
+
+        self.assertEqual(actual_pairs, expected_pairs)
+
+        self.assertEqual(
+            {result["text"] for result in results},
+            {
+                "Version A published attempt.",
+                "Version B published attempt.",
+            },
+        )
+
     # DOCUMENT DELETION
     # ============================================================
 
@@ -519,7 +602,7 @@ class VectorStoreTests(unittest.TestCase):
         results = self.store.search(
             query_vector=[0.0, 1.0, 0.0],
             owner_id=self.owner_id,
-            index_version_ids=[new_version_id],
+            published_versions=[{"index_version_id": new_version_id, "attempt_number": 1}],
             limit=10,
         )
 
@@ -534,6 +617,23 @@ class VectorStoreTests(unittest.TestCase):
             results[0]["text"],
             "New document version.",
         )
+
+    def test_submits_delete_when_preliminary_count_is_zero(self):
+
+        with patch.object(
+            self.client,
+            "delete",
+            wraps=self.client.delete,
+        ) as delete_mock:
+
+            deleted = self.store.delete_index_version(
+                owner_id=self.owner_id,
+                object_id=self.object_id,
+                index_version_id=self.index_version_id,
+            )
+
+        self.assertEqual(deleted, 0)
+        delete_mock.assert_called_once()
 
     # ============================================================
     # VECTOR VALIDATION
@@ -584,7 +684,7 @@ class VectorStoreTests(unittest.TestCase):
         results = self.store.search(
             query_vector=[1.0, 0.0, 0.0],
             owner_id=self.owner_id,
-            index_version_ids=[],
+            published_versions=[],
             limit=10,
         )
 
@@ -599,11 +699,100 @@ class VectorStoreTests(unittest.TestCase):
         results = self.store.search(
             query_vector=[1.0, 0.0, 0.0],
             owner_id=self.owner_id,
-            index_version_ids=[self.index_version_id],
+            published_versions=[{"index_version_id": self.index_version_id, "attempt_number": 1}],
             object_ids=[],
         )
 
         self.assertEqual(results, [])
+
+
+    # ============================================================
+    # QDRANT OPERATION COMPLETION
+    # ============================================================
+
+    def test_upsert_rejects_unconfirmed_qdrant_statuses(self):
+
+        points = [
+            models.PointStruct(
+                id=str(uuid4()),
+                vector=[1.0, 0.0, 0.0],
+                payload={"text": "Completion status test."},
+            )
+        ]
+
+        unconfirmed_statuses = [
+            models.UpdateStatus.ACKNOWLEDGED,
+            models.UpdateStatus.WAIT_TIMEOUT,
+        ]
+
+        for status in unconfirmed_statuses:
+
+            with self.subTest(status=status.value):
+
+                result = models.UpdateResult(
+                    operation_id=101,
+                    status=status,
+                )
+
+                with patch.object(
+                    self.client,
+                    "upsert",
+                    return_value=result,
+                ):
+
+                    with self.assertRaisesRegex(
+                        VectorStoreError,
+                        status.value,
+                    ):
+                        self.store._upload_batch(points)
+
+    def test_delete_rejects_unconfirmed_qdrant_statuses(self):
+
+        self.index_document(
+            self.owner_id,
+            self.object_id,
+            self.checksum,
+            [
+                (
+                    self.create_chunk(
+                        0,
+                        "Document to delete.",
+                    ),
+                    [1.0, 0.0, 0.0],
+                )
+            ],
+            index_version_id=self.index_version_id,
+        )
+
+        unconfirmed_statuses = [
+            models.UpdateStatus.ACKNOWLEDGED,
+            models.UpdateStatus.WAIT_TIMEOUT,
+        ]
+
+        for status in unconfirmed_statuses:
+
+            with self.subTest(status=status.value):
+
+                result = models.UpdateResult(
+                    operation_id=202,
+                    status=status,
+                )
+
+                with patch.object(
+                    self.client,
+                    "delete",
+                    return_value=result,
+                ):
+
+                    with self.assertRaisesRegex(
+                        VectorStoreError,
+                        status.value,
+                    ):
+                        self.store.delete_index_version(
+                            owner_id=self.owner_id,
+                            object_id=self.object_id,
+                            index_version_id=self.index_version_id,
+                        )
 
 
 if __name__ == "__main__":

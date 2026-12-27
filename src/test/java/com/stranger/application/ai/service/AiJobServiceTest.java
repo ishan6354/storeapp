@@ -570,6 +570,105 @@ class AiJobServiceTest {
     }
 
 
+
+    @Test
+    void shouldScheduleCleanupWhenQueuedRagJobIsCancelled() {
+
+        AiJob job = new AiJob(
+                ownerId,
+                AiJobType.DOCUMENT_INDEXING,
+                objectId,
+                "{}",
+                3
+        );
+
+        DocumentIndexVersion manifest = createRagManifest(job);
+
+        when(aiJobRepository.findByIdAndOwnerIdForUpdate(
+                job.getId(),
+                ownerId
+        )).thenReturn(Optional.of(job));
+
+        when(documentIndexVersionRepository.findByAiJobIdForUpdate(
+                job.getId()
+        )).thenReturn(Optional.of(manifest));
+
+        when(aiJobRepository.save(job)).thenReturn(job);
+
+        AiJob result = aiJobService.cancelJob(job.getId(), ownerId);
+
+        assertEquals(AiJobStatus.CANCELLED, result.getStatus());
+        assertEquals(DocumentIndexStatus.FAILED, manifest.getStatus());
+
+        verify(documentIndexVersionRepository).save(manifest);
+    }
+
+
+    @Test
+    void shouldNotScheduleCleanupWhenRunningRagCancellationIsOnlyRequested() {
+
+        UUID token = UUID.randomUUID();
+
+        AiJob job = createRunningJobWithLease(
+                AiJobType.DOCUMENT_INDEXING,
+                token
+        );
+
+        when(aiJobRepository.findByIdAndOwnerIdForUpdate(
+                job.getId(),
+                ownerId
+        )).thenReturn(Optional.of(job));
+
+        when(aiJobRepository.save(job)).thenReturn(job);
+
+        AiJob result = aiJobService.cancelJob(job.getId(), ownerId);
+
+        assertEquals(AiJobStatus.CANCELLING, result.getStatus());
+
+        verify(documentIndexVersionRepository, never())
+                .findByAiJobIdForUpdate(job.getId());
+
+        verify(documentIndexVersionRepository, never()).save(
+                any(DocumentIndexVersion.class)
+        );
+    }
+
+
+    @Test
+    void shouldScheduleCleanupAfterRagCancellationIsAcknowledged() {
+
+        UUID token = UUID.randomUUID();
+
+        AiJob job = createRunningJobWithLease(
+                AiJobType.DOCUMENT_INDEXING,
+                token
+        );
+
+        job.cancel();
+
+        DocumentIndexVersion manifest = createRagManifest(job);
+
+        when(aiJobRepository.findByIdForUpdate(job.getId()))
+                .thenReturn(Optional.of(job));
+
+        when(documentIndexVersionRepository.findByAiJobIdForUpdate(
+                job.getId()
+        )).thenReturn(Optional.of(manifest));
+
+        when(aiJobRepository.save(job)).thenReturn(job);
+
+        AiJob result = aiJobService.acknowledgeCancellation(
+                job.getId(),
+                token
+        );
+
+        assertEquals(AiJobStatus.CANCELLED, result.getStatus());
+        assertEquals(DocumentIndexStatus.FAILED, manifest.getStatus());
+
+        verify(documentIndexVersionRepository).save(manifest);
+    }
+
+
     // ============================================================
     // 15. REJECT CANCELLATION OF COMPLETED JOB
     // ============================================================
@@ -919,6 +1018,134 @@ class AiJobServiceTest {
     }
 
 
+    @Test
+    void shouldScheduleRagManifestCleanupWhenJobIsFailedDirectly() {
+
+        AiJob job = createRunningJob(AiJobType.DOCUMENT_INDEXING);
+
+        DocumentIndexVersion manifest = new DocumentIndexVersion(
+                ownerId,
+                objectId,
+                job.getId(),
+                "a".repeat(64),
+                DocumentSourceType.DOCUMENT
+        );
+
+        when(aiJobRepository.findById(job.getId()))
+                .thenReturn(Optional.of(job));
+
+        when(documentIndexVersionRepository.findByAiJobIdForUpdate(
+                job.getId()
+        )).thenReturn(Optional.of(manifest));
+
+        when(aiJobRepository.save(job))
+                .thenReturn(job);
+
+        AiJob result = aiJobService.failJob(
+                job.getId(),
+                "RAG_INDEXING_FAILED",
+                "Document indexing failed."
+        );
+
+        assertEquals(AiJobStatus.FAILED, result.getStatus());
+
+        assertEquals(
+                DocumentIndexStatus.FAILED,
+                manifest.getStatus()
+        );
+
+        verify(documentIndexVersionRepository).findByAiJobIdForUpdate(
+                job.getId()
+        );
+
+        verify(documentIndexVersionRepository).save(manifest);
+    }
+
+
+
+    @Test
+    void shouldKeepRagManifestIndexingWhenFailureSchedulesRetry() {
+
+        UUID token = UUID.randomUUID();
+
+        AiJob job = createRunningJobWithLease(
+                AiJobType.DOCUMENT_INDEXING,
+                token
+        );
+
+        DocumentIndexVersion manifest = createRagManifest(job);
+
+        when(aiJobRepository.findByIdForUpdate(job.getId()))
+                .thenReturn(Optional.of(job));
+
+        when(aiJobRepository.save(job)).thenReturn(job);
+
+        Instant retryAt = Instant.now().plusSeconds(30);
+
+        AiJob result = aiJobService.failJobAndMaybeScheduleRetry(
+                job.getId(),
+                token,
+                "TEMPORARY_RAG_FAILURE",
+                "A retry is available.",
+                retryAt
+        );
+
+        assertEquals(AiJobStatus.QUEUED, result.getStatus());
+
+        assertEquals(
+                DocumentIndexStatus.INDEXING,
+                manifest.getStatus()
+        );
+
+        verify(documentIndexVersionRepository, never())
+                .findByAiJobIdForUpdate(job.getId());
+
+        verify(documentIndexVersionRepository, never()).save(
+                any(DocumentIndexVersion.class)
+        );
+    }
+
+
+    @Test
+    void shouldScheduleCleanupWhenRagFailureHasNoRetry() {
+
+        UUID token = UUID.randomUUID();
+
+        AiJob job = createRunningJobWithLease(
+                AiJobType.DOCUMENT_INDEXING,
+                token
+        );
+
+        DocumentIndexVersion manifest = createRagManifest(job);
+
+        when(aiJobRepository.findByIdForUpdate(job.getId()))
+                .thenReturn(Optional.of(job));
+
+        when(documentIndexVersionRepository.findByAiJobIdForUpdate(
+                job.getId()
+        )).thenReturn(Optional.of(manifest));
+
+        when(aiJobRepository.save(job)).thenReturn(job);
+
+        AiJob result = aiJobService.failJobAndMaybeScheduleRetry(
+                job.getId(),
+                token,
+                "PERMANENT_RAG_FAILURE",
+                "No retry will be scheduled.",
+                null
+        );
+
+        assertEquals(AiJobStatus.FAILED, result.getStatus());
+
+        assertEquals(
+                DocumentIndexStatus.FAILED,
+                manifest.getStatus()
+        );
+
+        verify(documentIndexVersionRepository).save(manifest);
+    }
+
+
     // ============================================================
     // 25. SCHEDULE A RETRY
     // ============================================================
@@ -1228,4 +1455,38 @@ class AiJobServiceTest {
 
         return job;
     }
+
+    private AiJob createRunningJobWithLease(
+            AiJobType jobType,
+            UUID token
+    ) {
+
+        AiJob job = new AiJob(
+                ownerId,
+                jobType,
+                objectId,
+                "{}",
+                3
+        );
+
+        job.markRunning(
+                token,
+                Instant.now().plusSeconds(300)
+        );
+
+        return job;
+    }
+
+
+    private DocumentIndexVersion createRagManifest(AiJob job) {
+
+        return new DocumentIndexVersion(
+                ownerId,
+                objectId,
+                job.getId(),
+                "a".repeat(64),
+                DocumentSourceType.DOCUMENT
+        );
+    }
+
 }

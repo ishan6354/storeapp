@@ -2,6 +2,7 @@ package com.stranger.application.ai.rag.service;
 
 import com.stranger.application.ai.rag.client.RagClient;
 import com.stranger.application.ai.rag.client.RagRetrievalResponse;
+import com.stranger.application.ai.rag.client.RagPublishedVersion;
 
 import com.stranger.application.ai.rag.domain.DocumentIndexStatus;
 import com.stranger.application.ai.rag.domain.DocumentIndexVersion;
@@ -102,7 +103,7 @@ class RagRetrievalServiceTest {
         when(ragClient.retrieve(
                 OWNER_ID,
                 "summarize my documents",
-                List.of(publishedVersion.getId()),
+                List.of(new RagPublishedVersion(publishedVersion.getId(), 1)),
                 null,
                 TOP_K,
                 null
@@ -129,7 +130,7 @@ class RagRetrievalServiceTest {
         verify(ragClient).retrieve(
                 OWNER_ID,
                 "summarize my documents",
-                List.of(publishedVersion.getId()),
+                List.of(new RagPublishedVersion(publishedVersion.getId(), 1)),
                 null,
                 TOP_K,
                 null
@@ -152,7 +153,7 @@ class RagRetrievalServiceTest {
         when(ragClient.retrieve(
                 OWNER_ID,
                 "find the report",
-                List.of(publishedVersion.getId()),
+                List.of(new RagPublishedVersion(publishedVersion.getId(), 1)),
                 List.of(OBJECT_ID),
                 TOP_K,
                 "document"
@@ -194,7 +195,7 @@ class RagRetrievalServiceTest {
         when(ragClient.retrieve(
                 OWNER_ID,
                 "find the report",
-                List.of(publishedVersion.getId()),
+                List.of(new RagPublishedVersion(publishedVersion.getId(), 1)),
                 List.of(OBJECT_ID),
                 TOP_K,
                 null
@@ -235,7 +236,7 @@ class RagRetrievalServiceTest {
         when(ragClient.retrieve(
                 OWNER_ID,
                 "find the report",
-                List.of(publishedVersion.getId()),
+                List.of(new RagPublishedVersion(publishedVersion.getId(), 1)),
                 null,
                 TOP_K,
                 "document"
@@ -331,7 +332,7 @@ class RagRetrievalServiceTest {
         when(ragClient.retrieve(
                 OWNER_ID,
                 "find something",
-                List.of(publishedVersion.getId()),
+                List.of(new RagPublishedVersion(publishedVersion.getId(), 1)),
                 List.of(OBJECT_ID),
                 TOP_K,
                 null
@@ -348,7 +349,7 @@ class RagRetrievalServiceTest {
         verify(ragClient).retrieve(
                 OWNER_ID,
                 "find something",
-                List.of(publishedVersion.getId()),
+                List.of(new RagPublishedVersion(publishedVersion.getId(), 1)),
                 List.of(OBJECT_ID),
                 TOP_K,
                 null

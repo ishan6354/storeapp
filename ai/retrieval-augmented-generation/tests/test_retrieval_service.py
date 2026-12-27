@@ -31,6 +31,7 @@ class RetrievalServiceTests(unittest.TestCase):
                 "owner_id": self.owner_id,
                 "object_id": self.object_id,
                 "index_version_id": self.version_id,
+                "attempt_number": 1,
                 "source_type": "document",
                 "filename": "report.pdf",
                 "text": "Example retrieved document chunk.",
@@ -52,7 +53,12 @@ class RetrievalServiceTests(unittest.TestCase):
         results, cache_hit = self.service.retrieve(
             query="What is in the report?",
             owner_id=self.owner_id,
-            index_version_ids=[self.version_id],
+            published_versions=[
+                {
+                    "index_version_id": self.version_id,
+                    "attempt_number": 1,
+                }
+            ],
         )
 
         self.assertEqual(results, self.results)
@@ -78,7 +84,12 @@ class RetrievalServiceTests(unittest.TestCase):
         results, cache_hit = self.service.retrieve(
             query="What is in the report?",
             owner_id=self.owner_id,
-            index_version_ids=[self.version_id],
+            published_versions=[
+                {
+                    "index_version_id": self.version_id,
+                    "attempt_number": 1,
+                }
+            ],
         )
 
         self.assertEqual(results, self.results)
@@ -93,7 +104,7 @@ class RetrievalServiceTests(unittest.TestCase):
         results, cache_hit = self.service.retrieve(
             query="Find something.",
             owner_id=self.owner_id,
-            index_version_ids=[],
+            published_versions=[],
         )
 
         self.assertEqual(results, [])
@@ -107,7 +118,12 @@ class RetrievalServiceTests(unittest.TestCase):
         results, cache_hit = self.service.retrieve(
             query="Find something.",
             owner_id=self.owner_id,
-            index_version_ids=[self.version_id],
+            published_versions=[
+                {
+                    "index_version_id": self.version_id,
+                    "attempt_number": 1,
+                }
+            ],
             object_ids=[],
         )
 
@@ -129,7 +145,12 @@ class RetrievalServiceTests(unittest.TestCase):
         results, cache_hit = self.service.retrieve(
             query="What is in the report?",
             owner_id=self.owner_id,
-            index_version_ids=[self.version_id],
+            published_versions=[
+                {
+                    "index_version_id": self.version_id,
+                    "attempt_number": 1,
+                }
+            ],
         )
 
         self.assertEqual(results, self.results)
@@ -150,11 +171,75 @@ class RetrievalServiceTests(unittest.TestCase):
         results, cache_hit = self.service.retrieve(
             query="What is in the report?",
             owner_id=self.owner_id,
-            index_version_ids=[self.version_id],
+            published_versions=[
+                {
+                    "index_version_id": self.version_id,
+                    "attempt_number": 1,
+                }
+            ],
         )
 
         self.assertEqual(results, self.results)
         self.assertFalse(cache_hit)
+
+    def test_cache_entry_from_another_attempt_is_rejected(self):
+        stale_result = dict(self.results[0])
+        stale_result["attempt_number"] = 2
+
+        self.response_cache.get_with_meta.return_value = {
+            "response": json.dumps([stale_result]),
+        }
+
+        results, cache_hit = self.service.retrieve(
+            query="What is in the report?",
+            owner_id=self.owner_id,
+            published_versions=[
+                {
+                    "index_version_id": self.version_id,
+                    "attempt_number": 1,
+                }
+            ],
+        )
+
+        self.assertEqual(results, self.results)
+        self.assertFalse(cache_hit)
+        self.vector_store.search.assert_called_once()
+
+    def test_rejects_conflicting_published_attempts(self):
+        with self.assertRaises(ValueError):
+            self.service.retrieve(
+                query="Find something.",
+                owner_id=self.owner_id,
+                published_versions=[
+                    {
+                        "index_version_id": self.version_id,
+                        "attempt_number": 1,
+                    },
+                    {
+                        "index_version_id": self.version_id,
+                        "attempt_number": 2,
+                    },
+                ],
+            )
+
+        self.embedding_service.embed_query.assert_not_called()
+        self.vector_store.search.assert_not_called()
+
+    def test_rejects_boolean_published_attempt(self):
+        with self.assertRaises(ValueError):
+            self.service.retrieve(
+                query="Find something.",
+                owner_id=self.owner_id,
+                published_versions=[
+                    {
+                        "index_version_id": self.version_id,
+                        "attempt_number": True,
+                    }
+                ],
+            )
+
+        self.embedding_service.embed_query.assert_not_called()
+        self.vector_store.search.assert_not_called()
 
     def test_invalid_cached_json_falls_back_to_qdrant(self):
 
@@ -165,7 +250,12 @@ class RetrievalServiceTests(unittest.TestCase):
         results, cache_hit = self.service.retrieve(
             query="What is in the report?",
             owner_id=self.owner_id,
-            index_version_ids=[self.version_id],
+            published_versions=[
+                {
+                    "index_version_id": self.version_id,
+                    "attempt_number": 1,
+                }
+            ],
         )
 
         self.assertEqual(results, self.results)
@@ -180,7 +270,12 @@ class RetrievalServiceTests(unittest.TestCase):
         results, cache_hit = self.service.retrieve(
             query="What is in the report?",
             owner_id=self.owner_id,
-            index_version_ids=[self.version_id],
+            published_versions=[
+                {
+                    "index_version_id": self.version_id,
+                    "attempt_number": 1,
+                }
+            ],
         )
 
         self.assertEqual(results, self.results)
@@ -192,7 +287,12 @@ class RetrievalServiceTests(unittest.TestCase):
             self.service.retrieve(
                 query="Find something.",
                 owner_id=self.owner_id,
-                index_version_ids=[self.version_id],
+                published_versions=[
+                {
+                    "index_version_id": self.version_id,
+                    "attempt_number": 1,
+                }
+            ],
                 top_k=101,
             )
 

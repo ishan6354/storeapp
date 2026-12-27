@@ -507,6 +507,7 @@ class DocumentIndexVersionRepositoryRetrievalIntegrationTest {
                         || status == DocumentIndexStatus.SUPERSEDED;
 
         int chunkCount = publicationRecorded ? 1 : 0;
+        Integer publishedAttemptNumber = publicationRecorded ? 1 : null;
 
         // The migration requires publication timestamps and
         // positive chunk counts only for PUBLISHED/SUPERSEDED.
@@ -521,13 +522,14 @@ class DocumentIndexVersionRepositoryRetrievalIntegrationTest {
                     source_type,
                     status,
                     chunk_count,
+                    published_attempt_number,
                     published_at,
                     created_at,
                     updated_at
                 )
                 VALUES (
                     ?, ?, ?, ?, ?,
-                    ?, ?, ?,
+                    ?, ?, ?, ?,
                     CASE
                         WHEN ? THEN CURRENT_TIMESTAMP
                         ELSE NULL
@@ -544,6 +546,7 @@ class DocumentIndexVersionRepositoryRetrievalIntegrationTest {
                 sourceType.name(),
                 status.name(),
                 chunkCount,
+                publishedAttemptNumber,
                 publicationRecorded
         );
 

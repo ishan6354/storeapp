@@ -28,7 +28,7 @@ class ResponseCache:
     The cache is an optimization, not a source of truth.
     """
 
-    KEY_PREFIX = "storeapp:rag:response-cache:v1"
+    KEY_PREFIX = "storeapp:rag:response-cache:v2"
 
     def __init__(
             self,
@@ -81,12 +81,72 @@ class ResponseCache:
 
         return sorted({str(value) for value in values})
 
+
+    @staticmethod
+    def _normalize_published_versions(
+        values: Sequence[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """
+        Normalize exact published version/attempt pairs.
+
+        Identical duplicates are collapsed. Conflicting attempts
+        for the same version are rejected.
+        """
+        if not isinstance(values, Sequence) or isinstance(
+            values, (str, bytes, bytearray)
+        ):
+            raise ValueError("Published versions must be a sequence.")
+
+        normalized: dict[str, int] = {}
+
+        for value in values:
+            if not isinstance(value, dict):
+                raise ValueError(
+                    "Each published version must be a dictionary."
+                )
+
+            version_id = value.get("index_version_id")
+            attempt_number = value.get("attempt_number")
+
+            if not isinstance(version_id, str) or not version_id.strip():
+                raise ValueError("Index version ID is required.")
+
+            if (
+                isinstance(attempt_number, bool)
+                or not isinstance(attempt_number, int)
+                or attempt_number <= 0
+            ):
+                raise ValueError(
+                    "Published attempt number must be a positive integer."
+                )
+
+            version_id = version_id.strip()
+            existing_attempt = normalized.get(version_id)
+
+            if (
+                existing_attempt is not None
+                and existing_attempt != attempt_number
+            ):
+                raise ValueError(
+                    "Conflicting attempts supplied for one index version."
+                )
+
+            normalized[version_id] = attempt_number
+
+        return [
+            {
+                "index_version_id": version_id,
+                "attempt_number": normalized[version_id],
+            }
+            for version_id in sorted(normalized)
+        ]
+
     def _make_key(
             self,
             query: str,
             *,
             owner_id: str,
-            index_version_ids: Sequence[str],
+            published_versions: Sequence[dict[str, Any]],
             top_doc_ids: Sequence[str] | None = None,
             top_k: int = 5,
             source_type: str | None = None,
@@ -101,8 +161,8 @@ class ResponseCache:
         identity = {
             "owner_id": str(owner_id),
             "query": self._normalize(query),
-            "index_version_ids": self._normalize_ids(
-                index_version_ids
+            "published_versions": self._normalize_published_versions(
+                published_versions
             ),
             "top_doc_ids": self._normalize_ids(
                 top_doc_ids
@@ -128,7 +188,7 @@ class ResponseCache:
             query: str,
             *,
             owner_id: str,
-            index_version_ids: Sequence[str],
+            published_versions: Sequence[dict[str, Any]],
             top_doc_ids: Sequence[str] | None = None,
             top_k: int = 5,
             source_type: str | None = None,
@@ -137,7 +197,7 @@ class ResponseCache:
         key = self._make_key(
             query,
             owner_id=owner_id,
-            index_version_ids=index_version_ids,
+            published_versions=published_versions,
             top_doc_ids=top_doc_ids,
             top_k=top_k,
             source_type=source_type,
@@ -198,7 +258,7 @@ class ResponseCache:
             response: str,
             *,
             owner_id: str,
-            index_version_ids: Sequence[str],
+            published_versions: Sequence[dict[str, Any]],
             top_doc_ids: Sequence[str] | None = None,
             sources: Sequence[Any] | None = None,
             top_k: int = 5,
@@ -208,7 +268,7 @@ class ResponseCache:
         key = self._make_key(
             query,
             owner_id=owner_id,
-            index_version_ids=index_version_ids,
+            published_versions=published_versions,
             top_doc_ids=top_doc_ids,
             top_k=top_k,
             source_type=source_type,
@@ -219,8 +279,8 @@ class ResponseCache:
             "timestamp": time.time(),
             "query": query,
             "owner_id": str(owner_id),
-            "index_version_ids": self._normalize_ids(
-                index_version_ids
+            "published_versions": self._normalize_published_versions(
+                published_versions
             ),
             "top_doc_ids": self._normalize_ids(
                 top_doc_ids

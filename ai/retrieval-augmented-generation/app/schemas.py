@@ -24,6 +24,34 @@ class DeleteIndexVersionResponse(BaseModel):
     status: Literal["COMPLETED"]
 
 
+class IndexDocumentResponse(BaseModel):
+    """Result returned after successfully indexing one document."""
+
+    owner_id: UUID
+    object_id: UUID
+    ai_job_id: UUID
+    index_version_id: UUID
+    attempt_number: int = Field(ge=1, strict=True)
+
+    filename: str
+    document_checksum: str
+
+    chunks_indexed: int = Field(ge=1)
+    bytes_indexed: int = Field(ge=1)
+
+    source_type: Literal["document"]
+    status: Literal["COMPLETED"]
+
+
+class PublishedIndexVersion(BaseModel):
+    """One exact version/attempt pair published by StoreApp."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    index_version_id: UUID
+    attempt_number: int = Field(ge=1, strict=True)
+
+
 class RetrievalRequest(BaseModel):
     """Authenticated internal retrieval request."""
 
@@ -33,9 +61,8 @@ class RetrievalRequest(BaseModel):
 
     owner_id: UUID
 
-    # These IDs must come from the coordinator's published
-    # PostgreSQL indexing manifests.
-    index_version_ids: list[UUID] = Field(
+    # Exact version/attempt pairs from published PostgreSQL manifests.
+    published_versions: list[PublishedIndexVersion] = Field(
         default_factory=list,
         max_length=500,
     )
@@ -59,6 +86,7 @@ class RetrievedChunkResponse(BaseModel):
     owner_id: UUID
     object_id: UUID
     index_version_id: UUID
+    attempt_number: int = Field(ge=1, strict=True)
 
     document_checksum: str | None = None
     source_type: Literal["document", "image"]

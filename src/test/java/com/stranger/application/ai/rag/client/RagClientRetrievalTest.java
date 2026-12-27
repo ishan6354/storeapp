@@ -78,6 +78,7 @@ class RagClientRetrievalTest {
                             "owner_id": "%s",
                             "object_id": "%s",
                             "index_version_id": "%s",
+                            "attempt_number": 1,
                             "document_checksum": "checksum-123",
                             "source_type": "document",
                             "filename": "report.pdf",
@@ -124,8 +125,11 @@ class RagClientRetrievalTest {
                         {
                             "query": "What is in the report?",
                             "owner_id": "11111111-1111-1111-1111-111111111111",
-                            "index_version_ids": [
-                                "33333333-3333-3333-3333-333333333333"
+                            "published_versions": [
+                                {
+                                    "index_version_id": "33333333-3333-3333-3333-333333333333",
+                                    "attempt_number": 1
+                                }
                             ],
                             "object_ids": [
                                 "22222222-2222-2222-2222-222222222222"
@@ -147,7 +151,7 @@ class RagClientRetrievalTest {
         RagRetrievalResponse response = ragClient.retrieve(
                 OWNER_ID,
                 "What is in the report?",
-                List.of(VERSION_ID),
+                List.of(new RagPublishedVersion(VERSION_ID, 1)),
                 List.of(OBJECT_ID),
                 5,
                 "document"
@@ -162,6 +166,7 @@ class RagClientRetrievalTest {
         assertEquals(OWNER_ID, chunk.ownerId());
         assertEquals(OBJECT_ID, chunk.objectId());
         assertEquals(VERSION_ID, chunk.indexVersionId());
+        assertEquals(1, chunk.attemptNumber());
 
         assertEquals("document", chunk.sourceType());
         assertEquals("report.pdf", chunk.filename());
@@ -207,7 +212,7 @@ class RagClientRetrievalTest {
         RagRetrievalResponse response = ragClient.retrieve(
                 OWNER_ID,
                 "What is in the report?",
-                List.of(VERSION_ID),
+                List.of(new RagPublishedVersion(VERSION_ID, 1)),
                 null,
                 5,
                 null
@@ -243,7 +248,7 @@ class RagClientRetrievalTest {
                 () -> ragClient.retrieve(
                         OWNER_ID,
                         "Find the report.",
-                        List.of(VERSION_ID),
+                        List.of(new RagPublishedVersion(VERSION_ID, 1)),
                         null,
                         5,
                         null
@@ -278,7 +283,7 @@ class RagClientRetrievalTest {
                 () -> ragClient.retrieve(
                         OWNER_ID,
                         "Find the report.",
-                        List.of(VERSION_ID),
+                        List.of(new RagPublishedVersion(VERSION_ID, 1)),
                         null,
                         5,
                         null
@@ -309,7 +314,7 @@ class RagClientRetrievalTest {
                 () -> ragClient.retrieve(
                         OWNER_ID,
                         "Find the report.",
-                        List.of(VERSION_ID),
+                        List.of(new RagPublishedVersion(VERSION_ID, 1)),
                         null,
                         5,
                         null

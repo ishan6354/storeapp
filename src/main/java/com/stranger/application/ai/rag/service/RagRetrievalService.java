@@ -2,6 +2,7 @@ package com.stranger.application.ai.rag.service;
 
 import com.stranger.application.ai.rag.client.RagClient;
 import com.stranger.application.ai.rag.client.RagRetrievalResponse;
+import com.stranger.application.ai.rag.client.RagPublishedVersion;
 
 import com.stranger.application.ai.rag.domain.DocumentIndexStatus;
 import com.stranger.application.ai.rag.domain.DocumentIndexVersion;
@@ -99,14 +100,37 @@ public class RagRetrievalService {
         // STEP 3: EXTRACT TRUSTED VERSION IDS
         // --------------------------------------------------------
 
-        List<UUID> publishedVersionIds = publishedVersions.stream()
-                .map(DocumentIndexVersion::getId)
-                .filter(Objects::nonNull)
-                .distinct()
-                .toList();
+        List<RagPublishedVersion> publishedPairs =
+                publishedVersions.stream()
+                        .map(version -> {
+                            Objects.requireNonNull(
+                                    version,
+                                    "Published version cannot be null."
+                            );
+
+                            Integer attemptNumber =
+                                    version.getPublishedAttemptNumber();
+
+                            if (attemptNumber == null || attemptNumber < 1) {
+                                throw new IllegalStateException(
+                                        "Published version has no valid "
+                                                + "published attempt number."
+                                );
+                            }
+
+                            return new RagPublishedVersion(
+                                    Objects.requireNonNull(
+                                            version.getId(),
+                                            "Published version ID is required."
+                                    ),
+                                    attemptNumber
+                            );
+                        })
+                        .distinct()
+                        .toList();
 
         // Nothing searchable means no Python request is necessary.
-        if (publishedVersionIds.isEmpty()) {
+        if (publishedPairs.isEmpty()) {
             return emptyResponse();
         }
 
@@ -117,7 +141,7 @@ public class RagRetrievalService {
         return ragClient.retrieve(
                 ownerId,
                 query.trim(),
-                publishedVersionIds,
+                publishedPairs,
                 selectedObjectIds,
                 topK,
                 sourceType == null

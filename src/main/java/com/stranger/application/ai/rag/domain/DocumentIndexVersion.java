@@ -522,48 +522,7 @@ public class DocumentIndexVersion {
     }
 
 
-    /**
-     * Resets a failed indexing version for another attempt.
-     *
-     * Any partially uploaded Qdrant vectors must be cleaned up
-     * before indexing can restart.
-     */
-    public void restartIndexing() {
 
-        requireStatus(DocumentIndexStatus.FAILED);
-
-        if (qdrantCleanupStatus != QdrantCleanupStatus.COMPLETED
-                && qdrantCleanupStatus != QdrantCleanupStatus.NOT_REQUIRED) {
-
-            throw new IllegalStateException(
-                    "Qdrant cleanup must finish before indexing can restart."
-            );
-        }
-
-        this.status = DocumentIndexStatus.INDEXING;
-
-        this.chunkCount = 0;
-
-        this.publishedAttemptNumber = null;
-
-        this.failureCode = null;
-
-        this.failureMessage = null;
-
-        this.qdrantCleanupStatus = QdrantCleanupStatus.NOT_REQUIRED;
-
-        this.qdrantCleanupAttemptCount = 0;
-
-        this.qdrantCleanupNextAttemptAt = Instant.now();
-
-        this.qdrantCleanupLastAttemptAt = null;
-
-        this.qdrantCleanupLeaseToken = null;
-
-        this.qdrantCleanupLeaseUntil = null;
-
-        this.qdrantCleanupError = null;
-    }
 
 
     // ============================================================

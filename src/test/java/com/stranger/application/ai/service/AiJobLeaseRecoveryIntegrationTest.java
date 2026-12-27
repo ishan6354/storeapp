@@ -4,7 +4,12 @@ import com.stranger.application.ai.domain.AiJob;
 import com.stranger.application.ai.domain.AiJobStatus;
 import com.stranger.application.ai.domain.AiJobType;
 
+import com.stranger.application.ai.rag.domain.DocumentIndexStatus;
+import com.stranger.application.ai.rag.domain.DocumentIndexVersion;
+import com.stranger.application.ai.rag.domain.DocumentSourceType;
+import com.stranger.application.ai.rag.domain.QdrantCleanupStatus;
 import com.stranger.application.ai.repository.AiJobRepository;
+import com.stranger.application.domain.StoredObject;
 
 import com.stranger.application.ai.validation.DocumentIndexingValidator;
 import com.stranger.application.repository.StoredObjectRepository;
@@ -134,6 +139,12 @@ class AiJobLeaseRecoveryIntegrationTest {
     private AiJobRepository aiJobRepository;
 
     @Autowired
+    private StoredObjectRepository storedObjectRepository;
+
+    @Autowired
+    private DocumentIndexVersionRepository documentIndexVersionRepository;
+
+    @Autowired
     private JdbcTemplate jdbcTemplate;
 
     @Autowired
@@ -154,11 +165,35 @@ class AiJobLeaseRecoveryIntegrationTest {
         /*
          * Remove test data left by previous test executions.
          *
-         * Delete AI jobs first because they reference users.
-         * Only users created by this integration test are affected.
+         * Delete in foreign-key dependency order:
+         *
+         * 1. Document manifests reference AI jobs and objects.
+         * 2. AI jobs reference users.
+         * 3. Objects reference users.
+         * 4. Users can now be removed safely.
+         *
+         * Only records created by this integration test are affected.
          */
         jdbcTemplate.update("""
+        DELETE FROM document_index_versions
+        WHERE owner_id IN (
+            SELECT id
+            FROM users
+            WHERE email LIKE 'recovery-test-%@example.test'
+        )
+        """);
+
+        jdbcTemplate.update("""
         DELETE FROM ai_jobs
+        WHERE owner_id IN (
+            SELECT id
+            FROM users
+            WHERE email LIKE 'recovery-test-%@example.test'
+        )
+        """);
+
+        jdbcTemplate.update("""
+        DELETE FROM objects
         WHERE owner_id IN (
             SELECT id
             FROM users
@@ -172,13 +207,15 @@ class AiJobLeaseRecoveryIntegrationTest {
         """);
 
         /*
-         * Reuse the real PostgreSQL repository.
-         * Only unrelated dependencies are mocked.
+         * Use real PostgreSQL repositories for all lifecycle
+         * records involved in recovery.
+         *
+         * Only event publication remains mocked.
          */
         aiJobService = new AiJobService(
                 aiJobRepository,
-                mock(StoredObjectRepository.class),
-                mock(DocumentIndexVersionRepository.class),
+                storedObjectRepository,
+                documentIndexVersionRepository,
                 mock(ApplicationEventPublisher.class),
                 new DocumentIndexingValidator()
         );
@@ -475,6 +512,159 @@ class AiJobLeaseRecoveryIntegrationTest {
         );
 
         assertEquals(leaseToken, job.getLeaseToken());
+    }
+
+
+    // ============================================================
+    // RAG MANIFEST TERMINAL TRANSITION INTEGRATION TESTS
+    // ============================================================
+
+    @Test
+    void shouldKeepRagManifestIndexingWhenExpiredJobIsRetried() {
+
+        UUID ownerId = insertUser();
+        UUID objectId = insertActiveObject(ownerId);
+
+        UUID jobId = insertRunningDocumentIndexingJob(
+                ownerId,
+                objectId,
+                UUID.randomUUID(),
+                Instant.now().minusSeconds(30),
+                Instant.now().minusSeconds(120),
+                1,
+                3
+        );
+
+        insertRagManifest(ownerId, objectId, jobId);
+
+        int recoveredCount = transactionTemplate.execute(
+                transaction ->
+                        aiJobService.recoverExpiredRunningJobs(10)
+        );
+
+        assertEquals(1, recoveredCount);
+
+        AiJob recoveredJob = findJob(jobId);
+
+        assertEquals(
+                AiJobStatus.QUEUED,
+                recoveredJob.getStatus()
+        );
+
+        DocumentIndexVersion manifest = findManifest(jobId);
+
+        assertEquals(
+                DocumentIndexStatus.INDEXING,
+                manifest.getStatus(),
+                "A retryable job failure must not terminate its manifest."
+        );
+
+        assertEquals(
+                QdrantCleanupStatus.NOT_REQUIRED,
+                manifest.getQdrantCleanupStatus(),
+                "Cleanup must not be scheduled while another indexing attempt is possible."
+        );
+    }
+
+
+    @Test
+    void shouldFailRagManifestAndScheduleCleanupWhenAttemptsAreExhausted() {
+
+        UUID ownerId = insertUser();
+        UUID objectId = insertActiveObject(ownerId);
+
+        UUID jobId = insertRunningDocumentIndexingJob(
+                ownerId,
+                objectId,
+                UUID.randomUUID(),
+                Instant.now().minusSeconds(30),
+                Instant.now().minusSeconds(120),
+                3,
+                3
+        );
+
+        insertRagManifest(ownerId, objectId, jobId);
+
+        int recoveredCount = transactionTemplate.execute(
+                transaction ->
+                        aiJobService.recoverExpiredRunningJobs(10)
+        );
+
+        assertEquals(1, recoveredCount);
+
+        AiJob recoveredJob = findJob(jobId);
+
+        assertEquals(
+                AiJobStatus.FAILED,
+                recoveredJob.getStatus()
+        );
+
+        DocumentIndexVersion manifest = findManifest(jobId);
+
+        assertEquals(
+                DocumentIndexStatus.FAILED,
+                manifest.getStatus()
+        );
+
+        assertEquals(
+                QdrantCleanupStatus.PENDING,
+                manifest.getQdrantCleanupStatus(),
+                "Terminal indexing failure must schedule Qdrant cleanup."
+        );
+    }
+
+
+    @Test
+    void shouldFailRagManifestAndScheduleCleanupAfterExpiredCancellation() {
+
+        UUID ownerId = insertUser();
+        UUID objectId = insertActiveObject(ownerId);
+
+        UUID jobId = insertRunningDocumentIndexingJob(
+                ownerId,
+                objectId,
+                UUID.randomUUID(),
+                Instant.now().minusSeconds(30),
+                Instant.now().minusSeconds(120),
+                1,
+                3
+        );
+
+        insertRagManifest(ownerId, objectId, jobId);
+
+        // Simulate a cancellation request whose worker lease expired.
+        jdbcTemplate.update(
+                "UPDATE ai_jobs SET status = ? WHERE id = ?",
+                AiJobStatus.CANCELLING.name(),
+                jobId
+        );
+
+        int recoveredCount = transactionTemplate.execute(
+                transaction ->
+                        aiJobService.recoverExpiredCancellations(10)
+        );
+
+        assertEquals(1, recoveredCount);
+
+        AiJob recoveredJob = findJob(jobId);
+
+        assertEquals(
+                AiJobStatus.CANCELLED,
+                recoveredJob.getStatus()
+        );
+
+        DocumentIndexVersion manifest = findManifest(jobId);
+
+        assertEquals(
+                DocumentIndexStatus.FAILED,
+                manifest.getStatus()
+        );
+
+        assertEquals(
+                QdrantCleanupStatus.PENDING,
+                manifest.getQdrantCleanupStatus(),
+                "Expired cancellation must schedule cleanup for the manifest."
+        );
     }
 
 
@@ -802,6 +992,125 @@ class AiJobLeaseRecoveryIntegrationTest {
         );
 
         return jobId;
+    }
+
+
+    /**
+     * Creates a persisted ACTIVE object for a document-indexing job.
+     *
+     * The object belongs to the test user and satisfies the
+     * document_index_versions.object_id foreign key.
+     */
+    private UUID insertActiveObject(UUID ownerId) {
+
+        StoredObject object = new StoredObject(
+                "recovery-test-document.pdf",
+                "application/pdf",
+                128L,
+                ownerId
+        );
+
+        object.markActive("a".repeat(64));
+
+        return storedObjectRepository.saveAndFlush(object).getId();
+    }
+
+
+    /**
+     * Inserts a RUNNING DOCUMENT_INDEXING job with an input object
+     * and the specified lease state.
+     */
+    private UUID insertRunningDocumentIndexingJob(
+            UUID ownerId,
+            UUID objectId,
+            UUID leaseToken,
+            Instant leaseExpiresAt,
+            Instant createdAt,
+            int attemptCount,
+            int maxAttempts
+    ) {
+
+        UUID jobId = UUID.randomUUID();
+
+        Timestamp createdTimestamp = Timestamp.from(createdAt);
+
+        Timestamp leaseExpirationTimestamp =
+                leaseExpiresAt == null
+                        ? null
+                        : Timestamp.from(leaseExpiresAt);
+
+        jdbcTemplate.update(
+                """
+                INSERT INTO ai_jobs (
+                    id,
+                    owner_id,
+                    job_type,
+                    status,
+                    input_object_id,
+                    request_payload,
+                    attempt_count,
+                    max_attempts,
+                    available_at,
+                    created_at,
+                    updated_at,
+                    started_at,
+                    lease_token,
+                    lease_expires_at
+                )
+                VALUES (
+                    ?, ?, 'DOCUMENT_INDEXING', 'RUNNING', ?,
+                    '{}', ?, ?, ?, ?, ?, ?, ?, ?
+                )
+                """,
+                jobId,
+                ownerId,
+                objectId,
+                attemptCount,
+                maxAttempts,
+                createdTimestamp,
+                createdTimestamp,
+                createdTimestamp,
+                createdTimestamp,
+                leaseToken,
+                leaseExpirationTimestamp
+        );
+
+        return jobId;
+    }
+
+
+    /**
+     * Persists the INDEXING manifest associated with a document job.
+     */
+    private void insertRagManifest(
+            UUID ownerId,
+            UUID objectId,
+            UUID jobId
+    ) {
+
+        DocumentIndexVersion manifest = new DocumentIndexVersion(
+                ownerId,
+                objectId,
+                jobId,
+                "a".repeat(64),
+                DocumentSourceType.DOCUMENT
+        );
+
+        documentIndexVersionRepository.saveAndFlush(manifest);
+    }
+
+
+    /**
+     * Loads the manifest after the lifecycle transaction commits.
+     */
+    private DocumentIndexVersion findManifest(UUID jobId) {
+
+        return documentIndexVersionRepository.findByAiJobId(jobId)
+                .orElseThrow(() ->
+                        new AssertionError(
+                                "Document index manifest not found for job: " + jobId
+                        )
+                );
     }
 
 
