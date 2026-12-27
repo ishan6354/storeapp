@@ -252,4 +252,30 @@ public interface AiJobRepository extends JpaRepository<AiJob, UUID> {
             @Param("now") Instant now,
             @Param("batchSize") int batchSize
     );
+
+    // ============================================================
+    // FIND DOCUMENT-INDEXING JOBS FOR OBJECT DELETION
+    // ============================================================
+
+    /**
+     * Retrieves and locks every document-indexing job associated
+     * with an object.
+     *
+     * Deterministic ordering keeps concurrent bulk operations
+     * from acquiring these job locks in inconsistent orders.
+     */
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("""
+        SELECT job
+        FROM AiJob job
+        WHERE job.ownerId = :ownerId
+          AND job.inputObjectId = :objectId
+          AND job.jobType = :jobType
+        ORDER BY job.createdAt ASC, job.id ASC
+        """)
+    List<AiJob> findAllByOwnerIdAndInputObjectIdAndJobTypeForUpdate(
+            @Param("ownerId") UUID ownerId,
+            @Param("objectId") UUID objectId,
+            @Param("jobType") AiJobType jobType
+    );
 }

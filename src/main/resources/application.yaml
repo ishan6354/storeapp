@@ -167,7 +167,7 @@ spring:
   datasource:
     url: jdbc:postgresql://localhost:5433/storeapp
     username: ishan
-    password: ishan6354
+    password: ${POSTGRES_PASSWORD}
     driver-class-name: org.postgresql.Driver
 
   jpa:

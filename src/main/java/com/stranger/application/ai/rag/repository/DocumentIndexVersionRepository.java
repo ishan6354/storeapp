@@ -75,6 +75,30 @@ public interface DocumentIndexVersionRepository
 
 
     // ============================================================
+    // ============================================================
+    // LOCK ALL MANIFESTS BELONGING TO AN OBJECT
+    // ============================================================
+
+    /**
+     * Retrieves and locks all indexing manifests belonging to an
+     * object, regardless of their indexing source type or status.
+     *
+     * Deterministic ordering makes concurrent operations acquire
+     * manifest locks consistently.
+     */
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("""
+        SELECT indexVersion
+        FROM DocumentIndexVersion indexVersion
+        WHERE indexVersion.ownerId = :ownerId
+          AND indexVersion.objectId = :objectId
+        ORDER BY indexVersion.createdAt ASC, indexVersion.id ASC
+        """)
+    List<DocumentIndexVersion> findAllByOwnerIdAndObjectIdForUpdate(
+            @Param("ownerId") UUID ownerId,
+            @Param("objectId") UUID objectId
+    );
+
     // FIND CURRENTLY PUBLISHED VERSION
     // ============================================================
 

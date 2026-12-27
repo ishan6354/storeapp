@@ -120,6 +120,7 @@ Do not wrap the JSON in Markdown.
             {
                 "question": query.strip(),
                 "sources": context_sources,
+                "output_format": "json",
             },
             ensure_ascii=False,
             allow_nan=False,

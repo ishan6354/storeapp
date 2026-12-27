@@ -288,6 +288,55 @@ public class DocumentIndexVersion {
 
 
     // ============================================================
+    // ============================================================
+    // OBJECT DELETION PREPARATION
+    // ============================================================
+
+    /**
+     * Prepares this manifest for permanent source-object deletion.
+     *
+     * INDEXING:
+     * Marks the stopped indexing attempt as failed.
+     *
+     * PUBLISHED:
+     * Supersedes the published version and schedules cleanup.
+     *
+     * FAILED / SUPERSEDED:
+     * Preserves existing cleanup progress. If cleanup was never
+     * scheduled, schedules an idempotent Qdrant deletion.
+     */
+    public void prepareForObjectDeletion() {
+
+        if (this.status == DocumentIndexStatus.PUBLISHED) {
+
+            supersede();
+            return;
+        }
+
+        if (this.status == DocumentIndexStatus.INDEXING) {
+
+            markFailed(
+                    "SOURCE_OBJECT_DELETING",
+                    "The source object is being permanently deleted."
+            );
+
+            return;
+        }
+
+        if (this.status != DocumentIndexStatus.FAILED
+                && this.status != DocumentIndexStatus.SUPERSEDED) {
+
+            throw new IllegalStateException(
+                    "Unsupported manifest state during object deletion: "
+                            + this.status
+            );
+        }
+
+        if (this.qdrantCleanupStatus == QdrantCleanupStatus.NOT_REQUIRED) {
+            scheduleQdrantCleanup();
+        }
+    }
+
     // FAILURE AND RETRY
     // ============================================================
 

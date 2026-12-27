@@ -22,4 +22,21 @@ public class ObjectDeletionPendingException extends IOException {
                 cause
         );
     }
+
+    /**
+     * Indicates that deletion must wait for another cleanup operation.
+     *
+     * @param objectId ID of the object whose deletion is pending
+     * @param reason explains why deletion must be retried
+     */
+    public ObjectDeletionPendingException(
+            UUID objectId,
+            String reason
+    ) {
+        super(
+                "Deletion of object " + objectId
+                        + " is pending because " + reason
+                        + ". The recovery worker will retry it."
+        );
+    }
 }

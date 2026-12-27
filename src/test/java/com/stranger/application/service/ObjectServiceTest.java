@@ -1,5 +1,7 @@
 package com.stranger.application.service;
 
+import com.stranger.application.ai.rag.service.RagObjectDeletionService;
+
 import com.stranger.application.cache.ObjectMetadataCacheService;
 import com.stranger.application.domain.ObjectStatus;
 import com.stranger.application.domain.StorageMode;
@@ -85,6 +87,10 @@ class ObjectServiceTest {
     @Mock
     private StoreAppMetrics storeAppMetrics;
 
+    @Mock
+    private RagObjectDeletionService ragObjectDeletionService;
+
+
 
     // ============================================================
     // TEST OBJECTS
@@ -118,8 +124,10 @@ class ObjectServiceTest {
                 distributedObjectDeletionService,
                 deletionCoordinatorService,
                 deletionHeartbeatService,
-                storeAppMetrics
+                storeAppMetrics,
+                ragObjectDeletionService
         );
+
 
         // Create identifiers for this test.
         ownerId = UUID.randomUUID();
@@ -188,6 +196,12 @@ class ObjectServiceTest {
 
         when(deletionHeartbeatService.start(objectId, leaseToken))
                 .thenReturn(heartbeatLease);
+
+        when(ragObjectDeletionService.prepareForObjectDeletion(
+                ownerId,
+                objectId
+        )).thenReturn(true);
+
     }
 
 
@@ -670,7 +684,9 @@ class ObjectServiceTest {
         // Assert: verify the important operations in sequence.
         InOrder order = inOrder(
                 metadataCacheService,
+                ragObjectDeletionService,
                 storageService,
+
                 heartbeatLease,
                 deletionCoordinatorService,
                 storeAppMetrics
@@ -1035,5 +1051,55 @@ class ObjectServiceTest {
                 .releaseDeletion(objectId, leaseToken);
 
         verify(storeAppMetrics).recordDeletionSuccess();
+    }
+
+    @Test
+    void shouldDeferPhysicalDeletionWhenRagCleanupIsPending()
+            throws IOException {
+
+        when(objectRepository.findByIdAndOwnerId(objectId, ownerId))
+                .thenReturn(Optional.of(storedObject));
+
+        when(deletionCoordinatorService.beginDeletion(objectId))
+                .thenReturn(Optional.of(leaseToken));
+
+        when(deletionHeartbeatService.start(objectId, leaseToken))
+                .thenReturn(heartbeatLease);
+
+        when(ragObjectDeletionService.prepareForObjectDeletion(
+                ownerId,
+                objectId
+        )).thenReturn(false);
+
+        ObjectDeletionPendingException exception = assertThrows(
+                ObjectDeletionPendingException.class,
+                () -> objectService.delete(objectId, ownerId)
+        );
+
+        assertTrue(exception.getMessage().contains(
+                "Document indexing or Qdrant cleanup is still pending"
+        ));
+
+        // Neither local nor distributed physical data may be deleted.
+        verify(storageService, never()).delete(objectId);
+
+        verify(distributedObjectDeletionService, never())
+                .deleteObjectFromAllNodes(objectId);
+
+        // Database deletion must not be attempted.
+        verify(deletionCoordinatorService, never())
+                .completeDeletion(objectId, leaseToken);
+
+        // The lease and heartbeat must still be released.
+        verify(deletionCoordinatorService)
+                .releaseDeletion(objectId, leaseToken);
+
+        verify(heartbeatLease).close();
+
+        // The initial cache eviction must happen before deferral.
+        verify(metadataCacheService).evict(objectId);
+
+        verify(storeAppMetrics).recordDeletionFailure();
+        verify(storeAppMetrics, never()).recordDeletionSuccess();
     }
 }

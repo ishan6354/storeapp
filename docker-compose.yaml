@@ -7,7 +7,7 @@ services:
     environment:
       POSTGRES_DB: storeapp
       POSTGRES_USER: ishan
-      POSTGRES_PASSWORD: ishan6354
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
 
     ports:
       - "127.0.0.1:5433:5432"

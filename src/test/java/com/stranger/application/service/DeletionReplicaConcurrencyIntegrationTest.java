@@ -1,5 +1,7 @@
 package com.stranger.application.service;
 
+import com.stranger.application.ai.rag.service.RagObjectDeletionService;
+
 import com.stranger.application.repository.StoredObjectRepository;
 
 import org.junit.jupiter.api.Test;
@@ -10,6 +12,7 @@ import org.springframework.boot.data.jpa.test.autoconfigure.DataJpaTest;
 import org.springframework.boot.jdbc.test.autoconfigure.AutoConfigureTestDatabase;
 import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -89,6 +92,9 @@ class DeletionReplicaConcurrencyIntegrationTest {
 
     @Autowired
     private PlatformTransactionManager transactionManager;
+
+    @MockitoBean
+    private RagObjectDeletionService ragObjectDeletionService;
 
 
     // =========================================================

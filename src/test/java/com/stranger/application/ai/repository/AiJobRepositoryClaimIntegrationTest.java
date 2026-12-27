@@ -152,6 +152,8 @@ class AiJobRepositoryClaimIntegrationTest {
     @BeforeEach
     void setUp() {
 
+        cleanupTestFixtures();
+
         // Reuse the actual PostgreSQL repository.
         // Only unrelated dependencies are mocked.
         aiJobService = new AiJobService(
@@ -937,6 +939,49 @@ private static class ManifestPersistenceFailure
      * ai_jobs.owner_id references users(id), so every test
      * must create an owner before inserting an AI job.
      */
+    /**
+     * Removes only records created by this integration-test class.
+     *
+     * Claim queries search across all owners, so each test must
+     * start without queued jobs left by previous test methods.
+     *
+     * Child records are deleted before their parent records.
+     */
+    private void cleanupTestFixtures() {
+
+        jdbcTemplate.update("""
+            DELETE FROM document_index_versions
+            WHERE owner_id IN (
+                SELECT id
+                FROM users
+                WHERE email LIKE 'ai-test-%@example.test'
+            )
+            """);
+
+        jdbcTemplate.update("""
+            DELETE FROM ai_jobs
+            WHERE owner_id IN (
+                SELECT id
+                FROM users
+                WHERE email LIKE 'ai-test-%@example.test'
+            )
+            """);
+
+        jdbcTemplate.update("""
+            DELETE FROM objects
+            WHERE owner_id IN (
+                SELECT id
+                FROM users
+                WHERE email LIKE 'ai-test-%@example.test'
+            )
+            """);
+
+        jdbcTemplate.update("""
+            DELETE FROM users
+            WHERE email LIKE 'ai-test-%@example.test'
+            """);
+    }
+
     private UUID insertUser() {
 
         UUID ownerId = UUID.randomUUID();

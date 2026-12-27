@@ -1,5 +1,7 @@
 package com.stranger.application.service;
 
+import com.stranger.application.ai.rag.service.RagObjectDeletionService;
+
 // Object lifecycle states, such as ACTIVE, UPLOADING and DELETING.
 import com.stranger.application.domain.ObjectStatus;
 
@@ -99,6 +101,12 @@ public class ObjectDeletionCoordinatorService {
      * Deletion must wait until those operations finish.
      */
     private final ObjectChunkReplicaRepository replicaRepository;
+
+    /*
+     * Removes document-index manifests after Qdrant cleanup
+     * has been confirmed.
+     */
+    private final RagObjectDeletionService ragObjectDeletionService;
 
 
     /*
@@ -357,8 +365,23 @@ public class ObjectDeletionCoordinatorService {
          *
          * It is now safe to remove the database record.
          *
-         * Database cascade rules handle the associated metadata records.
+         * Document-index manifests have already been explicitly removed
+         * after their Qdrant cleanup was confirmed in this transaction.
          */
+        /*
+         * Explicitly remove document-index manifests before deleting
+         * their referenced source object.
+         *
+         * This method joins the current transaction. If cleanup is
+         * incomplete, retain the object and let recovery retry later.
+         */
+        if (!ragObjectDeletionService.deleteManifestsAfterCleanup(
+                object.getOwnerId(),
+                objectId
+        )) {
+            return false;
+        }
+
         objectRepository.delete(object);
 
         // Execute the deletion SQL before this transaction completes.

@@ -1,5 +1,7 @@
 package com.stranger.application.service;
 
+import com.stranger.application.ai.rag.service.RagObjectDeletionService;
+
 import com.stranger.application.domain.ObjectStatus;
 import com.stranger.application.domain.StoredObject;
 
@@ -50,6 +52,10 @@ class ObjectDeletionCoordinatorServiceTest {
     @Mock
     private ObjectChunkReplicaRepository replicaRepository;
 
+    @Mock
+    private RagObjectDeletionService ragObjectDeletionService;
+
+
     private ObjectDeletionCoordinatorService coordinatorService;
 
     private StoredObject object;
@@ -65,8 +71,10 @@ class ObjectDeletionCoordinatorServiceTest {
         // Construct the service using mocked repositories.
         coordinatorService = new ObjectDeletionCoordinatorService(
                 objectRepository,
-                replicaRepository
+                replicaRepository,
+                ragObjectDeletionService
         );
+
 
         // Set the deletion lease duration for this unit test.
         ReflectionTestUtils.setField(
@@ -392,16 +400,26 @@ class ObjectDeletionCoordinatorServiceTest {
                 Instant.now().plusSeconds(600)
         );
 
+        when(ragObjectDeletionService.deleteManifestsAfterCleanup(
+                object.getOwnerId(),
+                objectId
+        )).thenReturn(true);
+
         boolean completed = coordinatorService.completeDeletion(
+
                 objectId,
                 leaseToken
         );
 
         assertTrue(completed);
 
+        verify(ragObjectDeletionService)
+                .deleteManifestsAfterCleanup(object.getOwnerId(), objectId);
+
         verify(objectRepository).delete(object);
 
         verify(objectRepository).flush();
+
     }
 
 
@@ -594,5 +612,40 @@ class ObjectDeletionCoordinatorServiceTest {
         storedObject.markActive("a".repeat(64));
 
         return storedObject;
+    }
+
+    @Test
+    void shouldNotDeleteObjectWhenQdrantCleanupIsIncomplete() {
+
+        stubExistingObject();
+
+        UUID leaseToken = UUID.randomUUID();
+
+        object.markDeleting();
+
+        object.claimDeletion(
+                leaseToken,
+                Instant.now().plusSeconds(600)
+        );
+
+        when(ragObjectDeletionService.deleteManifestsAfterCleanup(
+                object.getOwnerId(),
+                objectId
+        )).thenReturn(false);
+
+        boolean completed = coordinatorService.completeDeletion(
+                objectId,
+                leaseToken
+        );
+
+        assertFalse(completed);
+
+        verify(ragObjectDeletionService)
+                .deleteManifestsAfterCleanup(object.getOwnerId(), objectId);
+
+        // Object metadata must remain because manifest cleanup was incomplete.
+        verify(objectRepository, never()).delete(any(StoredObject.class));
+
+        verify(objectRepository, never()).flush();
     }
 }

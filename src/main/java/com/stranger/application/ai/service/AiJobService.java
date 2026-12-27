@@ -448,6 +448,86 @@ if (jobType == AiJobType.DOCUMENT_INDEXING) {
      * @param ownerId authenticated user's ID
      * @return updated AI job
      */
+    /**
+     * Requests cancellation of all document-indexing jobs belonging
+     * to an object that is being deleted.
+     *
+     * QUEUED jobs are cancelled immediately, and their manifests
+     * enter the existing Qdrant cleanup lifecycle.
+     *
+     * RUNNING jobs transition to CANCELLING. Their workers must
+     * acknowledge cancellation before cleanup can safely proceed.
+     *
+     * Existing CANCELLING jobs remain unchanged.
+     *
+     * @return true when no indexing job is still running or cancelling
+     */
+    @Transactional
+    public boolean cancelDocumentIndexingJobsForObject(
+            UUID ownerId,
+            UUID objectId
+    ) {
+
+        if (ownerId == null || objectId == null) {
+            throw new IllegalArgumentException(
+                    "Owner ID and object ID are required."
+            );
+        }
+
+        var jobs =
+                aiJobRepository
+                        .findAllByOwnerIdAndInputObjectIdAndJobTypeForUpdate(
+                                ownerId,
+                                objectId,
+                                AiJobType.DOCUMENT_INDEXING
+                        );
+
+        boolean allJobsStopped = true;
+
+        for (AiJob job : jobs) {
+
+            if (job.getStatus() == AiJobStatus.QUEUED) {
+
+                // Queued jobs can be cancelled immediately.
+                job.cancel();
+
+                markDocumentIndexManifestFailedIfPresent(
+                        job,
+                        "AI_JOB_CANCELLED",
+                        "Document indexing was cancelled because its source object is being deleted."
+                );
+
+                AiJob updatedJob = aiJobRepository.save(job);
+
+                publishProgressEvent(
+                        updatedJob,
+                        AiJobProgressEventType.JOB_CANCELLED
+                );
+
+            } else if (job.getStatus() == AiJobStatus.RUNNING) {
+
+                // A running worker must acknowledge cancellation.
+                job.cancel();
+
+                AiJob updatedJob = aiJobRepository.save(job);
+
+                publishProgressEvent(
+                        updatedJob,
+                        AiJobProgressEventType.JOB_CANCELLATION_REQUESTED
+                );
+
+                allJobsStopped = false;
+
+            } else if (job.getStatus() == AiJobStatus.CANCELLING) {
+
+                // Wait for the existing worker or cancellation recovery.
+                allJobsStopped = false;
+            }
+        }
+
+        return allJobsStopped;
+    }
+
     @Transactional
     public AiJob cancelJob(
             UUID jobId,

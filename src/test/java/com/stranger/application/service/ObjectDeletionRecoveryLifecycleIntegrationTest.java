@@ -1,5 +1,7 @@
 package com.stranger.application.service;
 
+import com.stranger.application.ai.rag.service.RagObjectDeletionService;
+
 import com.stranger.application.cache.ObjectMetadataCacheService;
 import com.stranger.application.config.StorageNodeProperties;
 import com.stranger.application.metrics.StoreAppMetrics;
@@ -24,6 +26,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.client.RestClient;
@@ -84,6 +87,9 @@ class ObjectDeletionRecoveryLifecycleIntegrationTest {
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
+
+    @MockitoBean
+    private RagObjectDeletionService ragObjectDeletionService;
 
 
     // =========================================================
@@ -234,7 +240,24 @@ class ObjectDeletionRecoveryLifecycleIntegrationTest {
          * - DeletionLeaseHeartbeatService
          * - DistributedObjectDeletionService
          */
+        // Configure the same Spring-managed mock injected into the
+        // real ObjectDeletionCoordinatorService.
+        org.mockito.Mockito.when(
+                ragObjectDeletionService.prepareForObjectDeletion(
+                        org.mockito.ArgumentMatchers.any(java.util.UUID.class),
+                        org.mockito.ArgumentMatchers.any(java.util.UUID.class)
+                )
+        ).thenReturn(true);
+
+        org.mockito.Mockito.when(
+                ragObjectDeletionService.deleteManifestsAfterCleanup(
+                        org.mockito.ArgumentMatchers.any(java.util.UUID.class),
+                        org.mockito.ArgumentMatchers.any(java.util.UUID.class)
+                )
+        ).thenReturn(true);
+
         objectService = new ObjectService(
+
                 objectRepository,
                 mock(LocalObjectStorageService.class),
                 mock(DistributedObjectDownloadService.class),
@@ -243,8 +266,10 @@ class ObjectDeletionRecoveryLifecycleIntegrationTest {
                 distributedDeletionService,
                 deletionCoordinatorService,
                 heartbeatService,
-                mock(StoreAppMetrics.class)
+                mock(StoreAppMetrics.class),
+                ragObjectDeletionService
         );
+
 
         // Construct the actual recovery worker.
         recoveryWorker =
@@ -448,10 +473,29 @@ class ObjectDeletionRecoveryLifecycleIntegrationTest {
 
     private void insertDeletingObject(UUID objectId) {
 
+        UUID ownerId = UUID.randomUUID();
+
+        // Create a valid user for the object ownership foreign key.
+        jdbcTemplate.update(
+                """
+                INSERT INTO users (
+                    id,
+                    email,
+                    password_hash
+                )
+                VALUES (?, ?, ?)
+                """,
+                ownerId,
+                "deletion-recovery-" + ownerId + "@example.test",
+                "integration-test-password-hash"
+        );
+
+        // Create the abandoned distributed object with a valid owner.
         jdbcTemplate.update(
                 """
                 INSERT INTO objects (
                     id,
+                    owner_id,
                     original_filename,
                     size_bytes,
                     status,
@@ -460,13 +504,14 @@ class ObjectDeletionRecoveryLifecycleIntegrationTest {
                     storage_mode
                 )
                 VALUES (
-                    ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?,
                     CURRENT_TIMESTAMP,
                     CURRENT_TIMESTAMP,
                     ?
                 )
                 """,
                 objectId,
+                ownerId,
                 "recovery-lifecycle-test.txt",
                 100L,
                 "DELETING",

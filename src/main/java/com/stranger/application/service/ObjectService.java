@@ -1,5 +1,7 @@
 package com.stranger.application.service;
 
+import com.stranger.application.ai.rag.service.RagObjectDeletionService;
+
 // Metadata stored in the Redis object-metadata cache.
 import com.stranger.application.cache.ObjectMetadataCacheEntry;
 import com.stranger.application.cache.ObjectMetadataCacheService;
@@ -179,6 +181,12 @@ public class ObjectService {
      * Records deletion successes, failures and execution duration.
      */
     private final StoreAppMetrics storeAppMetrics;
+
+    /*
+     * Coordinates document-index and Qdrant cleanup
+     * before an object can be physically deleted.
+     */
+    private final RagObjectDeletionService ragObjectDeletionService;
 
 
     // ============================================================
@@ -719,7 +727,21 @@ public class ObjectService {
                     // STEP 3: Remove potentially stale cached metadata.
                     metadataCacheService.evict(objectId);
 
-                    // STEP 4: Remove physical data according to storage mode.
+                    // STEP 4: Ensure RAG indexing and cleanup are finished.
+                    boolean ragCleanupReady =
+                            ragObjectDeletionService.prepareForObjectDeletion(
+                                    object.getOwnerId(),
+                                    objectId
+                            );
+
+                    if (!ragCleanupReady) {
+                        throw new ObjectDeletionPendingException(
+                                objectId,
+                                "Document indexing or Qdrant cleanup is still pending"
+                        );
+                    }
+
+                    // STEP 5: Remove physical data according to storage mode.
                     if (object.getStorageMode() == StorageMode.LOCAL) {
 
                         storageService.delete(objectId);

@@ -1,5 +1,7 @@
 package com.stranger.application.service;
 
+import com.stranger.application.ai.rag.service.RagObjectDeletionService;
+
 import com.stranger.application.cache.ObjectMetadataCacheService;
 import com.stranger.application.domain.StorageMode;
 import com.stranger.application.metrics.StoreAppMetrics;
@@ -315,7 +317,18 @@ class LocalObjectMultiCoordinatorIntegrationTest {
             LocalObjectStorageService storageService
     ) {
 
+        RagObjectDeletionService ragObjectDeletionService =
+                org.mockito.Mockito.mock(RagObjectDeletionService.class);
+
+        org.mockito.Mockito.when(
+                ragObjectDeletionService.prepareForObjectDeletion(
+                        org.mockito.ArgumentMatchers.any(java.util.UUID.class),
+                        org.mockito.ArgumentMatchers.any(java.util.UUID.class)
+                )
+        ).thenReturn(true);
+
         return new ObjectService(
+
                 objectRepository,
                 storageService,
 
@@ -331,7 +344,9 @@ class LocalObjectMultiCoordinatorIntegrationTest {
 
                 mock(DeletionLeaseHeartbeatService.class),
 
-                mock(StoreAppMetrics.class)
+                mock(StoreAppMetrics.class),
+                ragObjectDeletionService
         );
+
     }
 }

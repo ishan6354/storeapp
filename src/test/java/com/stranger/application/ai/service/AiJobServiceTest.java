@@ -709,6 +709,146 @@ class AiJobServiceTest {
 
 
     // ============================================================
+
+    // ============================================================
+    // OBJECT-SCOPED DOCUMENT INDEXING CANCELLATION
+    // ============================================================
+
+    @Test
+    void shouldCancelQueuedIndexingJobsWhenObjectIsDeleted() {
+
+        AiJob job = new AiJob(
+                ownerId,
+                AiJobType.DOCUMENT_INDEXING,
+                objectId,
+                "{}",
+                3
+        );
+
+        DocumentIndexVersion manifest = createRagManifest(job);
+
+        when(aiJobRepository
+                .findAllByOwnerIdAndInputObjectIdAndJobTypeForUpdate(
+                        ownerId,
+                        objectId,
+                        AiJobType.DOCUMENT_INDEXING
+                )).thenReturn(List.of(job));
+
+        when(documentIndexVersionRepository.findByAiJobIdForUpdate(
+                job.getId()
+        )).thenReturn(Optional.of(manifest));
+
+        when(aiJobRepository.save(job)).thenReturn(job);
+
+        boolean allJobsStopped =
+                aiJobService.cancelDocumentIndexingJobsForObject(
+                        ownerId,
+                        objectId
+                );
+
+        assertTrue(allJobsStopped);
+        assertEquals(AiJobStatus.CANCELLED, job.getStatus());
+        assertEquals(DocumentIndexStatus.FAILED, manifest.getStatus());
+
+        verify(aiJobRepository).save(job);
+        verify(documentIndexVersionRepository).save(manifest);
+    }
+
+
+    @Test
+    void shouldRequestCancellationOfRunningIndexingJobsWhenObjectIsDeleted() {
+
+        UUID token = UUID.randomUUID();
+
+        AiJob job = createRunningJobWithLease(
+                AiJobType.DOCUMENT_INDEXING,
+                token
+        );
+
+        when(aiJobRepository
+                .findAllByOwnerIdAndInputObjectIdAndJobTypeForUpdate(
+                        ownerId,
+                        objectId,
+                        AiJobType.DOCUMENT_INDEXING
+                )).thenReturn(List.of(job));
+
+        when(aiJobRepository.save(job)).thenReturn(job);
+
+        boolean allJobsStopped =
+                aiJobService.cancelDocumentIndexingJobsForObject(
+                        ownerId,
+                        objectId
+                );
+
+        assertFalse(allJobsStopped);
+        assertEquals(AiJobStatus.CANCELLING, job.getStatus());
+
+        // Cleanup must wait for worker acknowledgement.
+        verify(documentIndexVersionRepository, never())
+                .findByAiJobIdForUpdate(job.getId());
+
+        verify(documentIndexVersionRepository, never())
+                .save(any(DocumentIndexVersion.class));
+
+        verify(aiJobRepository).save(job);
+    }
+
+
+    @Test
+    void shouldWaitForAlreadyCancellingIndexingJobs() {
+
+        UUID token = UUID.randomUUID();
+
+        AiJob job = createRunningJobWithLease(
+                AiJobType.DOCUMENT_INDEXING,
+                token
+        );
+
+        job.cancel();
+
+        when(aiJobRepository
+                .findAllByOwnerIdAndInputObjectIdAndJobTypeForUpdate(
+                        ownerId,
+                        objectId,
+                        AiJobType.DOCUMENT_INDEXING
+                )).thenReturn(List.of(job));
+
+        boolean allJobsStopped =
+                aiJobService.cancelDocumentIndexingJobsForObject(
+                        ownerId,
+                        objectId
+                );
+
+        assertFalse(allJobsStopped);
+        assertEquals(AiJobStatus.CANCELLING, job.getStatus());
+
+        verify(aiJobRepository, never()).save(job);
+    }
+
+
+    @Test
+    void shouldAllowDeletionWhenObjectHasNoIndexingJobs() {
+
+        when(aiJobRepository
+                .findAllByOwnerIdAndInputObjectIdAndJobTypeForUpdate(
+                        ownerId,
+                        objectId,
+                        AiJobType.DOCUMENT_INDEXING
+                )).thenReturn(List.of());
+
+        boolean allJobsStopped =
+                aiJobService.cancelDocumentIndexingJobsForObject(
+                        ownerId,
+                        objectId
+                );
+
+        assertTrue(allJobsStopped);
+
+        verify(aiJobRepository, never()).save(any(AiJob.class));
+        verify(documentIndexVersionRepository, never())
+                .findByAiJobIdForUpdate(any(UUID.class));
+    }
+
     // 15. REJECT CANCELLATION OF COMPLETED JOB
     // ============================================================
 
