@@ -8,6 +8,7 @@ import com.stranger.application.domain.StorageMode;
 import com.stranger.application.domain.StoredObject;
 import com.stranger.application.exception.ObjectDeletionPendingException;
 import com.stranger.application.exception.ObjectNotFoundException;
+import com.stranger.application.exception.InvalidUploadException;
 import com.stranger.application.exception.ObjectStateConflictException;
 import com.stranger.application.exception.ObjectUnavailableException;
 import com.stranger.application.metrics.StoreAppMetrics;
@@ -24,6 +25,7 @@ import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.core.io.Resource;
+import org.springframework.web.multipart.MultipartFile;
 
 import java.io.IOException;
 import java.util.Optional;
@@ -125,7 +127,8 @@ class ObjectServiceTest {
                 deletionCoordinatorService,
                 deletionHeartbeatService,
                 storeAppMetrics,
-                ragObjectDeletionService
+                ragObjectDeletionService,
+                new UploadSizeValidator(1073741824L)
         );
 
 
@@ -208,6 +211,25 @@ class ObjectServiceTest {
     // ============================================================
     // 1. SUCCESSFUL LOCAL DELETION
     // ============================================================
+
+    @Test
+    void shouldRejectLocalUploadAboveMaximumBeforePersistingOrStoring() {
+
+        MultipartFile file = mock(MultipartFile.class);
+
+        when(file.isEmpty()).thenReturn(false);
+        when(file.getSize()).thenReturn(1_073_741_825L);
+
+        assertThrows(
+                InvalidUploadException.class,
+                () -> objectService.upload(file, ownerId)
+        );
+
+        verifyNoInteractions(
+                objectRepository,
+                storageService
+        );
+    }
 
     @Test
     void shouldSuccessfullyDeleteLocalObject() throws IOException {

@@ -72,6 +72,7 @@ import static org.mockito.Mockito.*;
 // Import actual transactional services and filesystem components.
 @Import({
         UploadSessionService.class,
+        UploadSizeValidator.class,
         UploadRecoveryService.class,
         LocalObjectStorageService.class,
         PartStorageService.class

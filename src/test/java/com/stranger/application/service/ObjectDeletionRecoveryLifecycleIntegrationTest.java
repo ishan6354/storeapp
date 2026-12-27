@@ -267,7 +267,8 @@ class ObjectDeletionRecoveryLifecycleIntegrationTest {
                 deletionCoordinatorService,
                 heartbeatService,
                 mock(StoreAppMetrics.class),
-                ragObjectDeletionService
+                ragObjectDeletionService,
+                new UploadSizeValidator(1073741824L)
         );
 
 

@@ -46,6 +46,8 @@ public class UploadSessionService {
     private final PartStorageService partStorageService;
     private final ApplicationEventPublisher applicationEventPublisher;
 
+    private final UploadSizeValidator uploadSizeValidator;
+
     @Value("${storeapp.upload.chunk-size:10485760}")
     private final long chunkSize;
 
@@ -64,12 +66,8 @@ public class UploadSessionService {
             UUID ownerId
     ) {
 
-        // Validate the uploaded file's total size.
-        if (totalSizeBytes <= 0) {
-            throw new InvalidUploadException(
-                    "File size must be greater than zero."
-            );
-        }
+        // Validate the total size before creating any database records.
+        uploadSizeValidator.validate(totalSizeBytes);
 
         if (chunkSize <= 0
                 || sessionTtlHours <= 0

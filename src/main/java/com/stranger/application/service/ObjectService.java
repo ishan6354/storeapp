@@ -188,6 +188,8 @@ public class ObjectService {
      */
     private final RagObjectDeletionService ragObjectDeletionService;
 
+    private final UploadSizeValidator uploadSizeValidator;
+
 
     // ============================================================
     // 1. UPLOAD LOCAL OBJECT
@@ -239,6 +241,9 @@ public class ObjectService {
 
 
         // STEP 2: Remove any directory information from the filename.
+        // Enforce the configured maximum before creating object metadata.
+        uploadSizeValidator.validate(file.getSize());
+
         String filename = sanitizeFilename(
                 file.getOriginalFilename()
         );

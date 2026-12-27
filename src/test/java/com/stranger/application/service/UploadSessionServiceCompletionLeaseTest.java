@@ -111,6 +111,7 @@ class UploadSessionServiceCompletionLeaseTest {
                 partRepository,
                 partStorageService,
                 applicationEventPublisher,
+                new UploadSizeValidator(1073741824L),
                 1024L,
                 24L,
                 30L

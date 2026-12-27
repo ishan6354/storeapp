@@ -48,6 +48,7 @@ class UploadSessionServiceInitializationTest {
                 partRepository,
                 partStorageService,
                 applicationEventPublisher,
+                new UploadSizeValidator(1073741824L),
                 1024L,
                 24L,
                 30L
@@ -98,6 +99,50 @@ class UploadSessionServiceInitializationTest {
 
         // Verify that the initialization event was published.
         verify(applicationEventPublisher).publishEvent(any(Object.class));
+    }
+
+    @Test
+    void shouldAcceptUploadExactlyAtConfiguredMaximum() {
+
+        UUID ownerId = UUID.randomUUID();
+
+        when(objectRepository.saveAndFlush(any(StoredObject.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+
+        when(sessionRepository.saveAndFlush(any(UploadSession.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+
+        UploadSession session = uploadSessionService.initializeUpload(
+                "large-file.bin",
+                "application/octet-stream",
+                1_073_741_824L,
+                ownerId
+        );
+
+        assertEquals(1_048_576, session.getTotalParts());
+
+        verify(objectRepository).saveAndFlush(any(StoredObject.class));
+        verify(sessionRepository).saveAndFlush(any(UploadSession.class));
+    }
+
+    @Test
+    void shouldRejectUploadAboveConfiguredMaximumBeforePersisting() {
+
+        assertThrows(
+                com.stranger.application.exception.InvalidUploadException.class,
+                () -> uploadSessionService.initializeUpload(
+                        "oversized-file.bin",
+                        "application/octet-stream",
+                        1_073_741_825L,
+                        UUID.randomUUID()
+                )
+        );
+
+        verifyNoInteractions(
+                objectRepository,
+                sessionRepository,
+                applicationEventPublisher
+        );
     }
 
     @Test

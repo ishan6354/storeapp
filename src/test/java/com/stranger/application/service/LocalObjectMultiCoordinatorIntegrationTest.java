@@ -345,7 +345,8 @@ class LocalObjectMultiCoordinatorIntegrationTest {
                 mock(DeletionLeaseHeartbeatService.class),
 
                 mock(StoreAppMetrics.class),
-                ragObjectDeletionService
+                ragObjectDeletionService,
+                new UploadSizeValidator(1073741824L)
         );
 
     }
