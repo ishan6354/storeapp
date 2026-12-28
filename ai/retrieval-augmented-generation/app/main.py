@@ -157,6 +157,7 @@ async def lifespan(app: FastAPI):
             embedding_service=embedding_service,
             vector_store=vector_store,
             response_cache=response_cache,
+            image_score_threshold=settings.image_retrieval_min_score,
         )
 
         # Reuse the existing OpenAI client for answer generation.

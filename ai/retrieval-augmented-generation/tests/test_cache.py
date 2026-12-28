@@ -80,6 +80,26 @@ class ResponseCacheTests(unittest.TestCase):
 
         self.assertNotEqual(first_key, second_key)
 
+
+    def test_cache_keys_are_scoped_by_image_score_threshold(self):
+
+        first_key = self.cache._make_key(
+            "cats",
+            owner_id=self.owner_id,
+            published_versions=self.published_versions,
+            source_type="image",
+            image_score_threshold=0.45,
+        )
+
+        second_key = self.cache._make_key(
+            "cats",
+            owner_id=self.owner_id,
+            published_versions=self.published_versions,
+            source_type="image",
+            image_score_threshold=0.75,
+        )
+
+        self.assertNotEqual(first_key, second_key)
     def test_published_version_order_does_not_change_key(self):
         first_key = self.cache._make_key(
             "hello world",

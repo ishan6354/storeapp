@@ -416,6 +416,7 @@ class VectorStore:
             limit: int = 5,
             object_ids: list[str] | None = None,
             source_type: str | None = None,
+            image_score_threshold: float | None = None,
     ) -> list[dict[str, Any]]:
         """
         Retrieve chunks belonging to explicitly published versions.
@@ -436,6 +437,18 @@ class VectorStore:
 
         if not 1 <= limit <= 100:
             raise ValueError("Search limit must be between 1 and 100.")
+
+        if image_score_threshold is not None:
+
+            if (
+                    isinstance(image_score_threshold, bool)
+                    or not isinstance(image_score_threshold, (int, float))
+                    or not math.isfinite(image_score_threshold)
+                    or not 0.0 <= image_score_threshold <= 1.0
+            ):
+                raise ValueError(
+                    "Image score threshold must be between 0 and 1."
+                )
 
         # Never search without explicit published version/attempt pairs.
         if not published_versions:
@@ -562,14 +575,28 @@ class VectorStore:
                     should=published_pair_filters,
                 )
 
-                response = self.client.query_points(
-                    collection_name=self.collection_name,
-                    query=query_vector,
-                    query_filter=query_filter,
-                    limit=limit,
-                    with_payload=True,
-                    with_vectors=False,
+                query_arguments = {
+                    "collection_name": self.collection_name,
+                    "query": query_vector,
+                    "query_filter": query_filter,
+                    "limit": limit,
+                    "with_payload": True,
+                    "with_vectors": False,
+                }
+
+            # Apply the minimum similarity only to image searches.
+            # Document retrieval remains unchanged.
+                if (
+                    source_type == "image"
+                    and image_score_threshold is not None
+            ):
+                    query_arguments["score_threshold"] = (
+                    image_score_threshold
                 )
+
+                response = self.client.query_points(
+                **query_arguments
+            )
 
                 for point in response.points:
 

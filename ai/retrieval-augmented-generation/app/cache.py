@@ -149,6 +149,7 @@ class ResponseCache:
             top_doc_ids: Sequence[str] | None = None,
             top_k: int = 5,
             source_type: str | None = None,
+            image_score_threshold: float | None = None,
     ) -> str:
 
         if not owner_id:
@@ -168,6 +169,7 @@ class ResponseCache:
             ),
             "top_k": top_k,
             "source_type": source_type,
+            "image_score_threshold": image_score_threshold,
         }
 
         serialized_identity = json.dumps(
@@ -191,6 +193,7 @@ class ResponseCache:
             top_doc_ids: Sequence[str] | None = None,
             top_k: int = 5,
             source_type: str | None = None,
+            image_score_threshold: float | None = None,
     ) -> dict[str, Any] | None:
 
         key = self._make_key(
@@ -200,6 +203,7 @@ class ResponseCache:
             top_doc_ids=top_doc_ids,
             top_k=top_k,
             source_type=source_type,
+            image_score_threshold=image_score_threshold,
         )
 
         try:
@@ -262,6 +266,7 @@ class ResponseCache:
             sources: Sequence[Any] | None = None,
             top_k: int = 5,
             source_type: str | None = None,
+            image_score_threshold: float | None = None,
     ) -> bool:
 
         key = self._make_key(
@@ -271,6 +276,7 @@ class ResponseCache:
             top_doc_ids=top_doc_ids,
             top_k=top_k,
             source_type=source_type,
+            image_score_threshold=image_score_threshold,
         )
 
         # The Redis key already contains the complete retrieval identity.

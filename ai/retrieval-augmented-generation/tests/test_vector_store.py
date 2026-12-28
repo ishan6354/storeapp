@@ -72,6 +72,7 @@ class VectorStoreTests(unittest.TestCase):
             chunks,
             index_version_id=None,
             attempt_number=1,
+            source_type="document",
     ):
         """
         Insert document chunks belonging to one indexing version.
@@ -98,6 +99,7 @@ class VectorStoreTests(unittest.TestCase):
             document_checksum=checksum,
             filename="report.pdf",
             chunks_with_embeddings=records,
+            source_type=source_type,
             attempt_number=attempt_number,
         )
 
@@ -403,6 +405,118 @@ class VectorStoreTests(unittest.TestCase):
 
     # ============================================================
 
+
+    def test_image_search_filters_low_similarity_results(self):
+
+        cat_version_id = str(uuid4())
+        dog_version_id = str(uuid4())
+        document_version_id = str(uuid4())
+
+        # Insert a strong image match.
+        self.index_document(
+            self.owner_id,
+            self.object_id,
+            self.checksum,
+            [
+                (
+                    self.create_chunk(0, "Cat image description."),
+                    [1.0, 0.0, 0.0],
+                )
+            ],
+            index_version_id=cat_version_id,
+            source_type="image",
+        )
+
+        # Insert a weaker image match.
+        self.index_document(
+            self.owner_id,
+            self.object_id,
+            self.checksum,
+            [
+                (
+                    self.create_chunk(0, "Dog image description."),
+                    [0.6, 0.8, 0.0],
+                )
+            ],
+            index_version_id=dog_version_id,
+            source_type="image",
+        )
+
+        image_results = self.store.search(
+            query_vector=[1.0, 0.0, 0.0],
+            owner_id=self.owner_id,
+            published_versions=[
+                {
+                    "index_version_id": cat_version_id,
+                    "attempt_number": 1,
+                },
+                {
+                    "index_version_id": dog_version_id,
+                    "attempt_number": 1,
+                },
+            ],
+            limit=10,
+            source_type="image",
+            image_score_threshold=0.75,
+        )
+
+        # Only the strong image match should remain.
+        self.assertEqual(len(image_results), 1)
+        self.assertEqual(
+            image_results[0]["text"],
+            "Cat image description.",
+        )
+
+        # Searching only the weaker image should return nothing.
+        weak_results = self.store.search(
+            query_vector=[1.0, 0.0, 0.0],
+            owner_id=self.owner_id,
+            published_versions=[
+                {
+                    "index_version_id": dog_version_id,
+                    "attempt_number": 1,
+                }
+            ],
+            source_type="image",
+            image_score_threshold=0.75,
+        )
+
+        self.assertEqual(weak_results, [])
+
+        # Insert a document with the same weaker vector.
+        self.index_document(
+            self.owner_id,
+            self.object_id,
+            self.checksum,
+            [
+                (
+                    self.create_chunk(0, "Document retrieval test."),
+                    [0.6, 0.8, 0.0],
+                )
+            ],
+            index_version_id=document_version_id,
+            source_type="document",
+        )
+
+        document_results = self.store.search(
+            query_vector=[1.0, 0.0, 0.0],
+            owner_id=self.owner_id,
+            published_versions=[
+                {
+                    "index_version_id": document_version_id,
+                    "attempt_number": 1,
+                }
+            ],
+            source_type="document",
+            image_score_threshold=0.75,
+        )
+
+        # The image threshold must not affect document retrieval.
+        self.assertEqual(len(document_results), 1)
+        self.assertEqual(
+            document_results[0]["text"],
+            "Document retrieval test.",
+        )
     def test_search_matches_exact_published_version_attempt_pairs(self):
 
         indexed_attempts = [

@@ -295,7 +295,94 @@ class RetrievalServiceTests(unittest.TestCase):
             ],
                 top_k=101,
             )
+    def test_image_search_passes_threshold_to_qdrant_and_cache(self):
 
+        service = RetrievalService(
+            embedding_service=self.embedding_service,
+            vector_store=self.vector_store,
+            response_cache=self.response_cache,
+            image_score_threshold=0.75,
+        )
+
+        image_result = dict(self.results[0])
+        image_result["source_type"] = "image"
+        self.vector_store.search.return_value = [image_result]
+
+        results, cache_hit = service.retrieve(
+            query="cats",
+            owner_id=self.owner_id,
+            published_versions=[
+                {
+                    "index_version_id": self.version_id,
+                    "attempt_number": 1,
+                }
+            ],
+            source_type="image",
+        )
+
+        self.assertEqual(results, [image_result])
+        self.assertFalse(cache_hit)
+
+        self.assertEqual(
+            self.vector_store.search.call_args.kwargs[
+                "image_score_threshold"
+            ],
+            0.75,
+        )
+
+        self.assertEqual(
+            self.response_cache.get_with_meta.call_args.kwargs[
+                "image_score_threshold"
+            ],
+            0.75,
+        )
+
+        self.assertEqual(
+            self.response_cache.set.call_args.kwargs[
+                "image_score_threshold"
+            ],
+            0.75,
+        )
+
+
+    def test_document_search_does_not_use_image_threshold(self):
+
+        service = RetrievalService(
+            embedding_service=self.embedding_service,
+            vector_store=self.vector_store,
+            response_cache=self.response_cache,
+            image_score_threshold=0.75,
+        )
+
+        service.retrieve(
+            query="document search",
+            owner_id=self.owner_id,
+            published_versions=[
+                {
+                    "index_version_id": self.version_id,
+                    "attempt_number": 1,
+                }
+            ],
+            source_type="document",
+        )
+
+        self.assertIsNone(
+            self.vector_store.search.call_args.kwargs[
+                "image_score_threshold"
+            ]
+        )
+
+        self.assertIsNone(
+            self.response_cache.get_with_meta.call_args.kwargs[
+                "image_score_threshold"
+            ]
+        )
+
+        self.assertIsNone(
+            self.response_cache.set.call_args.kwargs[
+                "image_score_threshold"
+            ]
+        )
 
 if __name__ == "__main__":
     unittest.main()

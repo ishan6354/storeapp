@@ -28,14 +28,16 @@ class RetrievalService:
     """
 
     def __init__(
-        self,
-        embedding_service: EmbeddingService,
-        vector_store: VectorStore,
-        response_cache: ResponseCache,
+            self,
+            embedding_service: EmbeddingService,
+            vector_store: VectorStore,
+            response_cache: ResponseCache,
+            image_score_threshold: float | None = None,
     ):
         self.embedding_service = embedding_service
         self.vector_store = vector_store
         self.response_cache = response_cache
+        self.image_score_threshold = image_score_threshold
 
     @staticmethod
     def _normalize_ids(values: Sequence[str]) -> list[str]:
@@ -209,6 +211,14 @@ class RetrievalService:
 
         normalized_query = query.strip()
 
+        # Apply minimum similarity only to image searches.
+        # Document and mixed-source searches remain unaffected.
+        image_score_threshold = (
+            self.image_score_threshold
+            if source_type == "image"
+            else None
+        )
+
         # --------------------------------------------------------
         # 1. CHECK REDIS CACHE
         # --------------------------------------------------------
@@ -220,6 +230,7 @@ class RetrievalService:
             top_doc_ids=objects,
             top_k=top_k,
             source_type=source_type,
+            image_score_threshold=image_score_threshold,
         )
 
         if cached_entry is not None:
@@ -266,6 +277,7 @@ class RetrievalService:
             limit=top_k,
             object_ids=objects,
             source_type=source_type,
+            image_score_threshold=image_score_threshold,
         )
 
         # --------------------------------------------------------
@@ -288,6 +300,7 @@ class RetrievalService:
                 top_doc_ids=objects,
                 top_k=top_k,
                 source_type=source_type,
+                image_score_threshold=image_score_threshold,
             )
 
         except (TypeError, ValueError):

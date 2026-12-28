@@ -2,6 +2,7 @@ from functools import lru_cache
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from pydantic import Field
 
 class Settings(BaseSettings):
     """
@@ -64,6 +65,15 @@ class Settings(BaseSettings):
     # ============================================================
 
     retriever_top_k: int = 5
+
+    # Minimum cosine similarity for image-description search.
+    # Higher scores represent more similar results.
+    # This is an initial value that we will calibrate with real data.
+    image_retrieval_min_score: float = Field(
+        default=0.45,
+        ge=0.0,
+        le=1.0,
+    )
 
     # ============================================================
     # REDIS
