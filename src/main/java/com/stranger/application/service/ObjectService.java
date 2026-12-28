@@ -248,11 +248,50 @@ public class ObjectService {
 
         // STEP 2: Remove any directory information from the filename.
         // Enforce the configured maximum before creating object metadata.
-        uploadSizeValidator.validate(file.getSize());
-
         String filename = sanitizeFilename(
                 file.getOriginalFilename()
         );
+
+        // Apply the general file-size limit first.
+        uploadSizeValidator.validate(file.getSize());
+
+        /*
+         * Detect the actual file format using its signature.
+         *
+         * The client-provided filename and MIME type are not
+         * authoritative.
+         */
+        String detectedContentType;
+
+        try (InputStream signatureInput = file.getInputStream()) {
+
+            detectedContentType =
+                    FileSignatureDetector.detectContentType(signatureInput);
+        }
+
+        /*
+         * Validate using the actual signature.
+         *
+         * When the format is unknown, the filename and declared
+         * MIME type provide a conservative image-size fallback.
+         */
+        uploadSizeValidator.validateDetectedContent(
+                file.getSize(),
+                filename,
+                file.getContentType(),
+                detectedContentType
+        );
+
+        /*
+         * Resolve the MIME type before creating database metadata.
+         */
+        String resolvedContentType =
+                FileSignatureDetector.resolveContentType(
+                        detectedContentType,
+                        file.getContentType()
+                );
+
+
 
 
         /*
@@ -264,7 +303,7 @@ public class ObjectService {
         StoredObject savedObject = objectRepository.save(
                 new StoredObject(
                         filename,
-                        file.getContentType(),
+                        resolvedContentType,
                         file.getSize(),
                         ownerId
                 )

@@ -323,7 +323,7 @@ class AiJobRepositoryClaimIntegrationTest {
                 ownerId,
                 AiJobType.IMAGE_ANALYSIS,
                 Instant.now().minusSeconds(10),
-                Instant.now(),
+                Instant.now().minusSeconds(10),
                 0,
                 3
         );

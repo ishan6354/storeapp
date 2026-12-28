@@ -1,5 +1,6 @@
 package com.stranger.application.ai.service;
 
+import com.stranger.application.service.FileSignatureDetector;
 import com.stranger.application.ai.domain.AiJob;
 import com.stranger.application.ai.domain.AiJobStatus;
 import com.stranger.application.ai.domain.AiJobType;
@@ -233,9 +234,7 @@ public class AiJobService {
         // Only images enter the internal VLM pipeline.
         String contentType = activatedObject.getContentType();
 
-        if (contentType != null
-                && contentType.toLowerCase(Locale.ROOT)
-                .startsWith("image/")) {
+        if (FileSignatureDetector.isVlmSupportedImage(contentType)) {
 
             createInternalImageAnalysisJob(ownerId, objectId);
         }
@@ -281,9 +280,7 @@ public class AiJobService {
         String contentType = object.getContentType();
 
         // Do not send documents or other files to the VLM.
-        if (contentType == null
-                || !contentType.toLowerCase(Locale.ROOT)
-                .startsWith("image/")) {
+        if (!FileSignatureDetector.isVlmSupportedImage(contentType)) {
             return;
         }
 
@@ -392,9 +389,7 @@ public class AiJobService {
 
                 String contentType = inputObject.getContentType();
 
-                if (contentType == null
-                        || !contentType.toLowerCase(Locale.ROOT)
-                        .startsWith("image/")) {
+                if (!FileSignatureDetector.isVlmSupportedImage(contentType)) {
 
                     throw new InvalidRequestException(
                             jobType + " requires an image file."
@@ -587,9 +582,7 @@ public class AiJobService {
 
         String contentType = image.getContentType();
 
-        if (contentType == null
-                || !contentType.toLowerCase(Locale.ROOT)
-                .startsWith("image/")) {
+        if (!FileSignatureDetector.isVlmSupportedImage(contentType)) {
 
             throw new InvalidRequestException(
                     "Image indexing requires an image object."
@@ -668,9 +661,7 @@ public class AiJobService {
 
         String contentType = sourceObject.getContentType();
 
-        if (contentType == null
-                || !contentType.toLowerCase(Locale.ROOT)
-                .startsWith("image/")) {
+        if (!FileSignatureDetector.isVlmSupportedImage(contentType)) {
 
             throw new InvalidRequestException(
                     "Image indexing requires an image object."
@@ -1271,9 +1262,7 @@ public class AiJobService {
 
         String contentType = inputObject.getContentType();
 
-        if (contentType == null
-                || !contentType.toLowerCase(Locale.ROOT)
-                .startsWith("image/")) {
+        if (!FileSignatureDetector.isVlmSupportedImage(contentType)) {
 
             throw new InvalidRequestException(
                     "Image indexing requires an image file."

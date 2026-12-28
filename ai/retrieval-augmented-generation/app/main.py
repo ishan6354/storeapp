@@ -55,6 +55,8 @@ from services.indexing_lifecycle import (
     IndexingVersionTerminal,
 )
 from services.vector_store import VectorStore, VectorStoreError
+from services.ai_usage_accounting import AiUsageAccountingService
+from services.ai_usage_recovery_worker import AiUsageRecoveryWorker
 from utils.chunking import DocumentChunker
 
 
@@ -89,6 +91,8 @@ async def lifespan(app: FastAPI):
     response_cache = None
     ingestion_service = None
     indexing_lifecycle = None
+    ai_usage_accounting = None
+    ai_usage_recovery_worker = None
 
     app.state.ready = False
 
@@ -183,6 +187,24 @@ async def lifespan(app: FastAPI):
         )
 
         # --------------------------------------------------------
+        # AI USAGE RESERVATION RECOVERY
+        # --------------------------------------------------------
+
+        ai_usage_accounting = AiUsageAccountingService(
+            redis_url=settings.redis_url,
+        )
+
+        ai_usage_accounting.ping()
+
+        ai_usage_recovery_worker = AiUsageRecoveryWorker(
+            accounting_service=ai_usage_accounting,
+            interval_seconds=30.0,
+            batch_size=100,
+        )
+
+        ai_usage_recovery_worker.start()
+
+        # --------------------------------------------------------
         # APPLICATION STATE
         # --------------------------------------------------------
 
@@ -194,6 +216,8 @@ async def lifespan(app: FastAPI):
         app.state.answer_generation_service = answer_generation_service
         app.state.ingestion_service = ingestion_service
         app.state.indexing_lifecycle = indexing_lifecycle
+        app.state.ai_usage_accounting = ai_usage_accounting
+        app.state.ai_usage_recovery_worker = ai_usage_recovery_worker
 
         app.state.ready = True
 
@@ -206,6 +230,12 @@ async def lifespan(app: FastAPI):
     finally:
 
         app.state.ready = False
+
+        if ai_usage_recovery_worker is not None:
+            await ai_usage_recovery_worker.stop()
+
+        if ai_usage_accounting is not None:
+            ai_usage_accounting.close()
 
         if response_cache is not None:
             response_cache.close()

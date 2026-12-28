@@ -142,11 +142,29 @@ public class StoredObject {
     // Mark the object as permanently stored across independent storage nodes.
     public void markDistributedActive(String checksum) {
 
-        // Reuse the existing method that sets the checksum and ACTIVE status.
         markActive(checksum);
 
-        // Record that the object's contents are stored on distributed nodes.
         this.storageMode = StorageMode.DISTRIBUTED;
+    }
+
+    /**
+     * Activates a distributed object using its resolved content type.
+     *
+     * The resolved type comes from the uploaded file signature,
+     * rather than relying on the client's MIME declaration.
+     */
+    public void markDistributedActive(
+            String checksum,
+            String resolvedContentType
+    ) {
+
+        if (resolvedContentType != null
+                && !resolvedContentType.isBlank()) {
+
+            this.contentType = resolvedContentType;
+        }
+
+        markDistributedActive(checksum);
     }
 
     // Claim an object for distributed deletion.

@@ -70,7 +70,10 @@ public class UploadSessionService {
             UUID ownerId
     ) {
 
-        // Validate the total size before creating any database records.
+        // Sanitize the filename before applying upload-specific limits.
+        String filename = sanitizeFilename(originalFilename);
+
+        // Validate the general limit; actual image validation occurs during completion.
         uploadSizeValidator.validate(totalSizeBytes);
 
         if (chunkSize <= 0
@@ -82,8 +85,7 @@ public class UploadSessionService {
             );
         }
 
-        // Sanitize the original filename.
-        String filename = sanitizeFilename(originalFilename);
+
 
         // Calculate the number of required chunks.
         long totalPartsLong = 1 + ((totalSizeBytes - 1) / chunkSize);
@@ -277,12 +279,141 @@ public class UploadSessionService {
     }
 
 
+    /**
+     * Permanently rejects an oversized image during distributed upload
+     * completion.
+     *
+     * The caller must first verify the actual image signature.
+     *
+     * Returns true when the image exceeds the configured limit and
+     * the upload is transitioned to FAILED / ABORTED.
+     *
+     * Returns false when the image is within the configured limit.
+     *
+     * The session and object are locked in the same order used by
+     * normal distributed completion: session first, object second.
+     */
+    @Transactional
+    public boolean rejectOversizedImageDuringCompletion(
+            UUID uploadId,
+            UUID completionToken
+    ) {
+
+        return rejectOversizedImageDuringCompletion(
+                uploadId,
+                completionToken,
+                "image/verified"
+        );
+    }
+
+    @Transactional
+    public boolean rejectOversizedImageDuringCompletion(
+            UUID uploadId,
+            UUID completionToken,
+            String detectedContentType
+    ) {
+
+        // Acquire the upload-session lock.
+        UploadSession session = sessionRepository
+                .findForCompletion(uploadId)
+                .orElseThrow(
+                        () -> new UploadSessionNotFoundException(uploadId)
+                );
+
+        // Verify that this coordinator still owns completion.
+        requireActiveCompletionLease(session, completionToken);
+
+        // Lock the associated object.
+        StoredObject object = objectRepository
+                .findForUploadCompletion(session.getObjectId())
+                .orElseThrow(
+                        () -> new ObjectNotFoundException(session.getObjectId())
+                );
+
+        if (object.getStatus() != ObjectStatus.UPLOADING) {
+            throw new ObjectStateConflictException(
+                    "Object is not in UPLOADING state."
+            );
+        }
+
+        try {
+
+            // The caller has verified that the actual bytes represent
+            // an image, regardless of the declared filename or MIME type.
+            uploadSizeValidator.validateDetectedContent(
+                    object.getSizeBytes(),
+                    object.getOriginalFilename(),
+                    object.getContentType(),
+                    detectedContentType
+            );
+
+            return false;
+
+        } catch (InvalidUploadException exception) {
+
+            // Permanently reject the oversized image.
+            object.markFailed();
+
+            // Mark the session terminal and clear its completion lease.
+            session.markAborted();
+
+            objectRepository.saveAndFlush(object);
+            sessionRepository.saveAndFlush(session);
+
+            return true;
+        }
+    }
+
+
     // Finalize a distributed upload only when the caller still owns its lease.
     @Transactional
     public StoredObject finishDistributedCompletion(
             UUID uploadId,
             UUID completionToken,
             String checksum
+    ) {
+
+        return finishDistributedCompletionInternal(
+                uploadId,
+                completionToken,
+                checksum,
+                null,
+                false
+        );
+    }
+
+    /**
+     * Finalizes a distributed upload using the detected file signature.
+     */
+    @Transactional
+    public StoredObject finishDistributedCompletion(
+            UUID uploadId,
+            UUID completionToken,
+            String checksum,
+            String detectedContentType
+    ) {
+
+        return finishDistributedCompletionInternal(
+                uploadId,
+                completionToken,
+                checksum,
+                detectedContentType,
+                true
+        );
+    }
+
+    /**
+     * Shared finalization logic.
+     *
+     * Both public entry points retain the same locking, lease checks,
+     * transaction and event-publication behaviour.
+     */
+    private StoredObject finishDistributedCompletionInternal(
+            UUID uploadId,
+            UUID completionToken,
+            String checksum,
+            String detectedContentType,
+            boolean signatureInspected
     ) {
 
         UploadSession session = sessionRepository
@@ -305,7 +436,17 @@ public class UploadSessionService {
             );
         }
 
-        object.markDistributedActive(checksum);
+        String resolvedContentType = signatureInspected
+                ? FileSignatureDetector.resolveContentType(
+                        detectedContentType,
+                        object.getContentType()
+                )
+                : object.getContentType();
+
+        object.markDistributedActive(
+                checksum,
+                resolvedContentType
+        );
         session.markCompleted(completionToken);
 
         objectRepository.saveAndFlush(object);

@@ -2050,6 +2050,96 @@ class AiJobServiceTest {
     }
 
     // ============================================================
+    @Test
+    void shouldNotQueueAnalysisForSvgObject() {
+
+        StoredObject image = new StoredObject(
+                "vector.svg",
+                "image/svg+xml",
+                2048,
+                ownerId,
+                com.stranger.application.domain.StorageMode.DISTRIBUTED
+        );
+
+        image.markDistributedActive("c".repeat(64));
+
+        when(objectRepository.findForAiJobCreation(objectId, ownerId))
+                .thenReturn(Optional.of(image));
+
+        aiJobService.queueImageAnalysisForActiveObject(
+                ownerId,
+                objectId
+        );
+
+        verify(aiJobRepository, never()).save(any(AiJob.class));
+    }
+
+
+    @Test
+    void shouldNotQueueAnalysisForHeicObject() {
+
+        StoredObject image = new StoredObject(
+                "photo.heic",
+                "image/heic",
+                2048,
+                ownerId,
+                com.stranger.application.domain.StorageMode.DISTRIBUTED
+        );
+
+        image.markDistributedActive("d".repeat(64));
+
+        when(objectRepository.findForAiJobCreation(objectId, ownerId))
+                .thenReturn(Optional.of(image));
+
+        aiJobService.queueImageAnalysisForActiveObject(
+                ownerId,
+                objectId
+        );
+
+        verify(aiJobRepository, never()).save(any(AiJob.class));
+    }
+
+
+    @Test
+    void shouldQueueAnalysisForAvifObject() {
+
+        StoredObject image = new StoredObject(
+                "photo.avif",
+                "image/avif",
+                2048,
+                ownerId,
+                com.stranger.application.domain.StorageMode.DISTRIBUTED
+        );
+
+        image.markDistributedActive("e".repeat(64));
+
+        when(objectRepository.findForAiJobCreation(objectId, ownerId))
+                .thenReturn(Optional.of(image));
+
+        when(aiJobRepository.save(any(AiJob.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+
+        aiJobService.queueImageAnalysisForActiveObject(
+                ownerId,
+                objectId
+        );
+
+        ArgumentCaptor<AiJob> jobCaptor =
+                ArgumentCaptor.forClass(AiJob.class);
+
+        verify(aiJobRepository).save(jobCaptor.capture());
+
+        assertEquals(
+                AiJobType.IMAGE_ANALYSIS,
+                jobCaptor.getValue().getJobType()
+        );
+
+        assertEquals(
+                objectId,
+                jobCaptor.getValue().getInputObjectId()
+        );
+    }
+
     // TEST HELPERS
     // ============================================================
 

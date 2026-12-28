@@ -9,11 +9,9 @@ import com.stranger.application.domain.UploadPart;
 import com.stranger.application.domain.UploadSession;
 
 // Application-specific exceptions.
-import com.stranger.application.exception.ObjectNotFoundException;
-import com.stranger.application.exception.ObjectStateConflictException;
+import com.stranger.application.exception.*;
 
 // Records upload completion metrics.
-import com.stranger.application.exception.UploadCompletionLeaseLostException;
 import com.stranger.application.metrics.StoreAppMetrics;
 
 // Database repositories.
@@ -35,6 +33,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 
 import java.security.DigestInputStream;
@@ -322,6 +321,49 @@ public class UploadCompletionService {
                     parts
             );
 
+            // ====================================================
+// STEP 4.1: VERIFY ACTUAL FILE CONTENT
+// ====================================================
+
+            /*
+             * Inspect the first uploaded chunk to identify the actual file format.
+             *
+             * The filename and MIME type are supplied by the client and cannot
+             * be trusted as proof of the uploaded file's actual content.
+             *
+             * Only a small header is read. The complete object is not reconstructed
+             * or loaded into memory for this check.
+             */
+            String detectedContentType;
+
+            try (InputStream signatureInput =
+                         partStorageService.loadPart(
+                                 uploadId,
+                                 parts.get(0).getPartNumber()
+                         ).getInputStream()) {
+
+                detectedContentType =
+                        FileSignatureDetector.detectContentType(signatureInput);
+            }
+
+
+            /*
+             * Enforce the image-specific limit using the actual file signature.
+             *
+             * This catches an oversized JPEG even when the client declares
+             * its filename as report.pdf and its MIME type as application/pdf.
+             */
+            if (sessionService.rejectOversizedImageDuringCompletion(
+                    uploadId,
+                    completionToken,
+                    detectedContentType
+            )) {
+
+                throw new OversizedImageUploadException(
+                        "Image exceeds the maximum allowed upload size of 10 MiB."
+                );
+            }
+
 
             // ====================================================
             // STEP 5: CALCULATE COMPLETE OBJECT CHECKSUM
@@ -391,7 +433,8 @@ public class UploadCompletionService {
                     sessionService.finishDistributedCompletion(
                             uploadId,
                             completionToken,
-                            checksum
+                            checksum,
+                            detectedContentType
                     );
 
 
@@ -442,11 +485,29 @@ public class UploadCompletionService {
 
         } catch (UploadCompletionLeaseLostException exception) {
 
+
+
             /*
              * The completion worker has lost ownership.
              *
              * Do not attempt to reset the upload because another coordinator
              * may already own a newer completion attempt.
+             */
+            storeAppMetrics.recordUploadCompletionFailure();
+
+            throw exception;
+
+        } catch ( OversizedImageUploadException exception) {
+
+            /*
+             * Invalid uploads must not be automatically reset for retry.
+             *
+             * Oversized image rejection has already transitioned:
+             *
+             * StoredObject -> FAILED
+             * UploadSession -> ABORTED
+             *
+             * UploadCleanupWorker will handle temporary-part cleanup.
              */
             storeAppMetrics.recordUploadCompletionFailure();
 

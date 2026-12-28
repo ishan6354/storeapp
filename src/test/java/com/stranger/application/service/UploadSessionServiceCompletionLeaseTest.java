@@ -281,6 +281,51 @@ class UploadSessionServiceCompletionLeaseTest {
     }
 
 
+    @Test
+    void shouldPersistDetectedPdfMimeTypeDuringDistributedCompletion() {
+
+        CompletionStartResult completion =
+                uploadSessionService.beginOrGetCompletion(
+                        uploadId,
+                        ownerId
+                );
+
+        UUID completionToken = completion.completionToken()
+                .orElseThrow();
+
+        when(objectRepository.findForUploadCompletion(object.getId()))
+                .thenReturn(Optional.of(object));
+
+        StoredObject completedObject =
+                uploadSessionService.finishDistributedCompletion(
+                        uploadId,
+                        completionToken,
+                        "f".repeat(64),
+                        "application/pdf"
+                );
+
+        assertEquals(ObjectStatus.ACTIVE, completedObject.getStatus());
+
+        assertEquals(
+                "application/pdf",
+                completedObject.getContentType()
+        );
+
+        assertEquals(
+                StorageMode.DISTRIBUTED,
+                completedObject.getStorageMode()
+        );
+
+        assertEquals(UploadStatus.COMPLETED, session.getStatus());
+
+        verify(objectRepository).saveAndFlush(object);
+
+        verify(aiJobService).queueImageAnalysisForActiveObject(
+                ownerId,
+                object.getId()
+        );
+    }
+
     /**
      * Verifies that every rejected operation leaves B's ownership intact.
      */

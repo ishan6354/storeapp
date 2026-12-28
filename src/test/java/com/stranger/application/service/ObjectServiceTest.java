@@ -22,12 +22,14 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 
+import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.core.io.Resource;
 import org.springframework.web.multipart.MultipartFile;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.util.Optional;
 import java.util.UUID;
@@ -1129,4 +1131,183 @@ class ObjectServiceTest {
         verify(storeAppMetrics).recordDeletionFailure();
         verify(storeAppMetrics, never()).recordDeletionSuccess();
     }
+
+    @Test
+    void shouldRejectOversizedImageDisguisedAsPdf() throws Exception {
+
+        MultipartFile file = mock(MultipartFile.class);
+
+        when(file.isEmpty()).thenReturn(false);
+
+        when(file.getSize()).thenReturn(
+                10L * 1024 * 1024 + 1
+        );
+
+        when(file.getOriginalFilename()).thenReturn("report.pdf");
+
+
+        // JPEG signature, despite the PDF filename and MIME type.
+        when(file.getInputStream()).thenReturn(
+                new ByteArrayInputStream(
+                        new byte[]{
+                                (byte) 0xFF,
+                                (byte) 0xD8,
+                                (byte) 0xFF,
+                                (byte) 0xE0
+                        }
+                )
+        );
+
+        assertThrows(
+                InvalidUploadException.class,
+                () -> objectService.upload(file, ownerId)
+        );
+
+        // Rejection must happen before creating object metadata
+        // or writing anything to storage.
+        verifyNoInteractions(
+                objectRepository,
+                storageService
+        );
+    }
+    @Test
+    void shouldPersistDetectedJpegMimeTypeWhenDisguisedAsPdf()
+            throws Exception {
+
+        MultipartFile file = mock(MultipartFile.class);
+
+        byte[] jpegHeader = {
+                (byte) 0xFF,
+                (byte) 0xD8,
+                (byte) 0xFF,
+                (byte) 0xE0
+        };
+
+        when(file.isEmpty()).thenReturn(false);
+        when(file.getSize()).thenReturn((long) jpegHeader.length);
+        when(file.getOriginalFilename()).thenReturn("report.pdf");
+        when(file.getContentType()).thenReturn("application/pdf");
+
+        when(file.getInputStream()).thenAnswer(
+                invocation -> new ByteArrayInputStream(jpegHeader)
+        );
+
+        when(objectRepository.save(any(StoredObject.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+
+        String checksum = "a".repeat(64);
+
+        when(storageService.store(
+                any(UUID.class),
+                any(java.io.InputStream.class)
+        )).thenReturn(checksum);
+
+        objectService.upload(file, ownerId);
+
+        ArgumentCaptor<StoredObject> objectCaptor =
+                ArgumentCaptor.forClass(StoredObject.class);
+
+        verify(objectRepository).save(objectCaptor.capture());
+
+        StoredObject savedObject = objectCaptor.getValue();
+
+        assertEquals("image/jpeg", savedObject.getContentType());
+
+        verify(aiJobService).activateLocalUploadAndQueueImageAnalysis(
+                ownerId,
+                savedObject.getId(),
+                checksum
+        );
+    }
+
+
+    @Test
+    void shouldPersistPdfMimeTypeWhenDeclaredAsImage()
+            throws Exception {
+
+        MultipartFile file = mock(MultipartFile.class);
+
+        byte[] pdfHeader = "%PDF-1.7"
+                .getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+
+        when(file.isEmpty()).thenReturn(false);
+        when(file.getSize()).thenReturn((long) pdfHeader.length);
+        when(file.getOriginalFilename()).thenReturn("document.jpg");
+        when(file.getContentType()).thenReturn("image/jpeg");
+
+        when(file.getInputStream()).thenAnswer(
+                invocation -> new ByteArrayInputStream(pdfHeader)
+        );
+
+        when(objectRepository.save(any(StoredObject.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+
+        String checksum = "b".repeat(64);
+
+        when(storageService.store(
+                any(UUID.class),
+                any(java.io.InputStream.class)
+        )).thenReturn(checksum);
+
+        objectService.upload(file, ownerId);
+
+        ArgumentCaptor<StoredObject> objectCaptor =
+                ArgumentCaptor.forClass(StoredObject.class);
+
+        verify(objectRepository).save(objectCaptor.capture());
+
+        assertEquals(
+                "application/pdf",
+                objectCaptor.getValue().getContentType()
+        );
+    }
+
+
+    @Test
+    void shouldAllowOversizedPdfDeclaredAsImage()
+            throws Exception {
+
+        MultipartFile file = mock(MultipartFile.class);
+
+        byte[] pdfHeader = "%PDF-1.7"
+                .getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+
+        when(file.isEmpty()).thenReturn(false);
+
+        when(file.getSize()).thenReturn(
+                10L * 1024 * 1024 + 1
+        );
+
+        when(file.getOriginalFilename()).thenReturn("large-document.pdf");
+        when(file.getContentType()).thenReturn("image/jpeg");
+
+        when(file.getInputStream()).thenAnswer(
+                invocation -> new ByteArrayInputStream(pdfHeader)
+        );
+
+        when(objectRepository.save(any(StoredObject.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+
+        String checksum = "c".repeat(64);
+
+        when(storageService.store(
+                any(UUID.class),
+                any(java.io.InputStream.class)
+        )).thenReturn(checksum);
+
+        assertDoesNotThrow(() ->
+                objectService.upload(file, ownerId)
+        );
+
+        ArgumentCaptor<StoredObject> objectCaptor =
+                ArgumentCaptor.forClass(StoredObject.class);
+
+        verify(objectRepository).save(objectCaptor.capture());
+
+        assertEquals(
+                "application/pdf",
+                objectCaptor.getValue().getContentType()
+        );
+    }
+
 }
