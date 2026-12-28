@@ -1,5 +1,7 @@
 package com.stranger.application.ai.controller;
 
+import com.stranger.application.ai.dto.response.ImageSearchResponse;
+import com.stranger.application.ai.dto.response.ImageSearchResult;
 import com.stranger.application.ai.rag.client.RagRetrievedChunk;
 import com.stranger.application.ai.rag.client.RagRetrievalResponse;
 import com.stranger.application.ai.rag.domain.DocumentSourceType;
@@ -89,6 +91,8 @@ class RagRetrievalControllerTest {
 
     @MockitoBean
     private RagRetrievalService retrievalService;
+    @MockitoBean
+    private com.stranger.application.ai.rag.service.ImageSearchService imageSearchService;
 
     // ============================================================
     // TEST SECURITY DEPENDENCIES
@@ -433,6 +437,219 @@ class RagRetrievalControllerTest {
     }
 
     // ============================================================
+
+    // ============================================================
+    // IMAGE SEARCH API TESTS
+    // ============================================================
+
+    @Test
+    void shouldSearchImagesForAuthenticatedOwner() throws Exception {
+
+        UUID imageId = UUID.randomUUID();
+
+        ImageSearchResponse expectedResponse =
+                new ImageSearchResponse(
+                        List.of(
+                                new ImageSearchResult(
+                                        imageId,
+                                        "cat.png",
+                                        "image/png",
+                                        2048,
+                                        0.97,
+                                        "/api/objects/" + imageId
+                                )
+                        )
+                );
+
+        when(imageSearchService.search(
+                OWNER_ID,
+                "cats near windows",
+                4
+        )).thenReturn(expectedResponse);
+
+        MockHttpSession session = authenticatedSession();
+
+        String requestBody = """
+                {
+                    "query": "cats near windows",
+                    "topK": 4
+                }
+                """;
+
+        mockMvc.perform(
+                        post("/api/ai/rag/images/search")
+                                .session(session)
+                                .with(withCsrf(session))
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content(requestBody)
+                )
+
+                .andExpect(status().isOk())
+
+                .andExpect(content().contentTypeCompatibleWith(
+                        MediaType.APPLICATION_JSON
+                ))
+
+                .andExpect(jsonPath("$.results.length()")
+                        .value(1))
+
+                .andExpect(jsonPath("$.results[0].objectId")
+                        .value(imageId.toString()))
+
+                .andExpect(jsonPath("$.results[0].originalFilename")
+                        .value("cat.png"))
+
+                .andExpect(jsonPath("$.results[0].contentType")
+                        .value("image/png"))
+
+                .andExpect(jsonPath("$.results[0].sizeBytes")
+                        .value(2048))
+
+                .andExpect(jsonPath("$.results[0].similarityScore")
+                        .value(0.97))
+
+                .andExpect(jsonPath("$.results[0].downloadUrl")
+                        .value("/api/objects/" + imageId))
+
+                // Internal indexing information must never be returned.
+                .andExpect(jsonPath("$.results[0].text").doesNotExist())
+                .andExpect(jsonPath("$.results[0].description").doesNotExist())
+                .andExpect(jsonPath("$.results[0].indexVersionId").doesNotExist());
+
+        verify(imageSearchService).search(
+                OWNER_ID,
+                "cats near windows",
+                4
+        );
+    }
+
+
+    @Test
+    void shouldUseDefaultTopKForImageSearch() throws Exception {
+
+        when(imageSearchService.search(
+                OWNER_ID,
+                "find cats",
+                10
+        )).thenReturn(new ImageSearchResponse(List.of()));
+
+        MockHttpSession session = authenticatedSession();
+
+        mockMvc.perform(
+                        post("/api/ai/rag/images/search")
+                                .session(session)
+                                .with(withCsrf(session))
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content("""
+                                        {
+                                            "query": "find cats"
+                                        }
+                                        """)
+                )
+
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.results.length()").value(0));
+
+        verify(imageSearchService).search(
+                OWNER_ID,
+                "find cats",
+                10
+        );
+    }
+
+
+    @Test
+    void shouldRejectUnauthenticatedImageSearch() throws Exception {
+
+        MockHttpSession session = new MockHttpSession();
+
+        mockMvc.perform(
+                        post("/api/ai/rag/images/search")
+                                .session(session)
+                                .with(withCsrf(session))
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content("""
+                                        {
+                                            "query": "find cats"
+                                        }
+                                        """)
+                )
+
+                .andExpect(status().isUnauthorized());
+
+        verifyNoInteractions(imageSearchService);
+    }
+
+
+    @Test
+    void shouldRejectImageSearchWithoutCsrfToken() throws Exception {
+
+        MockHttpSession session = authenticatedSession();
+
+        mockMvc.perform(
+                        post("/api/ai/rag/images/search")
+                                .session(session)
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content("""
+                                        {
+                                            "query": "find cats"
+                                        }
+                                        """)
+                )
+
+                .andExpect(status().isForbidden());
+
+        verifyNoInteractions(imageSearchService);
+    }
+
+
+    @Test
+    void shouldRejectBlankImageSearchQuery() throws Exception {
+
+        MockHttpSession session = authenticatedSession();
+
+        mockMvc.perform(
+                        post("/api/ai/rag/images/search")
+                                .session(session)
+                                .with(withCsrf(session))
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content("""
+                                        {
+                                            "query": "   "
+                                        }
+                                        """)
+                )
+
+                .andExpect(status().isBadRequest());
+
+        verifyNoInteractions(imageSearchService);
+    }
+
+
+    @Test
+    void shouldRejectImageSearchTopKAboveMaximum() throws Exception {
+
+        MockHttpSession session = authenticatedSession();
+
+        mockMvc.perform(
+                        post("/api/ai/rag/images/search")
+                                .session(session)
+                                .with(withCsrf(session))
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content("""
+                                        {
+                                            "query": "find cats",
+                                            "topK": 101
+                                        }
+                                        """)
+                )
+
+                .andExpect(status().isBadRequest());
+
+        verifyNoInteractions(imageSearchService);
+    }
+
+
     // HELPER: AUTHENTICATED SESSION
     // ============================================================
 

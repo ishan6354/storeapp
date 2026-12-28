@@ -72,6 +72,19 @@ public record AiJobResponse(
      */
     public static AiJobResponse from(AiJob job) {
 
+        /*
+         * VLM descriptions are internal indexing metadata.
+         *
+         * Keep the description in PostgreSQL so the internal
+         * image-indexing worker can access it, but never include
+         * it in a client-facing AI job response.
+         */
+        // Never expose results produced by internal pipeline jobs.
+        String visibleResultPayload =
+                job.getJobType().isInternal()
+                        ? null
+                        : job.getResultPayload();
+
         return new AiJobResponse(
                 job.getId(),
                 job.getJobType(),
@@ -80,7 +93,7 @@ public record AiJobResponse(
                 job.getOutputObjectId(),
                 job.getProgressPercent(),
                 job.getStatusMessage(),
-                job.getResultPayload(),
+                visibleResultPayload,
                 job.getErrorCode(),
                 job.getErrorMessage(),
                 job.getAttemptCount(),

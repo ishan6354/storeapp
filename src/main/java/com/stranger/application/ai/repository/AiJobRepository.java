@@ -253,16 +253,28 @@ public interface AiJobRepository extends JpaRepository<AiJob, UUID> {
             @Param("batchSize") int batchSize
     );
 
+
+    /**
+     * Retrieves public AI job history while excluding internal
+     * image-processing pipeline jobs.
+     *
+     * Pagination totals also exclude internal jobs.
+     */
+    Page<AiJob> findAllByOwnerIdAndJobTypeNotInOrderByCreatedAtDesc(
+            UUID ownerId,
+            List<AiJobType> excludedJobTypes,
+            Pageable pageable
+    );
+
     // ============================================================
-    // FIND DOCUMENT-INDEXING JOBS FOR OBJECT DELETION
+    // FIND INDEXING JOBS FOR OBJECT DELETION
     // ============================================================
 
     /**
-     * Retrieves and locks every document-indexing job associated
-     * with an object.
+     * Retrieves and locks every document- or image-indexing job
+     * associated with an object.
      *
-     * Deterministic ordering keeps concurrent bulk operations
-     * from acquiring these job locks in inconsistent orders.
+     * Deterministic ordering prevents inconsistent lock acquisition.
      */
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("""
@@ -270,12 +282,12 @@ public interface AiJobRepository extends JpaRepository<AiJob, UUID> {
         FROM AiJob job
         WHERE job.ownerId = :ownerId
           AND job.inputObjectId = :objectId
-          AND job.jobType = :jobType
+          AND job.jobType IN :jobTypes
         ORDER BY job.createdAt ASC, job.id ASC
         """)
-    List<AiJob> findAllByOwnerIdAndInputObjectIdAndJobTypeForUpdate(
+    List<AiJob> findAllByOwnerIdAndInputObjectIdAndJobTypeInForUpdate(
             @Param("ownerId") UUID ownerId,
             @Param("objectId") UUID objectId,
-            @Param("jobType") AiJobType jobType
+            @Param("jobTypes") List<AiJobType> jobTypes
     );
 }

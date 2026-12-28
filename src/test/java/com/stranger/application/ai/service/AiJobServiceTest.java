@@ -140,11 +140,9 @@ class AiJobServiceTest {
         )).thenAnswer(invocation -> invocation.getArgument(0));
 
 
-        AiJob result = aiJobService.createJob(
+        AiJob result = aiJobService.createInternalImageAnalysisJob(
                 ownerId,
-                AiJobType.IMAGE_ANALYSIS,
-                objectId,
-                requestPayload
+                objectId
         );
 
 
@@ -167,7 +165,7 @@ class AiJobServiceTest {
 
         assertEquals(objectId, result.getInputObjectId());
 
-        assertEquals(requestPayload, result.getRequestPayload());
+        assertEquals("{}", result.getRequestPayload());
 
         assertEquals(0, result.getProgressPercent());
 
@@ -186,6 +184,119 @@ class AiJobServiceTest {
         verify(aiJobRepository).save(
                 ArgumentMatchers.any(AiJob.class)
         );
+    }
+
+    @Test
+    void shouldActivateUploadedImageAndQueueInternalAnalysis() {
+
+        StoredObject image = new StoredObject(
+                "cat.png",
+                "image/png",
+                2048,
+                ownerId
+        );
+
+        when(objectRepository.findForAiJobCreation(objectId, ownerId))
+                .thenReturn(Optional.of(image));
+
+        when(objectRepository.saveAndFlush(any(StoredObject.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+
+        when(aiJobRepository.save(any(AiJob.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+
+        String checksum = "c".repeat(64);
+
+        StoredObject result =
+                aiJobService.activateLocalUploadAndQueueImageAnalysis(
+                        ownerId,
+                        objectId,
+                        checksum
+                );
+
+        assertSame(image, result);
+
+        assertEquals(ObjectStatus.ACTIVE, result.getStatus());
+        assertEquals(checksum, result.getChecksumSha256());
+
+        ArgumentCaptor<AiJob> jobCaptor =
+                ArgumentCaptor.forClass(AiJob.class);
+
+        verify(aiJobRepository).save(jobCaptor.capture());
+
+        AiJob analysisJob = jobCaptor.getValue();
+
+        assertEquals(AiJobType.IMAGE_ANALYSIS, analysisJob.getJobType());
+        assertEquals(AiJobStatus.QUEUED, analysisJob.getStatus());
+        assertEquals(objectId, analysisJob.getInputObjectId());
+        assertEquals(ownerId, analysisJob.getOwnerId());
+
+        verify(objectRepository, times(2))
+                .findForAiJobCreation(objectId, ownerId);
+    }
+
+    @Test
+    void shouldNotQueueAnalysisForNonImageUpload() {
+
+        StoredObject document = new StoredObject(
+                "notes.txt",
+                "text/plain",
+                1024,
+                ownerId
+        );
+
+        when(objectRepository.findForAiJobCreation(objectId, ownerId))
+                .thenReturn(Optional.of(document));
+
+        when(objectRepository.saveAndFlush(any(StoredObject.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+
+        StoredObject result =
+                aiJobService.activateLocalUploadAndQueueImageAnalysis(
+                        ownerId,
+                        objectId,
+                        "d".repeat(64)
+                );
+
+        assertEquals(ObjectStatus.ACTIVE, result.getStatus());
+
+        verify(aiJobRepository, never()).save(any(AiJob.class));
+
+        verify(objectRepository, times(1))
+                .findForAiJobCreation(objectId, ownerId);
+    }
+
+    @Test
+    void shouldRejectActivationWhenObjectIsNotUploading() {
+
+        StoredObject image = new StoredObject(
+                "already-active.png",
+                "image/png",
+                2048,
+                ownerId
+        );
+
+        image.markActive("e".repeat(64));
+
+        when(objectRepository.findForAiJobCreation(objectId, ownerId))
+                .thenReturn(Optional.of(image));
+
+        assertThrows(
+                ObjectStateConflictException.class,
+                () -> aiJobService.activateLocalUploadAndQueueImageAnalysis(
+                        ownerId,
+                        objectId,
+                        "f".repeat(64)
+                )
+        );
+
+        assertEquals(ObjectStatus.ACTIVE, image.getStatus());
+        assertEquals("e".repeat(64), image.getChecksumSha256());
+
+        verify(objectRepository, never())
+                .saveAndFlush(any(StoredObject.class));
+
+        verifyNoInteractions(aiJobRepository);
     }
 
 
@@ -247,11 +358,9 @@ class AiJobServiceTest {
 
         assertThrows(
                 InvalidRequestException.class,
-                () -> aiJobService.createJob(
+                () -> aiJobService.createInternalImageAnalysisJob(
                         ownerId,
-                        AiJobType.IMAGE_ANALYSIS,
-                        null,
-                        "{}"
+                        null
                 )
         );
 
@@ -303,11 +412,9 @@ class AiJobServiceTest {
 
         assertThrows(
                 ObjectNotFoundException.class,
-                () -> aiJobService.createJob(
+                () -> aiJobService.createInternalImageAnalysisJob(
                         ownerId,
-                        AiJobType.IMAGE_ANALYSIS,
-                        objectId,
-                        "{}"
+                        objectId
                 )
         );
 
@@ -341,11 +448,9 @@ class AiJobServiceTest {
 
         assertThrows(
                 InvalidRequestException.class,
-                () -> aiJobService.createJob(
+                () -> aiJobService.createInternalImageAnalysisJob(
                         ownerId,
-                        AiJobType.IMAGE_ANALYSIS,
-                        objectId,
-                        "{}"
+                        objectId
                 )
         );
 
@@ -448,6 +553,31 @@ class AiJobServiceTest {
         );
     }
 
+    @Test
+    void shouldHideInternalJobFromPublicRetrieval() {
+
+        AiJob internalJob = new AiJob(
+                ownerId,
+                AiJobType.IMAGE_ANALYSIS,
+                objectId,
+                "{}",
+                3
+        );
+
+        when(aiJobRepository.findByIdAndOwnerId(
+                internalJob.getId(),
+                ownerId
+        )).thenReturn(Optional.of(internalJob));
+
+        assertThrows(
+                AiJobNotFoundException.class,
+                () -> aiJobService.getJob(
+                        internalJob.getId(),
+                        ownerId
+                )
+        );
+    }
+
 
     // ============================================================
     // 11. LIST USER JOBS
@@ -467,10 +597,15 @@ class AiJobServiceTest {
                 jobs.size()
         );
 
-        when(aiJobRepository.findAllByOwnerIdOrderByCreatedAtDesc(
-                eq(ownerId),
-                any(PageRequest.class)
-        )).thenReturn(expectedPage);
+        when(aiJobRepository
+                .findAllByOwnerIdAndJobTypeNotInOrderByCreatedAtDesc(
+                        eq(ownerId),
+                        eq(List.of(
+                                AiJobType.IMAGE_ANALYSIS,
+                                AiJobType.IMAGE_INDEXING
+                        )),
+                        any(PageRequest.class)
+                )).thenReturn(expectedPage);
 
 
         Page<AiJob> result = aiJobService.listJobs(
@@ -487,10 +622,15 @@ class AiJobServiceTest {
         assertEquals(0, result.getNumber());
 
 
-        verify(aiJobRepository).findAllByOwnerIdOrderByCreatedAtDesc(
-                ownerId,
-                PageRequest.of(0, 20)
-        );
+        verify(aiJobRepository)
+                .findAllByOwnerIdAndJobTypeNotInOrderByCreatedAtDesc(
+                        ownerId,
+                        List.of(
+                                AiJobType.IMAGE_ANALYSIS,
+                                AiJobType.IMAGE_INDEXING
+                        ),
+                        PageRequest.of(0, 20)
+                );
     }
 
 
@@ -567,6 +707,33 @@ class AiJobServiceTest {
         assertNotNull(result.getCancelledAt());
 
         verify(aiJobRepository).save(job);
+    }
+
+    @Test
+    void shouldPreventPublicCancellationOfInternalJob() {
+
+        AiJob internalJob = new AiJob(
+                ownerId,
+                AiJobType.IMAGE_ANALYSIS,
+                objectId,
+                "{}",
+                3
+        );
+
+        when(aiJobRepository.findByIdAndOwnerIdForUpdate(
+                internalJob.getId(),
+                ownerId
+        )).thenReturn(Optional.of(internalJob));
+
+        assertThrows(
+                AiJobNotFoundException.class,
+                () -> aiJobService.cancelJob(
+                        internalJob.getId(),
+                        ownerId
+                )
+        );
+
+        verify(aiJobRepository, never()).save(any(AiJob.class));
     }
 
 
@@ -728,10 +895,13 @@ class AiJobServiceTest {
         DocumentIndexVersion manifest = createRagManifest(job);
 
         when(aiJobRepository
-                .findAllByOwnerIdAndInputObjectIdAndJobTypeForUpdate(
+                .findAllByOwnerIdAndInputObjectIdAndJobTypeInForUpdate(
                         ownerId,
                         objectId,
-                        AiJobType.DOCUMENT_INDEXING
+                        List.of(
+                                AiJobType.DOCUMENT_INDEXING,
+                                AiJobType.IMAGE_INDEXING
+                        )
                 )).thenReturn(List.of(job));
 
         when(documentIndexVersionRepository.findByAiJobIdForUpdate(
@@ -766,10 +936,13 @@ class AiJobServiceTest {
         );
 
         when(aiJobRepository
-                .findAllByOwnerIdAndInputObjectIdAndJobTypeForUpdate(
+                .findAllByOwnerIdAndInputObjectIdAndJobTypeInForUpdate(
                         ownerId,
                         objectId,
-                        AiJobType.DOCUMENT_INDEXING
+                        List.of(
+                                AiJobType.DOCUMENT_INDEXING,
+                                AiJobType.IMAGE_INDEXING
+                        )
                 )).thenReturn(List.of(job));
 
         when(aiJobRepository.save(job)).thenReturn(job);
@@ -807,10 +980,13 @@ class AiJobServiceTest {
         job.cancel();
 
         when(aiJobRepository
-                .findAllByOwnerIdAndInputObjectIdAndJobTypeForUpdate(
+                .findAllByOwnerIdAndInputObjectIdAndJobTypeInForUpdate(
                         ownerId,
                         objectId,
-                        AiJobType.DOCUMENT_INDEXING
+                        List.of(
+                                AiJobType.DOCUMENT_INDEXING,
+                                AiJobType.IMAGE_INDEXING
+                        )
                 )).thenReturn(List.of(job));
 
         boolean allJobsStopped =
@@ -830,10 +1006,13 @@ class AiJobServiceTest {
     void shouldAllowDeletionWhenObjectHasNoIndexingJobs() {
 
         when(aiJobRepository
-                .findAllByOwnerIdAndInputObjectIdAndJobTypeForUpdate(
+                .findAllByOwnerIdAndInputObjectIdAndJobTypeInForUpdate(
                         ownerId,
                         objectId,
-                        AiJobType.DOCUMENT_INDEXING
+                        List.of(
+                                AiJobType.DOCUMENT_INDEXING,
+                                AiJobType.IMAGE_INDEXING
+                        )
                 )).thenReturn(List.of());
 
         boolean allJobsStopped =
@@ -1029,6 +1208,161 @@ class AiJobServiceTest {
 
 
     // ============================================================
+
+    // ============================================================
+    // ATOMIC VLM COMPLETION AND IMAGE INDEXING CREATION
+    // ============================================================
+
+    @Test
+    void shouldCompleteVlmAndQueueImageIndexingAtomically() {
+
+        UUID leaseToken = UUID.randomUUID();
+
+        AiJob parentJob = createRunningJobWithLease(
+                AiJobType.IMAGE_ANALYSIS,
+                leaseToken
+        );
+
+        String description =
+                "A cat sitting beside a window.";
+
+        String checksum = "c".repeat(64);
+
+        StoredObject image = mock(StoredObject.class);
+
+        when(image.getStatus())
+                .thenReturn(ObjectStatus.ACTIVE);
+
+        when(image.getContentType())
+                .thenReturn("image/png");
+
+        when(image.getChecksumSha256())
+                .thenReturn(checksum);
+
+        when(aiJobRepository.findById(parentJob.getId()))
+                .thenReturn(Optional.of(parentJob));
+
+        when(objectRepository.findForAiJobCreation(
+                objectId,
+                ownerId
+        )).thenReturn(Optional.of(image));
+
+        when(aiJobRepository.findByIdForUpdate(parentJob.getId()))
+                .thenReturn(Optional.of(parentJob));
+
+        when(aiJobRepository.save(any(AiJob.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+
+        when(documentIndexVersionRepository.save(
+                any(DocumentIndexVersion.class)
+        )).thenAnswer(invocation -> invocation.getArgument(0));
+
+
+        AiJob result =
+                aiJobService.completeImageAnalysisAndQueueIndexing(
+                        parentJob.getId(),
+                        leaseToken,
+                        description
+                );
+
+
+        // Verify VLM parent completion.
+        assertEquals(AiJobStatus.COMPLETED, result.getStatus());
+        assertEquals(description, result.getResultPayload());
+
+        // Find the newly created child job.
+        ArgumentCaptor<AiJob> jobCaptor =
+                ArgumentCaptor.forClass(AiJob.class);
+
+        verify(aiJobRepository, times(2))
+                .save(jobCaptor.capture());
+
+        AiJob childJob = jobCaptor.getAllValues()
+                .stream()
+                .filter(job ->
+                        job.getJobType() == AiJobType.IMAGE_INDEXING
+                )
+                .findFirst()
+                .orElseThrow();
+
+        assertEquals(AiJobStatus.QUEUED, childJob.getStatus());
+        assertEquals(ownerId, childJob.getOwnerId());
+        assertEquals(objectId, childJob.getInputObjectId());
+
+        assertEquals(
+                "{\"sourceAnalysisJobId\":\"" + parentJob.getId() + "\"}",
+                childJob.getRequestPayload()
+        );
+
+        // Verify IMAGE manifest creation.
+        ArgumentCaptor<DocumentIndexVersion> manifestCaptor =
+                ArgumentCaptor.forClass(DocumentIndexVersion.class);
+
+        verify(documentIndexVersionRepository)
+                .save(manifestCaptor.capture());
+
+        DocumentIndexVersion manifest = manifestCaptor.getValue();
+
+        assertEquals(DocumentSourceType.IMAGE, manifest.getSourceType());
+        assertEquals(childJob.getId(), manifest.getAiJobId());
+        assertEquals(objectId, manifest.getObjectId());
+        assertEquals(checksum, manifest.getDocumentChecksum());
+    }
+
+
+    @Test
+    void shouldRejectVlmCompletionWhenLeaseIsInvalid() {
+
+        UUID validLeaseToken = UUID.randomUUID();
+        UUID invalidLeaseToken = UUID.randomUUID();
+
+        AiJob parentJob = createRunningJobWithLease(
+                AiJobType.IMAGE_ANALYSIS,
+                validLeaseToken
+        );
+
+        StoredObject image = mock(StoredObject.class);
+
+        when(image.getStatus())
+                .thenReturn(ObjectStatus.ACTIVE);
+
+        when(image.getContentType())
+                .thenReturn("image/png");
+
+        when(image.getChecksumSha256())
+                .thenReturn("d".repeat(64));
+
+        when(aiJobRepository.findById(parentJob.getId()))
+                .thenReturn(Optional.of(parentJob));
+
+        when(objectRepository.findForAiJobCreation(
+                objectId,
+                ownerId
+        )).thenReturn(Optional.of(image));
+
+        when(aiJobRepository.findByIdForUpdate(parentJob.getId()))
+                .thenReturn(Optional.of(parentJob));
+
+
+        assertThrows(
+                AiJobLeaseLostException.class,
+                () -> aiJobService.completeImageAnalysisAndQueueIndexing(
+                        parentJob.getId(),
+                        invalidLeaseToken,
+                        "A test image description."
+                )
+        );
+
+
+        assertEquals(AiJobStatus.RUNNING, parentJob.getStatus());
+
+        verify(aiJobRepository, never())
+                .save(any(AiJob.class));
+
+        verify(documentIndexVersionRepository, never())
+                .save(any(DocumentIndexVersion.class));
+    }
+
     // 21. IMAGE GENERATION REQUIRES OUTPUT OBJECT
     // ============================================================
 
@@ -1644,6 +1978,77 @@ class AiJobServiceTest {
         );
     }
 
+
+    @Test
+    void shouldQueueAnalysisForAlreadyActiveDistributedImage() {
+
+        StoredObject image = new StoredObject(
+                "distributed-cat.png",
+                "image/png",
+                2048,
+                ownerId,
+                com.stranger.application.domain.StorageMode.DISTRIBUTED
+        );
+
+        image.markDistributedActive("a".repeat(64));
+
+        when(objectRepository.findForAiJobCreation(objectId, ownerId))
+                .thenReturn(Optional.of(image));
+
+        when(aiJobRepository.save(any(AiJob.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+
+        aiJobService.queueImageAnalysisForActiveObject(
+                ownerId,
+                objectId
+        );
+
+        ArgumentCaptor<AiJob> jobCaptor =
+                ArgumentCaptor.forClass(AiJob.class);
+
+        verify(aiJobRepository).save(jobCaptor.capture());
+
+        AiJob job = jobCaptor.getValue();
+
+        assertEquals(AiJobType.IMAGE_ANALYSIS, job.getJobType());
+        assertEquals(AiJobStatus.QUEUED, job.getStatus());
+        assertEquals(ownerId, job.getOwnerId());
+        assertEquals(objectId, job.getInputObjectId());
+
+        assertEquals(ObjectStatus.ACTIVE, image.getStatus());
+
+        verify(objectRepository, times(2))
+                .findForAiJobCreation(objectId, ownerId);
+    }
+
+
+    @Test
+    void shouldNotQueueAnalysisForActiveNonImageObject() {
+
+        StoredObject document = new StoredObject(
+                "notes.txt",
+                "text/plain",
+                1024,
+                ownerId,
+                com.stranger.application.domain.StorageMode.DISTRIBUTED
+        );
+
+        document.markDistributedActive("b".repeat(64));
+
+        when(objectRepository.findForAiJobCreation(objectId, ownerId))
+                .thenReturn(Optional.of(document));
+
+        aiJobService.queueImageAnalysisForActiveObject(
+                ownerId,
+                objectId
+        );
+
+        verify(aiJobRepository, never()).save(any(AiJob.class));
+
+        verify(objectRepository, times(1))
+                .findForAiJobCreation(objectId, ownerId);
+    }
+
     // ============================================================
     // TEST HELPERS
     // ============================================================
@@ -1655,7 +2060,7 @@ class AiJobServiceTest {
 
         return new AiJob(
                 ownerId,
-                AiJobType.IMAGE_ANALYSIS,
+                AiJobType.RAG_QUESTION,
                 objectId,
                 "{}",
                 3
@@ -1668,7 +2073,7 @@ class AiJobServiceTest {
      */
     private AiJob createRunningJob() {
 
-        return createRunningJob(AiJobType.IMAGE_ANALYSIS);
+        return createRunningJob(AiJobType.RAG_QUESTION);
     }
 
 
@@ -1752,6 +2157,136 @@ class AiJobServiceTest {
                 job.getId(),
                 "a".repeat(64),
                 DocumentSourceType.DOCUMENT
+        );
+    }
+
+
+    @Test
+    void shouldRejectPublicCreationOfInternalPipelineJobs() {
+
+        assertThrows(
+                InvalidRequestException.class,
+                () -> aiJobService.createJob(
+                        ownerId,
+                        AiJobType.IMAGE_ANALYSIS,
+                        objectId,
+                        "{}"
+                )
+        );
+
+        assertThrows(
+                InvalidRequestException.class,
+                () -> aiJobService.createJob(
+                        ownerId,
+                        AiJobType.IMAGE_INDEXING,
+                        objectId,
+                        "{}"
+                )
+        );
+
+        verifyNoInteractions(
+                aiJobRepository,
+                objectRepository
+        );
+    }
+
+
+    // ============================================================
+    // ACTIVE IMAGE METADATA FOR INTERNAL INDEXING
+    // ============================================================
+
+    @Test
+    void shouldRetrieveActiveImageMetadataForIndexing() {
+
+        StoredObject image = mock(StoredObject.class);
+
+        when(image.getContentType()).thenReturn("image/png");
+        when(image.getOriginalFilename()).thenReturn("cat.png");
+        when(image.getSizeBytes()).thenReturn(2048L);
+        when(image.getChecksumSha256()).thenReturn("a".repeat(64));
+
+        when(objectRepository.findByIdAndOwnerIdAndStatus(
+                objectId,
+                ownerId,
+                ObjectStatus.ACTIVE
+        )).thenReturn(Optional.of(image));
+
+        StoredObject result = aiJobService.getActiveImageForIndexing(
+                ownerId,
+                objectId
+        );
+
+        assertSame(image, result);
+
+        verify(objectRepository).findByIdAndOwnerIdAndStatus(
+                objectId,
+                ownerId,
+                ObjectStatus.ACTIVE
+        );
+    }
+
+    @Test
+    void shouldRejectMissingActiveImageForIndexing() {
+
+        when(objectRepository.findByIdAndOwnerIdAndStatus(
+                objectId,
+                ownerId,
+                ObjectStatus.ACTIVE
+        )).thenReturn(Optional.empty());
+
+        assertThrows(
+                ObjectNotFoundException.class,
+                () -> aiJobService.getActiveImageForIndexing(
+                        ownerId,
+                        objectId
+                )
+        );
+    }
+
+    @Test
+    void shouldRejectNonImageObjectForImageIndexing() {
+
+        StoredObject document = mock(StoredObject.class);
+
+        when(document.getContentType()).thenReturn("text/plain");
+
+        when(objectRepository.findByIdAndOwnerIdAndStatus(
+                objectId,
+                ownerId,
+                ObjectStatus.ACTIVE
+        )).thenReturn(Optional.of(document));
+
+        assertThrows(
+                InvalidRequestException.class,
+                () -> aiJobService.getActiveImageForIndexing(
+                        ownerId,
+                        objectId
+                )
+        );
+    }
+
+    @Test
+    void shouldRejectImageWithInvalidChecksumForIndexing() {
+
+        StoredObject image = mock(StoredObject.class);
+
+        when(image.getContentType()).thenReturn("image/png");
+        when(image.getOriginalFilename()).thenReturn("cat.png");
+        when(image.getSizeBytes()).thenReturn(2048L);
+        when(image.getChecksumSha256()).thenReturn("invalid");
+
+        when(objectRepository.findByIdAndOwnerIdAndStatus(
+                objectId,
+                ownerId,
+                ObjectStatus.ACTIVE
+        )).thenReturn(Optional.of(image));
+
+        assertThrows(
+                InvalidRequestException.class,
+                () -> aiJobService.getActiveImageForIndexing(
+                        ownerId,
+                        objectId
+                )
         );
     }
 

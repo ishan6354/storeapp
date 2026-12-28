@@ -384,10 +384,9 @@ public class VlmImageAnalysisWorker {
 
             // STEP 8: Complete using the original lease token.
 
-            aiJobService.completeJob(
+            aiJobService.completeImageAnalysisAndQueueIndexing(
                     jobId,
                     leaseToken,
-                    null,
                     result.answer()
             );
 
@@ -469,7 +468,7 @@ public class VlmImageAnalysisWorker {
      */
     private boolean stopIfNotRunning(AiJob originalJob) {
 
-        AiJob currentJob = aiJobService.getJob(
+        AiJob currentJob = aiJobService.getJobForWorker(
                 originalJob.getId(),
                 originalJob.getOwnerId()
         );

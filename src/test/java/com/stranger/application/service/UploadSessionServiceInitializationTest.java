@@ -1,5 +1,6 @@
 package com.stranger.application.service;
 
+import com.stranger.application.ai.service.AiJobService;
 import com.stranger.application.domain.*;
 import com.stranger.application.repository.StoredObjectRepository;
 import com.stranger.application.repository.UploadPartRepository;
@@ -50,8 +51,8 @@ class UploadSessionServiceInitializationTest {
                 applicationEventPublisher,
                 new UploadSizeValidator(1073741824L),
                 1024L,
-                24L,
-                30L
+                24L,30L,
+                org.mockito.Mockito.mock(AiJobService.class)
         );
     }
 

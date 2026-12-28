@@ -172,7 +172,7 @@ class VlmImageAnalysisWorkerTest {
         verifyNoInteractions(vlmClient);
 
         // No completion operation should occur.
-        verify(aiJobService, never()).completeJob(
+        verify(aiJobService, never()).completeImageAnalysisAndQueueIndexing(
                 any(UUID.class),
                 any(),
                 anyString()
@@ -220,7 +220,7 @@ class VlmImageAnalysisWorkerTest {
                 AiJobType.IMAGE_ANALYSIS
         )).thenReturn(Optional.of(job));
 
-        when(aiJobService.getJob(jobId, OWNER_ID))
+        when(aiJobService.getJobForWorker(jobId, OWNER_ID))
                 .thenReturn(job);
 
         // Return the image from StoreApp object storage.
@@ -316,15 +316,14 @@ class VlmImageAnalysisWorkerTest {
         );
 
         /*
-         * Assert: the answer was persisted with the original
-         * ownership token.
+         * Assert: the description was persisted internally and image
+         * indexing was queued atomically.
          *
          * IMAGE_ANALYSIS produces text, not a new stored object.
          */
-        verify(aiJobService).completeJob(
+        verify(aiJobService).completeImageAnalysisAndQueueIndexing(
                 jobId,
                 leaseToken,
-                null,
                 "A cat sitting on a chair."
         );
 
@@ -361,7 +360,7 @@ class VlmImageAnalysisWorkerTest {
                 AiJobType.IMAGE_ANALYSIS
         )).thenReturn(Optional.of(job));
 
-        when(aiJobService.getJob(jobId, OWNER_ID))
+        when(aiJobService.getJobForWorker(jobId, OWNER_ID))
                 .thenReturn(job);
 
         // Return an empty stored image.
@@ -406,11 +405,10 @@ class VlmImageAnalysisWorkerTest {
         );
 
         // The job must not be completed.
-        verify(aiJobService, never()).completeJob(
+        verify(aiJobService, never()).completeImageAnalysisAndQueueIndexing(
                 any(UUID.class),
                 any(UUID.class),
-                any(),
-                anyString()
+                                anyString()
         );
     }
 
@@ -437,7 +435,7 @@ class VlmImageAnalysisWorkerTest {
                 AiJobType.IMAGE_ANALYSIS
         )).thenReturn(Optional.of(job));
 
-        when(aiJobService.getJob(jobId, OWNER_ID))
+        when(aiJobService.getJobForWorker(jobId, OWNER_ID))
                 .thenReturn(job);
 
         ObjectDownload download = new ObjectDownload(
@@ -503,11 +501,10 @@ class VlmImageAnalysisWorkerTest {
         );
 
         // The original answer must not be persisted.
-        verify(aiJobService, never()).completeJob(
+        verify(aiJobService, never()).completeImageAnalysisAndQueueIndexing(
                 any(UUID.class),
                 any(UUID.class),
-                any(),
-                anyString()
+                                anyString()
         );
 
         // The old separate retry operation must not be used.
@@ -541,7 +538,7 @@ class VlmImageAnalysisWorkerTest {
                 AiJobType.IMAGE_ANALYSIS
         )).thenReturn(Optional.of(job));
 
-        when(aiJobService.getJob(jobId, OWNER_ID))
+        when(aiJobService.getJobForWorker(jobId, OWNER_ID))
                 .thenReturn(job);
 
         /*
@@ -635,11 +632,10 @@ class VlmImageAnalysisWorkerTest {
         );
 
         // The cancelled job must not be completed.
-        verify(aiJobService, never()).completeJob(
+        verify(aiJobService, never()).completeImageAnalysisAndQueueIndexing(
                 any(UUID.class),
                 any(UUID.class),
-                isNull(),
-                anyString()
+                                anyString()
         );
 
         // Cancellation must not be converted into failure.
@@ -721,7 +717,7 @@ class VlmImageAnalysisWorkerTest {
                 AiJobType.IMAGE_ANALYSIS
         )).thenReturn(Optional.of(job));
 
-        when(aiJobService.getJob(jobId, OWNER_ID))
+        when(aiJobService.getJobForWorker(jobId, OWNER_ID))
                 .thenReturn(job);
 
         ObjectDownload download = new ObjectDownload(
@@ -762,10 +758,9 @@ class VlmImageAnalysisWorkerTest {
          *
          * This represents a worker whose lease token is no longer valid.
          */
-        when(aiJobService.completeJob(
+        when(aiJobService.completeImageAnalysisAndQueueIndexing(
                 jobId,
                 leaseToken,
-                null,
                 response.answer()
         )).thenThrow(
                 new com.stranger.application.ai.service.AiJobLeaseLostException(
@@ -789,10 +784,9 @@ class VlmImageAnalysisWorkerTest {
         );
 
         // The completion attempt used the original lease token.
-        verify(aiJobService).completeJob(
+        verify(aiJobService).completeImageAnalysisAndQueueIndexing(
                 jobId,
                 leaseToken,
-                null,
                 response.answer()
         );
 

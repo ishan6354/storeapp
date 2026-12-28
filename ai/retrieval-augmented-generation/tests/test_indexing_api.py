@@ -572,5 +572,222 @@ class IndexingApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 503)
         self.vector_store.delete_index_version.assert_not_called()
 
+
+    # ============================================================
+    # IMAGE DESCRIPTION INDEXING API
+    # ============================================================
+
+    def image_request_body(self):
+
+        return {
+            "owner_id": str(self.owner_id),
+            "object_id": str(self.object_id),
+            "ai_job_id": str(self.ai_job_id),
+            "index_version_id": str(self.version_id),
+            "attempt_number": 2,
+            "filename": "cat.png",
+            "document_checksum": self.checksum,
+            "description": "A domestic cat sitting on a sofa.",
+        }
+
+    def test_successfully_indexes_image_description(self):
+
+        self.ingestion_service.ingest_image_description.return_value = (
+            SimpleNamespace(
+                owner_id=str(self.owner_id),
+                object_id=str(self.object_id),
+                index_version_id=str(self.version_id),
+                attempt_number=2,
+                filename="cat.png",
+                document_checksum=self.checksum,
+                chunks_indexed=3,
+                bytes_indexed=34,
+                source_type="image",
+            )
+        )
+
+        body = self.image_request_body()
+
+        response = self.client.post(
+            "/api/v1/rag/images/index",
+            json=body,
+            headers=self.request_headers(),
+        )
+
+        self.assertEqual(response.status_code, 200)
+
+        result = response.json()
+
+        self.assertEqual(result["owner_id"], str(self.owner_id))
+        self.assertEqual(result["object_id"], str(self.object_id))
+        self.assertEqual(result["ai_job_id"], str(self.ai_job_id))
+        self.assertEqual(
+            result["index_version_id"],
+            str(self.version_id),
+        )
+        self.assertEqual(result["attempt_number"], 2)
+        self.assertEqual(result["filename"], "cat.png")
+        self.assertEqual(result["document_checksum"], self.checksum)
+        self.assertEqual(result["chunks_indexed"], 3)
+        self.assertEqual(result["source_type"], "image")
+        self.assertEqual(result["status"], "COMPLETED")
+
+        # Internal descriptions must never be returned to clients.
+        self.assertNotIn(body["description"], response.text)
+        self.assertNotIn("description", result)
+
+        self.ingestion_service.ingest_image_description.assert_called_once_with(
+            owner_id=str(self.owner_id),
+            object_id=str(self.object_id),
+            index_version_id=str(self.version_id),
+            filename="cat.png",
+            description=body["description"],
+            expected_checksum=self.checksum,
+            attempt_number=2,
+        )
+
+        self.indexing_lifecycle.indexing.assert_called_once_with(
+            str(self.version_id),
+            2,
+        )
+
+        # The image endpoint must not invoke document upload ingestion.
+        self.ingestion_service.ingest_document.assert_not_called()
+
+    def test_image_indexing_requires_authentication(self):
+
+        response = self.client.post(
+            "/api/v1/rag/images/index",
+            json=self.image_request_body(),
+        )
+
+        self.assertEqual(response.status_code, 401)
+
+        self.ingestion_service.ingest_image_description.assert_not_called()
+
+    def test_rejects_invalid_image_owner_uuid(self):
+
+        body = self.image_request_body()
+        body["owner_id"] = "invalid-uuid"
+
+        response = self.client.post(
+            "/api/v1/rag/images/index",
+            json=body,
+            headers=self.request_headers(),
+        )
+
+        self.assertEqual(response.status_code, 422)
+
+        self.ingestion_service.ingest_image_description.assert_not_called()
+
+    def test_rejects_invalid_image_checksum(self):
+
+        body = self.image_request_body()
+        body["document_checksum"] = "invalid"
+
+        response = self.client.post(
+            "/api/v1/rag/images/index",
+            json=body,
+            headers=self.request_headers(),
+        )
+
+        self.assertEqual(response.status_code, 422)
+
+        self.ingestion_service.ingest_image_description.assert_not_called()
+
+    def test_rejects_zero_image_attempt_number(self):
+
+        body = self.image_request_body()
+        body["attempt_number"] = 0
+
+        response = self.client.post(
+            "/api/v1/rag/images/index",
+            json=body,
+            headers=self.request_headers(),
+        )
+
+        self.assertEqual(response.status_code, 422)
+
+        self.ingestion_service.ingest_image_description.assert_not_called()
+
+    def test_image_indexing_rejects_stale_attempt(self):
+
+        def reject(*args, **kwargs):
+            raise IndexingAttemptStale("Attempt is stale.")
+
+        self.indexing_lifecycle.indexing.side_effect = reject
+
+        response = self.client.post(
+            "/api/v1/rag/images/index",
+            json=self.image_request_body(),
+            headers=self.request_headers(),
+        )
+
+        self.assertEqual(response.status_code, 409)
+
+        self.ingestion_service.ingest_image_description.assert_not_called()
+
+    def test_image_indexing_rejects_terminal_version(self):
+
+        def reject(*args, **kwargs):
+            raise IndexingVersionTerminal("Version is terminal.")
+
+        self.indexing_lifecycle.indexing.side_effect = reject
+
+        response = self.client.post(
+            "/api/v1/rag/images/index",
+            json=self.image_request_body(),
+            headers=self.request_headers(),
+        )
+
+        self.assertEqual(response.status_code, 409)
+
+        self.ingestion_service.ingest_image_description.assert_not_called()
+
+    def test_image_indexing_rejects_redis_coordination_failure(self):
+
+        def reject(*args, **kwargs):
+            raise IndexingLifecycleUnavailable("Redis unavailable.")
+
+        self.indexing_lifecycle.indexing.side_effect = reject
+
+        response = self.client.post(
+            "/api/v1/rag/images/index",
+            json=self.image_request_body(),
+            headers=self.request_headers(),
+        )
+
+        self.assertEqual(response.status_code, 503)
+
+        self.ingestion_service.ingest_image_description.assert_not_called()
+
+    def test_image_indexing_maps_validation_failure_to_422(self):
+
+        self.ingestion_service.ingest_image_description.side_effect = (
+            ValueError("Invalid image description.")
+        )
+
+        response = self.client.post(
+            "/api/v1/rag/images/index",
+            json=self.image_request_body(),
+            headers=self.request_headers(),
+        )
+
+        self.assertEqual(response.status_code, 422)
+
+    def test_image_indexing_maps_qdrant_failure_to_503(self):
+
+        self.ingestion_service.ingest_image_description.side_effect = (
+            VectorStoreError("Qdrant unavailable.")
+        )
+
+        response = self.client.post(
+            "/api/v1/rag/images/index",
+            json=self.image_request_body(),
+            headers=self.request_headers(),
+        )
+
+        self.assertEqual(response.status_code, 503)
+
 if __name__ == "__main__":
     unittest.main()

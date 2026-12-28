@@ -204,10 +204,16 @@ public class DocumentIndexPublicationService {
             );
         }
 
-        if (aiJob.getJobType() != AiJobType.DOCUMENT_INDEXING) {
+        boolean validIndexingTypeAndSource =
+                (aiJob.getJobType() == AiJobType.DOCUMENT_INDEXING
+                        && indexVersion.getSourceType() == DocumentSourceType.DOCUMENT)
+                        || (aiJob.getJobType() == AiJobType.IMAGE_INDEXING
+                        && indexVersion.getSourceType() == DocumentSourceType.IMAGE);
+
+        if (!validIndexingTypeAndSource) {
 
             throw new IllegalStateException(
-                    "Only DOCUMENT_INDEXING jobs can publish document versions."
+                    "AI job type does not match the indexing manifest source type."
             );
         }
 
@@ -282,14 +288,6 @@ public class DocumentIndexPublicationService {
                     "Only INDEXING versions can be published."
             );
         }
-
-        if (indexVersion.getSourceType() != DocumentSourceType.DOCUMENT) {
-
-            throw new IllegalStateException(
-                    "Document publication currently supports DOCUMENT versions only."
-            );
-        }
-
 
         // --------------------------------------------------------
         // STEP 10: LOCK PREVIOUS PUBLISHED VERSION

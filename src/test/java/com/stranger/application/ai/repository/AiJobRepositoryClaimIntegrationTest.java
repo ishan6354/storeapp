@@ -209,11 +209,9 @@ class AiJobRepositoryClaimIntegrationTest {
             // transaction open, so the input object's write lock remains held.
             Future<UUID> createJobFuture = executor.submit(() ->
                     transactionTemplate.execute(transaction -> {
-                        AiJob job = aiJobService.createJob(
+                        AiJob job = aiJobService.createInternalImageAnalysisJob(
                                 ownerId,
-                                AiJobType.IMAGE_ANALYSIS,
-                                objectId,
-                                "{}"
+                                objectId
                         );
 
                         jobCreatedWhileLockHeld.countDown();
@@ -304,11 +302,9 @@ class AiJobRepositoryClaimIntegrationTest {
         assertThrows(
                 ObjectNotFoundException.class,
                 () -> transactionTemplate.execute(
-                        transaction -> aiJobService.createJob(
+                        transaction -> aiJobService.createInternalImageAnalysisJob(
                                 ownerId,
-                                AiJobType.IMAGE_ANALYSIS,
-                                objectId,
-                                "{}"
+                                objectId
                         )
                 )
         );

@@ -2,6 +2,7 @@ package com.stranger.application.service;
 
 import com.stranger.application.ai.rag.service.RagObjectDeletionService;
 
+import com.stranger.application.ai.service.AiJobService;
 import com.stranger.application.cache.ObjectMetadataCacheService;
 import com.stranger.application.domain.ObjectStatus;
 import com.stranger.application.domain.StorageMode;
@@ -92,6 +93,9 @@ class ObjectServiceTest {
     @Mock
     private RagObjectDeletionService ragObjectDeletionService;
 
+    @Mock
+    private AiJobService aiJobService;
+
 
 
     // ============================================================
@@ -128,7 +132,8 @@ class ObjectServiceTest {
                 deletionHeartbeatService,
                 storeAppMetrics,
                 ragObjectDeletionService,
-                new UploadSizeValidator(1073741824L)
+                new UploadSizeValidator(1073741824L),
+                aiJobService
         );
 
 

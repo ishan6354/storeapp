@@ -1,10 +1,13 @@
 package com.stranger.application.ai.controller;
 
 import com.stranger.application.ai.dto.request.RagRetrievalRequest;
+import com.stranger.application.ai.dto.request.ImageSearchRequest;
 
 import com.stranger.application.ai.rag.client.RagRetrievalResponse;
+import com.stranger.application.ai.dto.response.ImageSearchResponse;
 
 import com.stranger.application.ai.rag.service.RagRetrievalService;
+import com.stranger.application.ai.rag.service.ImageSearchService;
 
 import com.stranger.application.authentication.security.StoreAppUserPrincipal;
 
@@ -37,6 +40,8 @@ public class RagRetrievalController {
 
     private final RagRetrievalService retrievalService;
 
+    private final ImageSearchService imageSearchService;
+
     /**
      * POST /api/ai/rag/retrieve
      */
@@ -63,6 +68,39 @@ public class RagRetrievalController {
                 request.objectIds(),
                 request.effectiveTopK(),
                 request.sourceType()
+        );
+
+        return ResponseEntity.ok(response);
+    }
+
+    /**
+     * POST /api/ai/rag/images/search
+     *
+     * Searches the authenticated user's stored images using
+     * natural-language descriptions generated internally by VLM.
+     *
+     * Only original image metadata is returned. Internal descriptions
+     * and retrieved chunk text are never exposed.
+     */
+    @PostMapping("/images/search")
+    public ResponseEntity<ImageSearchResponse> searchImages(
+            @Valid @RequestBody ImageSearchRequest request,
+
+            @AuthenticationPrincipal
+            StoreAppUserPrincipal principal
+    ) {
+
+        if (principal == null) {
+            throw new ResponseStatusException(
+                    HttpStatus.UNAUTHORIZED,
+                    "Authentication is required."
+            );
+        }
+
+        ImageSearchResponse response = imageSearchService.search(
+                principal.userId(),
+                request.query(),
+                request.effectiveTopK()
         );
 
         return ResponseEntity.ok(response);

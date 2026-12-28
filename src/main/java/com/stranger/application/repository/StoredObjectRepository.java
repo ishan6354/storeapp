@@ -173,4 +173,26 @@ public interface StoredObjectRepository
     Optional<StoredObject> findForIndexPublication(
             @Param("objectId") UUID objectId
     );
+
+    // ============================================================
+    // OWNER-SCOPED BATCH OBJECT LOOKUP FOR IMAGE SEARCH
+    // ============================================================
+
+    /**
+     * Retrieves only the requested owner's objects in the expected
+     * lifecycle state. Used to resolve image-search results safely.
+     */
+    @Query("""
+        SELECT storedObject
+        FROM StoredObject storedObject
+        WHERE storedObject.id IN :objectIds
+          AND storedObject.ownerId = :ownerId
+          AND storedObject.status = :status
+        """)
+    List<StoredObject> findAllByIdsAndOwnerIdAndStatus(
+            @Param("objectIds") List<UUID> objectIds,
+            @Param("ownerId") UUID ownerId,
+            @Param("status") ObjectStatus status
+    );
+
 }

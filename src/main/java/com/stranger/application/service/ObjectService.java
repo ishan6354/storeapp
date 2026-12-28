@@ -3,6 +3,7 @@ package com.stranger.application.service;
 import com.stranger.application.ai.rag.service.RagObjectDeletionService;
 
 // Metadata stored in the Redis object-metadata cache.
+import com.stranger.application.ai.service.AiJobService;
 import com.stranger.application.cache.ObjectMetadataCacheEntry;
 import com.stranger.application.cache.ObjectMetadataCacheService;
 
@@ -191,6 +192,11 @@ public class ObjectService {
     private final UploadSizeValidator uploadSizeValidator;
 
 
+
+    // Activates uploaded objects and atomically queues internal VLM analysis.
+    private final AiJobService aiJobService;
+
+
     // ============================================================
     // 1. UPLOAD LOCAL OBJECT
     // ============================================================
@@ -284,12 +290,18 @@ public class ObjectService {
             }
 
 
-            // STEP 5: Store the checksum and mark the object ACTIVE.
-            savedObject.markActive(checksum);
-
-
-            // STEP 6: Persist the final object metadata.
-            return objectRepository.saveAndFlush(savedObject);
+            /*
+             * STEP 5: Activate the object and queue internal VLM analysis
+             * when the uploaded file is an image.
+             *
+             * AiJobService performs both database operations atomically.
+             * Non-image uploads are simply activated.
+             */
+            return aiJobService.activateLocalUploadAndQueueImageAnalysis(
+                    ownerId,
+                    savedObject.getId(),
+                    checksum
+            );
 
 
         } catch (IOException | RuntimeException exception) {

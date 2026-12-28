@@ -344,6 +344,203 @@ class RagClientTest {
         );
     }
 
+    @Test
+    void shouldIndexImageDescriptionAsJson() {
+
+        String description = "  A cat 🐈 sitting on a sofa.  ";
+        String normalizedDescription = description.strip();
+        String checksum = "a".repeat(64);
+
+        long descriptionBytes = normalizedDescription
+                .getBytes(StandardCharsets.UTF_8)
+                .length;
+
+        server.expect(
+                once(),
+                requestTo(BASE_URL + "/api/v1/rag/images/index")
+        )
+                .andExpect(method(HttpMethod.POST))
+                .andExpect(header(
+                        "Authorization",
+                        "Bearer " + TOKEN
+                ))
+                .andExpect(content().contentTypeCompatibleWith(
+                        MediaType.APPLICATION_JSON
+                ))
+                .andExpect(content().json(
+                        """
+                        {
+                            "owner_id": "11111111-1111-1111-1111-111111111111",
+                            "object_id": "22222222-2222-2222-2222-222222222222",
+                            "ai_job_id": "44444444-4444-4444-4444-444444444444",
+                            "index_version_id": "33333333-3333-3333-3333-333333333333",
+                            "attempt_number": 2,
+                            "filename": "cat.png",
+                            "document_checksum": "%s",
+                            "description": "A cat 🐈 sitting on a sofa."
+                        }
+                        """.formatted(checksum)
+                ))
+                .andRespond(withSuccess(
+                        """
+                        {
+                            "owner_id": "11111111-1111-1111-1111-111111111111",
+                            "object_id": "22222222-2222-2222-2222-222222222222",
+                            "ai_job_id": "44444444-4444-4444-4444-444444444444",
+                            "index_version_id": "33333333-3333-3333-3333-333333333333",
+                            "attempt_number": 2,
+                            "filename": "cat.png",
+                            "document_checksum": "%s",
+                            "chunks_indexed": 3,
+                            "bytes_indexed": %d,
+                            "source_type": "image",
+                            "status": "COMPLETED"
+                        }
+                        """.formatted(checksum, descriptionBytes),
+                        MediaType.APPLICATION_JSON
+                ));
+
+        RagIndexingResponse response = ragClient.indexImageDescription(
+                description,
+                "cat.png",
+                OWNER_ID,
+                OBJECT_ID,
+                AI_JOB_ID,
+                VERSION_ID,
+                2,
+                checksum
+        );
+
+        assertEquals(OWNER_ID, response.ownerId());
+        assertEquals(OBJECT_ID, response.objectId());
+        assertEquals(AI_JOB_ID, response.aiJobId());
+        assertEquals(VERSION_ID, response.indexVersionId());
+        assertEquals(2, response.attemptNumber());
+        assertEquals("cat.png", response.filename());
+        assertEquals(checksum, response.documentChecksum());
+        assertEquals(3, response.chunksIndexed());
+        assertEquals(descriptionBytes, response.bytesIndexed());
+        assertEquals("image", response.sourceType());
+        assertEquals("COMPLETED", response.status());
+
+        server.verify();
+    }
+
+
+    @Test
+    void shouldRejectImageIndexingResponseWithDocumentSourceType() {
+
+        String description = "A cat sitting on a sofa.";
+        String checksum = "a".repeat(64);
+
+        long descriptionBytes = description
+                .getBytes(StandardCharsets.UTF_8)
+                .length;
+
+        server.expect(
+                once(),
+                requestTo(BASE_URL + "/api/v1/rag/images/index")
+        )
+                .andRespond(withSuccess(
+                        """
+                        {
+                            "owner_id": "11111111-1111-1111-1111-111111111111",
+                            "object_id": "22222222-2222-2222-2222-222222222222",
+                            "ai_job_id": "44444444-4444-4444-4444-444444444444",
+                            "index_version_id": "33333333-3333-3333-3333-333333333333",
+                            "attempt_number": 2,
+                            "filename": "cat.png",
+                            "document_checksum": "%s",
+                            "chunks_indexed": 3,
+                            "bytes_indexed": %d,
+                            "source_type": "document",
+                            "status": "COMPLETED"
+                        }
+                        """.formatted(checksum, descriptionBytes),
+                        MediaType.APPLICATION_JSON
+                ));
+
+        assertThrows(
+                IllegalStateException.class,
+                () -> ragClient.indexImageDescription(
+                        description,
+                        "cat.png",
+                        OWNER_ID,
+                        OBJECT_ID,
+                        AI_JOB_ID,
+                        VERSION_ID,
+                        2,
+                        checksum
+                )
+        );
+
+        server.verify();
+    }
+
+
+    @Test
+    void shouldRejectEmptyImageDescription() {
+
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> ragClient.indexImageDescription(
+                        "   ",
+                        "cat.png",
+                        OWNER_ID,
+                        OBJECT_ID,
+                        AI_JOB_ID,
+                        VERSION_ID,
+                        1,
+                        "a".repeat(64)
+                )
+        );
+    }
+
+
+    @Test
+    void shouldRejectInvalidImageChecksum() {
+
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> ragClient.indexImageDescription(
+                        "A cat sitting on a sofa.",
+                        "cat.png",
+                        OWNER_ID,
+                        OBJECT_ID,
+                        AI_JOB_ID,
+                        VERSION_ID,
+                        1,
+                        "invalid"
+                )
+        );
+    }
+
+
+    @Test
+    void shouldRejectImageIndexingWhenSharedTokenIsMissing() {
+
+        RagClient unconfiguredClient = new RagClient(
+                RestClient.builder()
+                        .baseUrl(BASE_URL)
+                        .build(),
+                ""
+        );
+
+        assertThrows(
+                IllegalStateException.class,
+                () -> unconfiguredClient.indexImageDescription(
+                        "A cat sitting on a sofa.",
+                        "cat.png",
+                        OWNER_ID,
+                        OBJECT_ID,
+                        AI_JOB_ID,
+                        VERSION_ID,
+                        1,
+                        "a".repeat(64)
+                )
+        );
+    }
+
     private String indexingResponse(
             int attemptNumber,
             String checksum,

@@ -43,6 +43,52 @@ class IndexDocumentResponse(BaseModel):
     status: Literal["COMPLETED"]
 
 
+class IndexImageRequest(BaseModel):
+    """Internal request containing a VLM-generated image description."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    owner_id: UUID
+    object_id: UUID
+    ai_job_id: UUID
+    index_version_id: UUID
+
+    attempt_number: int = Field(ge=1, strict=True)
+
+    filename: str = Field(min_length=1, max_length=255)
+
+    document_checksum: str = Field(
+        min_length=64,
+        max_length=64,
+        pattern=r"^[0-9a-fA-F]{64}$",
+    )
+
+    description: str = Field(
+        min_length=1,
+        max_length=100_000,
+    )
+
+
+class IndexImageResponse(BaseModel):
+    """Result returned after indexing an internal image description."""
+
+    owner_id: UUID
+    object_id: UUID
+    ai_job_id: UUID
+    index_version_id: UUID
+
+    attempt_number: int = Field(ge=1, strict=True)
+
+    filename: str
+    document_checksum: str
+
+    chunks_indexed: int = Field(ge=1)
+    bytes_indexed: int = Field(ge=1)
+
+    source_type: Literal["image"]
+    status: Literal["COMPLETED"]
+
+
 class PublishedIndexVersion(BaseModel):
     """One exact version/attempt pair published by StoreApp."""
 

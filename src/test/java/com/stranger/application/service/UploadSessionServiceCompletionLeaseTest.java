@@ -1,5 +1,6 @@
 package com.stranger.application.service;
 
+import com.stranger.application.ai.service.AiJobService;
 import com.stranger.application.domain.*;
 import com.stranger.application.exception.UploadCompletionLeaseLostException;
 import com.stranger.application.repository.StoredObjectRepository;
@@ -24,6 +25,7 @@ import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
@@ -56,6 +58,11 @@ class UploadSessionServiceCompletionLeaseTest {
     @Mock
     private ApplicationEventPublisher applicationEventPublisher;
 
+    @Mock
+    private AiJobService aiJobService;
+
+
+
     private UploadSessionService uploadSessionService;
 
     private UUID ownerId;
@@ -74,8 +81,8 @@ class UploadSessionServiceCompletionLeaseTest {
 
         // Create an object that has not completed its upload yet.
         object = new StoredObject(
-                "completion-test.bin",
-                "application/octet-stream",
+                "completion-test.png",
+                "image/png",
                 1024L,
                 ownerId,
                 StorageMode.DISTRIBUTED
@@ -114,7 +121,8 @@ class UploadSessionServiceCompletionLeaseTest {
                 new UploadSizeValidator(1073741824L),
                 1024L,
                 24L,
-                30L
+                30L,
+                aiJobService
         );
     }
 
@@ -234,6 +242,42 @@ class UploadSessionServiceCompletionLeaseTest {
 
         // The session must remain COMPLETING under B's token.
         assertCoordinatorBStillOwnsCompletion(owners);
+    }
+
+    @Test
+    void successfulImageCompletionQueuesInternalAnalysis() {
+
+        CompletionStartResult completion =
+                uploadSessionService.beginOrGetCompletion(
+                        uploadId,
+                        ownerId
+                );
+
+        UUID completionToken = completion.completionToken()
+                .orElseThrow();
+
+        when(objectRepository.findForUploadCompletion(object.getId()))
+                .thenReturn(Optional.of(object));
+
+        StoredObject completedObject =
+                uploadSessionService.finishDistributedCompletion(
+                        uploadId,
+                        completionToken,
+                        "c".repeat(64)
+                );
+
+        assertEquals(ObjectStatus.ACTIVE, completedObject.getStatus());
+
+        assertEquals(StorageMode.DISTRIBUTED, completedObject.getStorageMode());
+
+        assertEquals("c".repeat(64), completedObject.getChecksumSha256());
+
+        assertEquals(UploadStatus.COMPLETED, session.getStatus());
+
+        verify(aiJobService).queueImageAnalysisForActiveObject(
+                ownerId,
+                object.getId()
+        );
     }
 
 

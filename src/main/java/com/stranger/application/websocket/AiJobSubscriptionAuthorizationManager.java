@@ -3,6 +3,7 @@ package com.stranger.application.websocket;
 import com.stranger.application.ai.repository.AiJobRepository;
 import com.stranger.application.authentication.security.StoreAppUserPrincipal;
 import lombok.RequiredArgsConstructor;
+import org.springframework.messaging.Message;
 import org.springframework.security.authorization.AuthorizationDecision;
 import org.springframework.security.authorization.AuthorizationManager;
 import org.springframework.security.core.Authentication;
@@ -25,26 +26,21 @@ public class AiJobSubscriptionAuthorizationManager
             MessageAuthorizationContext<?> context
     ) {
 
-        // Get the currently authenticated WebSocket user.
         Authentication authentication = authenticationSupplier.get();
 
-        // Reject unauthenticated users and unexpected principal types.
+        // Only authenticated StoreApp users may subscribe.
         if (authentication == null
                 || !authentication.isAuthenticated()
-                || !(authentication.getPrincipal()
-                instanceof StoreAppUserPrincipal principal)) {
-
+                || !(authentication.getPrincipal() instanceof StoreAppUserPrincipal principal)) {
             return new AuthorizationDecision(false);
         }
 
-        // Extract the job UUID from /topic/ai-jobs/{jobId}.
         String jobIdValue = context.getVariables().get("jobId");
 
         if (jobIdValue == null) {
             return new AuthorizationDecision(false);
         }
 
-        // Convert the destination variable into a UUID.
         UUID jobId;
 
         try {
@@ -53,13 +49,12 @@ public class AiJobSubscriptionAuthorizationManager
             return new AuthorizationDecision(false);
         }
 
-        // Check ownership using both the job ID and authenticated user ID.
-        boolean ownsJob = aiJobRepository.findByIdAndOwnerId(
-                jobId,
-                principal.userId()
-        ).isPresent();
+        // The job must belong to this user and must not be an internal job.
+        boolean maySubscribe = aiJobRepository
+                .findByIdAndOwnerId(jobId, principal.userId())
+                .map(job -> job.getJobType() != null && !job.getJobType().isInternal())
+                .orElse(false);
 
-        // Only the owner is allowed to subscribe.
-        return new AuthorizationDecision(ownsJob);
+        return new AuthorizationDecision(maySubscribe);
     }
 }

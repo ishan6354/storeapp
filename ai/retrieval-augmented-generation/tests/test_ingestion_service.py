@@ -62,22 +62,18 @@ class FakeParserRegistry:
 
 class FakeChunker:
     """
-    Produces predefined chunks.
-
-    This keeps the tests focused on ingestion orchestration
-    rather than testing the actual chunking implementation again.
+    Produces predefined chunks and records supplied sections.
     """
 
     def __init__(self, chunks):
         self.chunks = chunks
+        self.received_sections = []
 
     def chunk_sections(self, sections):
 
-        # Consume the parser output just as the real chunker does.
-        list(sections)
+        self.received_sections = list(sections)
 
         yield from self.chunks
-
 
 # ================================================================
 # FAKE EMBEDDING SERVICE
@@ -129,22 +125,20 @@ class FakeFailingEmbeddingService(FakeEmbeddingService):
 
 class FakeVectorStore:
     """
-    Simulates Qdrant storage.
-
-    Records the chunks and manifest version ID received
-    by the ingestion service.
+    Simulates Qdrant storage and records indexing arguments.
     """
 
     def __init__(self, fail_upsert=False):
 
         self.upsert_batch_size = 2
-
         self.fail_upsert = fail_upsert
 
         self.received_chunks = []
-
         self.received_index_version_id = None
         self.received_attempt_number = None
+        self.received_source_type = None
+        self.received_filename = None
+        self.received_document_checksum = None
 
     def upsert_chunks(
             self,
@@ -159,22 +153,21 @@ class FakeVectorStore:
     ):
 
         if self.fail_upsert:
-
             raise RuntimeError(
                 "Simulated Qdrant failure."
             )
 
         self.received_index_version_id = index_version_id
         self.received_attempt_number = attempt_number
+        self.received_source_type = source_type
+        self.received_filename = filename
+        self.received_document_checksum = document_checksum
 
-        # Consume the iterable, simulating Qdrant receiving
-        # and processing all the embedded chunks.
         self.received_chunks = list(
             chunks_with_embeddings
         )
 
         return len(self.received_chunks)
-
 
 # ================================================================
 # INGESTION SERVICE TESTS
@@ -489,6 +482,376 @@ class IngestionServiceTests(unittest.TestCase):
             [],
         )
 
+
+
+    # ============================================================
+    # IMAGE DESCRIPTION INDEXING
+    # ============================================================
+
+    def test_successfully_indexes_image_description(self):
+
+        description = (
+            "A domestic cat sitting comfortably on a sofa."
+        )
+
+        result = self.service.ingest_image_description(
+            owner_id="owner-123",
+            object_id="object-456",
+            index_version_id=self.index_version_id,
+            filename="cat.png",
+            description=description,
+            expected_checksum=self.checksum,
+            attempt_number=2,
+        )
+
+        self.assertEqual(result.owner_id, "owner-123")
+        self.assertEqual(result.object_id, "object-456")
+        self.assertEqual(
+            result.index_version_id,
+            self.index_version_id,
+        )
+        self.assertEqual(result.filename, "cat.png")
+        self.assertEqual(
+            result.document_checksum,
+            self.checksum,
+        )
+        self.assertEqual(result.attempt_number, 2)
+        self.assertEqual(result.chunks_indexed, 5)
+        self.assertEqual(
+            result.bytes_indexed,
+            len(description.encode("utf-8")),
+        )
+        self.assertEqual(result.source_type, "image")
+
+        # The description must be passed to the chunker.
+        self.assertEqual(
+            len(self.chunker.received_sections),
+            1,
+        )
+        self.assertEqual(
+            self.chunker.received_sections[0].text,
+            description,
+        )
+
+        # Qdrant must receive an image indexing identity.
+        self.assertEqual(
+            self.vector_store.received_source_type,
+            "image",
+        )
+        self.assertEqual(
+            self.vector_store.received_filename,
+            "cat.png",
+        )
+        self.assertEqual(
+            self.vector_store.received_document_checksum,
+            self.checksum,
+        )
+        self.assertEqual(
+            self.vector_store.received_attempt_number,
+            2,
+        )
+
+        self.assertEqual(
+            len(self.vector_store.received_chunks),
+            5,
+        )
+
+    def test_empty_image_description_is_rejected(self):
+
+        with self.assertRaises(ValueError):
+
+            self.service.ingest_image_description(
+                owner_id="owner-123",
+                object_id="object-456",
+                index_version_id=self.index_version_id,
+                filename="cat.png",
+                description="   ",
+                expected_checksum=self.checksum,
+            )
+
+        self.assertEqual(
+            self.vector_store.received_chunks,
+            [],
+        )
+
+    def test_invalid_image_checksum_is_rejected(self):
+
+        with self.assertRaises(ValueError):
+
+            self.service.ingest_image_description(
+                owner_id="owner-123",
+                object_id="object-456",
+                index_version_id=self.index_version_id,
+                filename="cat.png",
+                description="A cat sitting on a sofa.",
+                expected_checksum="invalid",
+            )
+
+        self.assertEqual(
+            self.vector_store.received_chunks,
+            [],
+        )
+
+    def test_invalid_image_attempt_number_is_rejected(self):
+
+        with self.assertRaises(ValueError):
+
+            self.service.ingest_image_description(
+                owner_id="owner-123",
+                object_id="object-456",
+                index_version_id=self.index_version_id,
+                filename="cat.png",
+                description="A cat sitting on a sofa.",
+                expected_checksum=self.checksum,
+                attempt_number=0,
+            )
+
+        self.assertEqual(
+            self.vector_store.received_chunks,
+            [],
+        )
+
+    def test_invalid_image_filename_is_rejected(self):
+
+        with self.assertRaises(ValueError):
+
+            self.service.ingest_image_description(
+                owner_id="owner-123",
+                object_id="object-456",
+                index_version_id=self.index_version_id,
+                filename="../cat.png",
+                description="A cat sitting on a sofa.",
+                expected_checksum=self.checksum,
+            )
+
+        self.assertEqual(
+            self.vector_store.received_chunks,
+            [],
+        )
+
+    def test_image_description_embedding_failure_propagates(self):
+
+        self.service.embedding_service = (
+            FakeFailingEmbeddingService(
+                batch_size=2
+            )
+        )
+
+        with self.assertRaises(RuntimeError):
+
+            self.service.ingest_image_description(
+                owner_id="owner-123",
+                object_id="object-456",
+                index_version_id=self.index_version_id,
+                filename="cat.png",
+                description="A cat sitting on a sofa.",
+                expected_checksum=self.checksum,
+            )
+
+        self.assertEqual(
+            self.vector_store.received_chunks,
+            [],
+        )
+
+    def test_image_description_qdrant_failure_propagates(self):
+
+        self.vector_store.fail_upsert = True
+
+        with self.assertRaises(RuntimeError):
+
+            self.service.ingest_image_description(
+                owner_id="owner-123",
+                object_id="object-456",
+                index_version_id=self.index_version_id,
+                filename="cat.png",
+                description="A cat sitting on a sofa.",
+                expected_checksum=self.checksum,
+            )
+
+
+    # ============================================================
+    # IMAGE DESCRIPTION INDEXING
+    # ============================================================
+
+    def test_successfully_indexes_image_description(self):
+
+        description = (
+            "A domestic cat sitting comfortably on a sofa."
+        )
+
+        result = self.service.ingest_image_description(
+            owner_id="owner-123",
+            object_id="object-456",
+            index_version_id=self.index_version_id,
+            filename="cat.png",
+            description=description,
+            expected_checksum=self.checksum,
+            attempt_number=2,
+        )
+
+        self.assertEqual(result.owner_id, "owner-123")
+        self.assertEqual(result.object_id, "object-456")
+        self.assertEqual(
+            result.index_version_id,
+            self.index_version_id,
+        )
+        self.assertEqual(result.filename, "cat.png")
+        self.assertEqual(
+            result.document_checksum,
+            self.checksum,
+        )
+        self.assertEqual(result.attempt_number, 2)
+        self.assertEqual(result.chunks_indexed, 5)
+        self.assertEqual(
+            result.bytes_indexed,
+            len(description.encode("utf-8")),
+        )
+        self.assertEqual(result.source_type, "image")
+
+        # The description must be passed to the chunker.
+        self.assertEqual(
+            len(self.chunker.received_sections),
+            1,
+        )
+        self.assertEqual(
+            self.chunker.received_sections[0].text,
+            description,
+        )
+
+        # Qdrant must receive an image indexing identity.
+        self.assertEqual(
+            self.vector_store.received_source_type,
+            "image",
+        )
+        self.assertEqual(
+            self.vector_store.received_filename,
+            "cat.png",
+        )
+        self.assertEqual(
+            self.vector_store.received_document_checksum,
+            self.checksum,
+        )
+        self.assertEqual(
+            self.vector_store.received_attempt_number,
+            2,
+        )
+
+        self.assertEqual(
+            len(self.vector_store.received_chunks),
+            5,
+        )
+
+    def test_empty_image_description_is_rejected(self):
+
+        with self.assertRaises(ValueError):
+
+            self.service.ingest_image_description(
+                owner_id="owner-123",
+                object_id="object-456",
+                index_version_id=self.index_version_id,
+                filename="cat.png",
+                description="   ",
+                expected_checksum=self.checksum,
+            )
+
+        self.assertEqual(
+            self.vector_store.received_chunks,
+            [],
+        )
+
+    def test_invalid_image_checksum_is_rejected(self):
+
+        with self.assertRaises(ValueError):
+
+            self.service.ingest_image_description(
+                owner_id="owner-123",
+                object_id="object-456",
+                index_version_id=self.index_version_id,
+                filename="cat.png",
+                description="A cat sitting on a sofa.",
+                expected_checksum="invalid",
+            )
+
+        self.assertEqual(
+            self.vector_store.received_chunks,
+            [],
+        )
+
+    def test_invalid_image_attempt_number_is_rejected(self):
+
+        with self.assertRaises(ValueError):
+
+            self.service.ingest_image_description(
+                owner_id="owner-123",
+                object_id="object-456",
+                index_version_id=self.index_version_id,
+                filename="cat.png",
+                description="A cat sitting on a sofa.",
+                expected_checksum=self.checksum,
+                attempt_number=0,
+            )
+
+        self.assertEqual(
+            self.vector_store.received_chunks,
+            [],
+        )
+
+    def test_invalid_image_filename_is_rejected(self):
+
+        with self.assertRaises(ValueError):
+
+            self.service.ingest_image_description(
+                owner_id="owner-123",
+                object_id="object-456",
+                index_version_id=self.index_version_id,
+                filename="../cat.png",
+                description="A cat sitting on a sofa.",
+                expected_checksum=self.checksum,
+            )
+
+        self.assertEqual(
+            self.vector_store.received_chunks,
+            [],
+        )
+
+    def test_image_description_embedding_failure_propagates(self):
+
+        self.service.embedding_service = (
+            FakeFailingEmbeddingService(
+                batch_size=2
+            )
+        )
+
+        with self.assertRaises(RuntimeError):
+
+            self.service.ingest_image_description(
+                owner_id="owner-123",
+                object_id="object-456",
+                index_version_id=self.index_version_id,
+                filename="cat.png",
+                description="A cat sitting on a sofa.",
+                expected_checksum=self.checksum,
+            )
+
+        self.assertEqual(
+            self.vector_store.received_chunks,
+            [],
+        )
+
+    def test_image_description_qdrant_failure_propagates(self):
+
+        self.vector_store.fail_upsert = True
+
+        with self.assertRaises(RuntimeError):
+
+            self.service.ingest_image_description(
+                owner_id="owner-123",
+                object_id="object-456",
+                index_version_id=self.index_version_id,
+                filename="cat.png",
+                description="A cat sitting on a sofa.",
+                expected_checksum=self.checksum,
+            )
 
 if __name__ == "__main__":
     unittest.main()

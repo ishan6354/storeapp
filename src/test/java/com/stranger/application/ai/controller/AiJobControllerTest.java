@@ -144,23 +144,23 @@ class AiJobControllerTest {
     void shouldCreateAiJobSuccessfully() throws Exception {
 
         String jobParameters =
-                "{\"question\":\"Describe this image\"}";
+                "{\"prompt\":\"A mountain landscape\"}";
 
         String requestBody = """
-                {
-                    "jobType": "IMAGE_ANALYSIS",
-                    "inputObjectId": "%s",
-                    "parameters": {
-                        "question": "Describe this image"
-                    }
-                }
-                """.formatted(OBJECT_ID);
+        {
+            "jobType": "IMAGE_GENERATION",
+            "inputObjectId": null,
+            "parameters": {
+                "prompt": "A mountain landscape"
+            }
+        }
+        """;
 
 
         AiJob job = new AiJob(
                 OWNER_ID,
-                AiJobType.IMAGE_ANALYSIS,
-                OBJECT_ID,
+                AiJobType.IMAGE_GENERATION,
+                null,
                 jobParameters,
                 3
         );
@@ -168,8 +168,8 @@ class AiJobControllerTest {
 
         when(aiJobService.createJob(
                 OWNER_ID,
-                AiJobType.IMAGE_ANALYSIS,
-                OBJECT_ID,
+                AiJobType.IMAGE_GENERATION,
+                null,
                 jobParameters
         )).thenReturn(job);
 
@@ -196,13 +196,13 @@ class AiJobControllerTest {
                         .value(job.getId().toString()))
 
                 .andExpect(jsonPath("$.jobType")
-                        .value("IMAGE_ANALYSIS"))
+                        .value("IMAGE_GENERATION"))
 
                 .andExpect(jsonPath("$.status")
                         .value("QUEUED"))
 
                 .andExpect(jsonPath("$.inputObjectId")
-                        .value(OBJECT_ID.toString()))
+                        .value((Object) null))
 
                 .andExpect(jsonPath("$.progressPercent")
                         .value(0));
@@ -211,8 +211,8 @@ class AiJobControllerTest {
         // Verify that the authenticated user's ID was used.
         verify(aiJobService).createJob(
                 OWNER_ID,
-                AiJobType.IMAGE_ANALYSIS,
-                OBJECT_ID,
+                AiJobType.IMAGE_GENERATION,
+                null,
                 jobParameters
         );
     }
@@ -247,7 +247,7 @@ class AiJobControllerTest {
                         .value("QUEUED"))
 
                 .andExpect(jsonPath("$.jobType")
-                        .value("IMAGE_ANALYSIS"));
+                        .value("RAG_QUESTION"));
 
 
         verify(aiJobService).getJob(
@@ -443,7 +443,7 @@ class AiJobControllerTest {
 
         return new AiJob(
                 OWNER_ID,
-                AiJobType.IMAGE_ANALYSIS,
+                AiJobType.RAG_QUESTION,
                 OBJECT_ID,
                 "{}",
                 3

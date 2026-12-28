@@ -2,6 +2,7 @@ package com.stranger.application.service;
 
 import com.stranger.application.ai.rag.service.RagObjectDeletionService;
 
+import com.stranger.application.ai.service.AiJobService;
 import com.stranger.application.cache.ObjectMetadataCacheService;
 import com.stranger.application.config.StorageNodeProperties;
 import com.stranger.application.metrics.StoreAppMetrics;
@@ -268,7 +269,8 @@ class ObjectDeletionRecoveryLifecycleIntegrationTest {
                 heartbeatService,
                 mock(StoreAppMetrics.class),
                 ragObjectDeletionService,
-                new UploadSizeValidator(1073741824L)
+                new UploadSizeValidator(1073741824L),
+                mock(AiJobService.class)
         );
 
 

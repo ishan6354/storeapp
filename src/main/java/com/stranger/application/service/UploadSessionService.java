@@ -1,5 +1,6 @@
 package com.stranger.application.service;
 
+import com.stranger.application.ai.service.AiJobService;
 import com.stranger.application.cache.ObjectMetadataChangedEvent;
 
 import com.stranger.application.domain.*;
@@ -56,6 +57,9 @@ public class UploadSessionService {
 
     @Value("${storeapp.upload.completion-lease-minutes:30}")
     private final long completionLeaseMinutes;
+
+    // Creates internal VLM analysis jobs after successful image uploads.
+    private final AiJobService aiJobService;
 
     // Initialize a new multipart upload.
     @Transactional
@@ -306,6 +310,20 @@ public class UploadSessionService {
 
         objectRepository.saveAndFlush(object);
         sessionRepository.saveAndFlush(session);
+
+
+        /*
+         * Queue internal VLM analysis for successfully completed images.
+         *
+         * The AI job is created inside this transaction, so object
+         * activation, upload completion, and job creation commit together.
+         *
+         * Non-image uploads are ignored by AiJobService.
+         */
+        aiJobService.queueImageAnalysisForActiveObject(
+                object.getOwnerId(),
+                object.getId()
+        );
 
         applicationEventPublisher.publishEvent(
                 new ObjectMetadataChangedEvent(object.getId())

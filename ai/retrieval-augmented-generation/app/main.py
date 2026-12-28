@@ -29,6 +29,8 @@ from app.schemas import (
     DeleteIndexVersionRequest,
     DeleteIndexVersionResponse,
     IndexDocumentResponse,
+    IndexImageRequest,
+    IndexImageResponse,
     RetrievalRequest,
     RetrievalResponse,
     AnswerRequest,
@@ -588,6 +590,119 @@ def index_document(
 
 
 # ================================================================
+# ================================================================
+# IMAGE DESCRIPTION INDEXING
+# ================================================================
+
+@app.post(
+    "/api/v1/rag/images/index",
+    response_model=IndexImageResponse,
+)
+def index_image_description(
+        body: IndexImageRequest,
+        request: Request,
+        _: None = Depends(require_internal_service),
+):
+    """
+    Index an internally generated VLM image description.
+
+    Only the description and trusted StoreApp metadata are received.
+    The original image is never uploaded or downloaded here.
+
+    The description remains internal and is never included in
+    the response.
+    """
+
+    try:
+
+        with request.app.state.indexing_lifecycle.indexing(
+            str(body.index_version_id),
+            body.attempt_number,
+        ):
+
+            result = (
+                request.app.state.ingestion_service
+                .ingest_image_description(
+                    owner_id=str(body.owner_id),
+                    object_id=str(body.object_id),
+                    index_version_id=str(body.index_version_id),
+                    filename=body.filename,
+                    description=body.description,
+                    expected_checksum=body.document_checksum,
+                    attempt_number=body.attempt_number,
+                )
+            )
+
+    except IndexingVersionTerminal as exception:
+
+        raise HTTPException(
+            status_code=409,
+            detail="This indexing version is permanently terminal.",
+        ) from exception
+
+    except IndexingAttemptStale as exception:
+
+        raise HTTPException(
+            status_code=409,
+            detail=str(exception),
+        ) from exception
+
+    except IndexingLifecycleUnavailable as exception:
+
+        logger.exception(
+            "Image indexing lifecycle coordination is unavailable."
+        )
+
+        raise HTTPException(
+            status_code=503,
+            detail="Indexing lifecycle coordination is unavailable.",
+        ) from exception
+
+    except (IngestionServiceError, ValueError) as exception:
+
+        logger.warning(
+            "Image indexing request was rejected: %s",
+            exception,
+        )
+
+        raise HTTPException(
+            status_code=422,
+            detail=str(exception),
+        ) from exception
+
+    except VectorStoreError as exception:
+
+        logger.exception("Qdrant image indexing failed.")
+
+        raise HTTPException(
+            status_code=503,
+            detail="Image indexing storage is temporarily unavailable.",
+        ) from exception
+
+    except Exception as exception:
+
+        logger.exception("Unexpected image indexing failure.")
+
+        raise HTTPException(
+            status_code=503,
+            detail="Image indexing is temporarily unavailable.",
+        ) from exception
+
+    return IndexImageResponse(
+        owner_id=body.owner_id,
+        object_id=body.object_id,
+        ai_job_id=body.ai_job_id,
+        index_version_id=body.index_version_id,
+        attempt_number=result.attempt_number,
+        filename=result.filename,
+        document_checksum=result.document_checksum,
+        chunks_indexed=result.chunks_indexed,
+        bytes_indexed=result.bytes_indexed,
+        source_type="image",
+        status="COMPLETED",
+    )
+
+
 # DOCUMENT RETRIEVAL
 # ================================================================
 

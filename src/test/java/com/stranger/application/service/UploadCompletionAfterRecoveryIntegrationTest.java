@@ -1,5 +1,6 @@
 package com.stranger.application.service;
 
+import com.stranger.application.ai.service.AiJobService;
 import com.stranger.application.domain.ObjectStatus;
 import com.stranger.application.domain.StorageMode;
 import com.stranger.application.domain.StoredObject;
@@ -28,6 +29,7 @@ import org.springframework.boot.data.jpa.test.autoconfigure.DataJpaTest;
 import org.springframework.boot.jdbc.test.autoconfigure.AutoConfigureTestDatabase;
 import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.transaction.annotation.Propagation;
@@ -153,6 +155,10 @@ class UploadCompletionAfterRecoveryIntegrationTest {
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
+
+    // AI integration is outside this upload-recovery test.
+    @MockitoBean
+    private AiJobService aiJobService;
 
 
     // =========================================================

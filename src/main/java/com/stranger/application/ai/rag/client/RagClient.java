@@ -14,6 +14,7 @@ import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -332,13 +333,161 @@ public class RagClient {
                     attemptNumber,
                     filename,
                     normalizedChecksum,
-                    expectedBytes
+                    expectedBytes,
+                    "document"
             );
 
         } catch (RestClientException exception) {
 
             throw new IllegalStateException(
                     "Unable to index the document using Python RAG.",
+                    exception
+            );
+        }
+    }
+
+    /**
+     * Sends an internally generated VLM description to Python RAG.
+     *
+     * The original image is never downloaded or uploaded by this method.
+     * Only the internal description and trusted StoreApp metadata are sent.
+     */
+    public RagIndexingResponse indexImageDescription(
+            String description,
+            String filename,
+            UUID ownerId,
+            UUID objectId,
+            UUID aiJobId,
+            UUID indexVersionId,
+            int attemptNumber,
+            String imageChecksum
+    ) {
+
+        if (!isConfigured()) {
+            throw new IllegalStateException(
+                    "STOREAPP_RAG_SHARED_TOKEN is not configured."
+            );
+        }
+
+        if (ownerId == null
+                || objectId == null
+                || aiJobId == null
+                || indexVersionId == null) {
+
+            throw new IllegalArgumentException(
+                    "All image-indexing identifiers are required."
+            );
+        }
+
+        if (attemptNumber < 1) {
+            throw new IllegalArgumentException(
+                    "Image indexing attempt number must be positive."
+            );
+        }
+
+        if (filename == null
+                || filename.isBlank()
+                || filename.length() > 255
+                || filename.equals(".")
+                || filename.equals("..")
+                || filename.contains("/")
+                || filename.contains("\\")
+                || filename.indexOf('\0') >= 0
+                || filename.indexOf('\r') >= 0
+                || filename.indexOf('\n') >= 0) {
+
+            throw new IllegalArgumentException(
+                    "Invalid original image filename."
+            );
+        }
+
+        if (imageChecksum == null
+                || !imageChecksum.matches("[0-9a-fA-F]{64}")) {
+
+            throw new IllegalArgumentException(
+                    "A valid SHA-256 image checksum is required."
+            );
+        }
+
+        if (description == null) {
+            throw new IllegalArgumentException(
+                    "VLM image description is required."
+            );
+        }
+
+        // Normalize before calculating bytes because Python also strips it.
+        String normalizedDescription = description.strip();
+
+        if (normalizedDescription.isBlank()) {
+            throw new IllegalArgumentException(
+                    "VLM image description cannot be empty."
+            );
+        }
+
+        if (normalizedDescription.codePointCount(
+                0,
+                normalizedDescription.length()
+        ) > 100_000) {
+
+            throw new IllegalArgumentException(
+                    "VLM image description exceeds the permitted size."
+            );
+        }
+
+        long descriptionBytes = normalizedDescription
+                .getBytes(StandardCharsets.UTF_8)
+                .length;
+
+        if (descriptionBytes <= 0) {
+            throw new IllegalArgumentException(
+                    "VLM image description cannot be empty."
+            );
+        }
+
+        String normalizedChecksum =
+                imageChecksum.toLowerCase(Locale.ROOT);
+
+        Map<String, Object> requestBody = new LinkedHashMap<>();
+
+        requestBody.put("owner_id", ownerId.toString());
+        requestBody.put("object_id", objectId.toString());
+        requestBody.put("ai_job_id", aiJobId.toString());
+        requestBody.put("index_version_id", indexVersionId.toString());
+        requestBody.put("attempt_number", attemptNumber);
+        requestBody.put("filename", filename);
+        requestBody.put("document_checksum", normalizedChecksum);
+        requestBody.put("description", normalizedDescription);
+
+        try {
+
+            JsonNode response = indexingRestClient.post()
+                    .uri("/api/v1/rag/images/index")
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .header(
+                            "Authorization",
+                            "Bearer " + sharedToken
+                    )
+                    .body(requestBody)
+                    .retrieve()
+                    .body(JsonNode.class);
+
+            return parseIndexingResponse(
+                    response,
+                    ownerId,
+                    objectId,
+                    aiJobId,
+                    indexVersionId,
+                    attemptNumber,
+                    filename,
+                    normalizedChecksum,
+                    descriptionBytes,
+                    "image"
+            );
+
+        } catch (RestClientException exception) {
+
+            throw new IllegalStateException(
+                    "Unable to index the image description using Python RAG.",
                     exception
             );
         }
@@ -356,7 +505,8 @@ public class RagClient {
             int expectedAttemptNumber,
             String expectedFilename,
             String expectedChecksum,
-            long expectedBytes
+            long expectedBytes,
+            String expectedSourceType
     ) {
 
         if (response == null) {
@@ -406,23 +556,23 @@ public class RagClient {
 
         if (!expectedFilename.equals(filename)) {
             throw invalidIndexingResponse(
-                    "Returned filename does not match the uploaded document."
+                    "Returned filename does not match the indexed object."
             );
         }
 
         if (!expectedChecksum.equalsIgnoreCase(checksum)) {
             throw invalidIndexingResponse(
-                    "Returned checksum does not match the uploaded document."
+                    "Returned checksum does not match the indexed object."
             );
         }
 
         if (bytesIndexed != expectedBytes) {
             throw invalidIndexingResponse(
-                    "Returned document size does not match StoreApp metadata."
+                    "Returned indexed byte count does not match the submitted content."
             );
         }
 
-        if (!"document".equals(sourceType)) {
+        if (!expectedSourceType.equals(sourceType)) {
             throw invalidIndexingResponse(
                     "Unexpected indexing source type."
             );

@@ -2,18 +2,36 @@ package com.stranger.application.ai.domain;
 
 /**
  * Defines the AI operations supported by StoreApp.
+ *
+ * Some operations are internal pipeline operations and
+ * must never be requested directly through the public API.
  */
 public enum AiJobType {
 
-    // Vision-Language Model image understanding.
+    // INTERNAL: Generate image descriptions using the local VLM.
     IMAGE_ANALYSIS,
 
-    // Extract and index documents for RAG.
+    // INTERNAL: Embed VLM descriptions and index them in Qdrant.
+    IMAGE_INDEXING,
+
+    // PUBLIC: Extract and index documents for RAG.
     DOCUMENT_INDEXING,
 
-    // Answer questions using retrieved document context.
+    // PUBLIC: Answer questions using retrieved document context.
     RAG_QUESTION,
 
-    // Generate images using Stable Diffusion.
-    IMAGE_GENERATION
+    // PUBLIC: Generate images using Stable Diffusion.
+    IMAGE_GENERATION;
+
+    /**
+     * Returns whether this job is an internal backend operation.
+     *
+     * Internal jobs must not be created, listed, retrieved,
+     * or cancelled through the public AI job API.
+     */
+    public boolean isInternal() {
+
+        return this == IMAGE_ANALYSIS
+                || this == IMAGE_INDEXING;
+    }
 }

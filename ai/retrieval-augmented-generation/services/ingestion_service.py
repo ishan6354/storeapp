@@ -5,8 +5,10 @@ import re
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
+from uuid import UUID
 from typing import Iterable, Iterator
 
+from parsers.base import ExtractedSection
 from parsers.registry import DocumentParserRegistry
 from services.embedding_service import EmbeddingService
 from services.vector_store import VectorStore
@@ -293,6 +295,171 @@ class IngestionService:
             bytes_indexed=document_size,
             source_type=source_type,
         )
+    def ingest_image_description(
+            self,
+            owner_id: str,
+            object_id: str,
+            index_version_id: str,
+            filename: str,
+            description: str,
+            expected_checksum: str,
+            attempt_number: int = 1,
+    ) -> IngestionResult:
+        """
+        Index an internally generated VLM image description.
+
+        The original image is not uploaded or parsed again.
+        Its StoreApp checksum remains the indexing identity.
+
+        The description is chunked, embedded and stored in Qdrant
+        using source_type="image".
+        """
+
+        # --------------------------------------------------------
+        # 1. VALIDATE IMAGE IDENTITY
+        # --------------------------------------------------------
+
+        if not isinstance(owner_id, str) or not owner_id.strip():
+            raise ValueError("Image owner ID is required.")
+
+        if not isinstance(object_id, str) or not object_id.strip():
+            raise ValueError("Image object ID is required.")
+
+        if not isinstance(index_version_id, str):
+            raise ValueError("Index version ID is required.")
+
+        try:
+            UUID(index_version_id)
+        except (ValueError, TypeError, AttributeError) as exception:
+            raise ValueError(
+                "Index version ID must be a valid UUID."
+            ) from exception
+
+        if (
+                isinstance(attempt_number, bool)
+                or not isinstance(attempt_number, int)
+                or attempt_number < 1
+        ):
+            raise ValueError(
+                "Attempt number must be a positive integer."
+            )
+
+        # --------------------------------------------------------
+        # 2. VALIDATE ORIGINAL IMAGE FILENAME
+        # --------------------------------------------------------
+
+        if (
+                not isinstance(filename, str)
+                or not filename.strip()
+                or len(filename) > 255
+                or filename in {".", ".."}
+                or "/" in filename
+                or "\\" in filename
+                or "\x00" in filename
+                or "\r" in filename
+                or "\n" in filename
+        ):
+            raise ValueError("A valid original image filename is required.")
+
+        # --------------------------------------------------------
+        # 3. VALIDATE INTERNAL VLM DESCRIPTION
+        # --------------------------------------------------------
+
+        if not isinstance(description, str):
+            raise ValueError("Image description must be text.")
+
+        description = description.strip()
+
+        if not description:
+            raise ValueError("Image description cannot be empty.")
+
+        if len(description) > 100_000:
+            raise ValueError(
+                "Image description exceeds the permitted size."
+            )
+
+        # --------------------------------------------------------
+        # 4. VALIDATE ORIGINAL IMAGE CHECKSUM
+        # --------------------------------------------------------
+
+        if not isinstance(expected_checksum, str):
+            raise ValueError("Image checksum is required.")
+
+        expected_checksum = expected_checksum.strip().lower()
+
+        if not re.fullmatch(r"[0-9a-f]{64}", expected_checksum):
+            raise ValueError(
+                "Expected image checksum must be a SHA-256 hash."
+            )
+
+        logger.info(
+            "Starting image-description indexing. Object ID: %s, "
+            "Version ID: %s, Attempt: %s",
+            object_id,
+            index_version_id,
+            attempt_number,
+        )
+
+        # --------------------------------------------------------
+        # 5. CONVERT DESCRIPTION INTO SEARCHABLE CHUNKS
+        # --------------------------------------------------------
+
+        section = ExtractedSection(
+            text=description,
+            metadata={
+                "type": "image_description",
+            },
+        )
+
+        chunks = self.chunker.chunk_sections([section])
+
+        # --------------------------------------------------------
+        # 6. GENERATE EMBEDDINGS AND STORE IN QDRANT
+        # --------------------------------------------------------
+
+        chunks_with_embeddings = self._iter_chunks_with_embeddings(
+            chunks
+        )
+
+        indexed_count = self.vector_store.upsert_chunks(
+            owner_id=owner_id,
+            object_id=object_id,
+            index_version_id=index_version_id,
+            document_checksum=expected_checksum,
+            filename=filename,
+            chunks_with_embeddings=chunks_with_embeddings,
+            source_type="image",
+            attempt_number=attempt_number,
+        )
+
+        if indexed_count <= 0:
+            raise IngestionServiceError(
+                "Image description produced no searchable chunks."
+            )
+
+        description_bytes = len(
+            description.encode("utf-8")
+        )
+
+        logger.info(
+            "Successfully indexed image description. "
+            "Object ID: %s, Chunks: %s",
+            object_id,
+            indexed_count,
+        )
+
+        return IngestionResult(
+            owner_id=owner_id,
+            object_id=object_id,
+            index_version_id=index_version_id,
+            attempt_number=attempt_number,
+            filename=filename,
+            document_checksum=expected_checksum,
+            chunks_indexed=indexed_count,
+            bytes_indexed=description_bytes,
+            source_type="image",
+        )
+
     def _iter_chunks_with_embeddings(
             self,
             chunks: Iterable[DocumentChunk],

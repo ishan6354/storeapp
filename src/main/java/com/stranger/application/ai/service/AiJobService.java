@@ -34,6 +34,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
+import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.UUID;
@@ -154,6 +155,155 @@ public class AiJobService {
             UUID inputObjectId,
             String requestPayload
     ) {
+        return createJob(
+                ownerId,
+                jobType,
+                inputObjectId,
+                requestPayload,
+                false
+        );
+    }
+
+
+    /**
+     * Creates an image-analysis job for the internal backend pipeline.
+     *
+     * This method is called by backend upload-processing services,
+     * never by the public AI job controller.
+     */
+    @Transactional
+    public AiJob createInternalImageAnalysisJob(
+            UUID ownerId,
+            UUID inputObjectId
+    ) {
+        return createJob(
+                ownerId,
+                AiJobType.IMAGE_ANALYSIS,
+                inputObjectId,
+                "{}",
+                true
+        );
+    }
+
+    /**
+     * Activates a successfully uploaded local object and queues
+     * VLM analysis when the uploaded object is an image.
+     *
+     * Both operations occur in one database transaction:
+     *
+     * 1. Lock the object.
+     * 2. Verify that it is still UPLOADING.
+     * 3. Mark it ACTIVE.
+     * 4. Create IMAGE_ANALYSIS when it is an image.
+     *
+     * This prevents an ACTIVE image from being committed without
+     * its corresponding internal analysis job.
+     */
+    @Transactional
+    public StoredObject activateLocalUploadAndQueueImageAnalysis(
+            UUID ownerId,
+            UUID objectId,
+            String checksum
+    ) {
+
+        if (ownerId == null || objectId == null) {
+            throw new InvalidRequestException(
+                    "Object owner and ID are required."
+            );
+        }
+
+        StoredObject object = objectRepository
+                .findForAiJobCreation(objectId, ownerId)
+                .orElseThrow(() ->
+                        new ObjectNotFoundException(objectId)
+                );
+
+        if (object.getStatus() != ObjectStatus.UPLOADING) {
+            throw new ObjectStateConflictException(
+                    "Object is not in UPLOADING state."
+            );
+        }
+
+        // Activate the object only after its physical upload succeeds.
+        object.markActive(checksum);
+
+        StoredObject activatedObject =
+                objectRepository.saveAndFlush(object);
+
+        // Only images enter the internal VLM pipeline.
+        String contentType = activatedObject.getContentType();
+
+        if (contentType != null
+                && contentType.toLowerCase(Locale.ROOT)
+                .startsWith("image/")) {
+
+            createInternalImageAnalysisJob(ownerId, objectId);
+        }
+
+        return activatedObject;
+    }
+
+
+
+    /**
+     * Queues internal VLM analysis for an already ACTIVE object.
+     *
+     * Used by distributed multipart completion.
+     *
+     * The object is locked and revalidated before the job is created.
+     * The caller's transaction ensures that job creation commits
+     * together with multipart upload completion.
+     */
+    @Transactional
+    public void queueImageAnalysisForActiveObject(
+            UUID ownerId,
+            UUID objectId
+    ) {
+
+        if (ownerId == null || objectId == null) {
+            throw new InvalidRequestException(
+                    "Object owner and ID are required."
+            );
+        }
+
+        StoredObject object = objectRepository
+                .findForAiJobCreation(objectId, ownerId)
+                .orElseThrow(() ->
+                        new ObjectNotFoundException(objectId)
+                );
+
+        if (object.getStatus() != ObjectStatus.ACTIVE) {
+            throw new ObjectStateConflictException(
+                    "Image analysis requires an ACTIVE object."
+            );
+        }
+
+        String contentType = object.getContentType();
+
+        // Do not send documents or other files to the VLM.
+        if (contentType == null
+                || !contentType.toLowerCase(Locale.ROOT)
+                .startsWith("image/")) {
+            return;
+        }
+
+        createInternalImageAnalysisJob(ownerId, objectId);
+    }
+
+
+    /**
+     * Shared job creation implementation.
+     *
+     * Both public and internal creation use the same ownership,
+     * object-status, and input validation.
+     */
+    private AiJob createJob(
+            UUID ownerId,
+            AiJobType jobType,
+            UUID inputObjectId,
+            String requestPayload,
+            boolean internalPipeline
+    ) {
 
         // --------------------------------------------------------
         // STEP 1: VALIDATE REQUEST IDENTIFIERS
@@ -170,6 +320,23 @@ public class AiJobService {
 
             throw new InvalidRequestException(
                     "AI job type is required."
+            );
+        }
+
+        // Internal pipeline jobs cannot be requested through the public API.
+        // Only backend pipeline methods may create internal jobs.
+        if (jobType.isInternal() && !internalPipeline) {
+
+            throw new InvalidRequestException(
+                    "This AI operation is not available through the public API."
+            );
+        }
+
+// Internal creation methods must not create public job types.
+        if (internalPipeline && !jobType.isInternal()) {
+
+            throw new InvalidRequestException(
+                    "Internal pipeline creation requires an internal job type."
             );
         }
 
@@ -219,8 +386,9 @@ public class AiJobService {
                             new ObjectNotFoundException(inputObjectId)
                     );
 
-            // IMAGE_ANALYSIS must receive an image.
-            if (jobType == AiJobType.IMAGE_ANALYSIS) {
+            // IMAGE_ANALYSIS and IMAGE_INDEXING must receive an image.
+            if (jobType == AiJobType.IMAGE_ANALYSIS
+                    || jobType == AiJobType.IMAGE_INDEXING) {
 
                 String contentType = inputObject.getContentType();
 
@@ -229,7 +397,7 @@ public class AiJobService {
                         .startsWith("image/")) {
 
                     throw new InvalidRequestException(
-                            "IMAGE_ANALYSIS requires an image file."
+                            jobType + " requires an image file."
                     );
                 }
             }
@@ -263,38 +431,45 @@ public class AiJobService {
         // --------------------------------------------------------
 
         AiJob savedJob = aiJobRepository.save(aiJob);
-
-// --------------------------------------------------------
+        // --------------------------------------------------------
 // STEP 5: CREATE THE RAG INDEXING MANIFEST
 // --------------------------------------------------------
 
-if (jobType == AiJobType.DOCUMENT_INDEXING) {
+        if (jobType == AiJobType.DOCUMENT_INDEXING
+                || jobType == AiJobType.IMAGE_INDEXING) {
 
-    if (inputObject == null) {
-        throw new IllegalStateException(
-                "Document indexing requires an input object."
-        );
-    }
+            if (inputObject == null) {
+                throw new IllegalStateException(
+                        "Indexing requires an input object."
+                );
+            }
 
-    String checksum = inputObject.getChecksumSha256();
+            String checksum = inputObject.getChecksumSha256();
 
-    if (checksum == null || !checksum.matches("[0-9a-fA-F]{64}")) {
-        throw new InvalidRequestException(
-                "Stored document must have a valid SHA-256 checksum."
-        );
-    }
+            if (checksum == null
+                    || !checksum.matches("[0-9a-fA-F]{64}")) {
 
-    DocumentIndexVersion indexVersion =
-            new DocumentIndexVersion(
-                    ownerId,
-                    inputObjectId,
-                    savedJob.getId(),
-                    checksum,
-                    DocumentSourceType.DOCUMENT
-            );
+                throw new InvalidRequestException(
+                        "Stored object must have a valid SHA-256 checksum."
+                );
+            }
 
-    documentIndexVersionRepository.save(indexVersion);
-}
+            DocumentSourceType sourceType =
+                    jobType == AiJobType.IMAGE_INDEXING
+                            ? DocumentSourceType.IMAGE
+                            : DocumentSourceType.DOCUMENT;
+
+            DocumentIndexVersion indexVersion =
+                    new DocumentIndexVersion(
+                            ownerId,
+                            inputObjectId,
+                            savedJob.getId(),
+                            checksum,
+                            sourceType
+                    );
+
+            documentIndexVersionRepository.save(indexVersion);
+        }
 
 
 
@@ -321,6 +496,7 @@ if (jobType == AiJobType.DOCUMENT_INDEXING) {
     private boolean requiresInputObject(AiJobType jobType) {
 
         return jobType == AiJobType.IMAGE_ANALYSIS
+                || jobType == AiJobType.IMAGE_INDEXING
                 || jobType == AiJobType.DOCUMENT_INDEXING;
     }
 
@@ -344,11 +520,190 @@ if (jobType == AiJobType.DOCUMENT_INDEXING) {
 
         validateIdentifiers(jobId, ownerId);
 
+        AiJob job = aiJobRepository
+                .findByIdAndOwnerId(jobId, ownerId)
+                .orElseThrow(() ->
+                        new AiJobNotFoundException(jobId)
+                );
+
+        // Internal pipeline jobs must appear nonexistent to clients.
+        if (job.getJobType().isInternal()) {
+
+            throw new AiJobNotFoundException(jobId);
+        }
+
+        return job;
+    }
+
+
+    /**
+     * Retrieves an owned job for backend worker processing.
+     *
+     * Unlike public getJob(), this method permits internal pipeline jobs.
+     * It is not exposed through a REST endpoint.
+     */
+    @Transactional(readOnly = true)
+    public AiJob getJobForWorker(
+            UUID jobId,
+            UUID ownerId
+    ) {
+
+        validateIdentifiers(jobId, ownerId);
+
         return aiJobRepository
                 .findByIdAndOwnerId(jobId, ownerId)
                 .orElseThrow(() ->
                         new AiJobNotFoundException(jobId)
                 );
+    }
+
+    /**
+     * Retrieves and validates authoritative image metadata for indexing.
+     *
+     * This method reads PostgreSQL metadata only. It never downloads
+     * or accesses the original image contents.
+     */
+    @Transactional(readOnly = true)
+    public StoredObject getActiveImageForIndexing(
+            UUID ownerId,
+            UUID objectId
+    ) {
+
+        if (ownerId == null || objectId == null) {
+            throw new InvalidRequestException(
+                    "Image owner ID and object ID are required."
+            );
+        }
+
+        StoredObject image = objectRepository
+                .findByIdAndOwnerIdAndStatus(
+                        objectId,
+                        ownerId,
+                        ObjectStatus.ACTIVE
+                )
+                .orElseThrow(() ->
+                        new ObjectNotFoundException(objectId)
+                );
+
+        String contentType = image.getContentType();
+
+        if (contentType == null
+                || !contentType.toLowerCase(Locale.ROOT)
+                .startsWith("image/")) {
+
+            throw new InvalidRequestException(
+                    "Image indexing requires an image object."
+            );
+        }
+
+        String filename = image.getOriginalFilename();
+
+        if (filename == null
+                || filename.isBlank()
+                || filename.length() > 255
+                || filename.equals(".")
+                || filename.equals("..")
+                || filename.contains("/")
+                || filename.contains("\\")
+                || filename.indexOf('\0') >= 0
+                || filename.indexOf('\r') >= 0
+                || filename.indexOf('\n') >= 0) {
+
+            throw new InvalidRequestException(
+                    "Stored image has an invalid original filename."
+            );
+        }
+
+        if (image.getSizeBytes() <= 0) {
+            throw new InvalidRequestException(
+                    "Stored image must have a positive size."
+            );
+        }
+
+        String checksum = image.getChecksumSha256();
+
+        if (checksum == null
+                || !checksum.matches("[0-9a-fA-F]{64}")) {
+
+            throw new InvalidRequestException(
+                    "Stored image has an invalid SHA-256 checksum."
+            );
+        }
+
+        return image;
+    }
+
+    /**
+     * Retrieves a completed VLM description for the internal
+     * image-indexing pipeline.
+     *
+     * This method must only be used by backend workers.
+     * The description is never exposed through public APIs.
+     */
+    @Transactional(readOnly = true)
+    public String getImageDescriptionForIndexing(
+            UUID ownerId,
+            UUID objectId,
+            UUID sourceAnalysisJobId
+    ) {
+
+        validateIdentifiers(sourceAnalysisJobId, ownerId);
+
+        if (objectId == null) {
+            throw new InvalidRequestException(
+                    "Image object ID is required."
+            );
+        }
+
+        // Verify that the source image still exists and is ACTIVE.
+        StoredObject sourceObject = objectRepository
+                .findByIdAndOwnerIdAndStatus(
+                        objectId,
+                        ownerId,
+                        ObjectStatus.ACTIVE
+                )
+                .orElseThrow(() ->
+                        new ObjectNotFoundException(objectId)
+                );
+
+        String contentType = sourceObject.getContentType();
+
+        if (contentType == null
+                || !contentType.toLowerCase(Locale.ROOT)
+                .startsWith("image/")) {
+
+            throw new InvalidRequestException(
+                    "Image indexing requires an image object."
+            );
+        }
+
+        // Retrieve the parent VLM job belonging to the same owner.
+        AiJob analysisJob = aiJobRepository
+                .findByIdAndOwnerId(sourceAnalysisJobId, ownerId)
+                .orElseThrow(() ->
+                        new AiJobNotFoundException(sourceAnalysisJobId)
+                );
+
+        // Verify the parent-child relationship.
+        if (analysisJob.getJobType() != AiJobType.IMAGE_ANALYSIS
+                || analysisJob.getStatus() != AiJobStatus.COMPLETED
+                || !objectId.equals(analysisJob.getInputObjectId())) {
+
+            throw new ObjectStateConflictException(
+                    "The source image-analysis job is not completed "
+                            + "or does not match the image."
+            );
+        }
+
+        String description = analysisJob.getResultPayload();
+
+        if (description == null || description.isBlank()) {
+            throw new ObjectStateConflictException(
+                    "The completed image-analysis job has no description."
+            );
+        }
+
+        return description;
     }
 
 
@@ -396,9 +751,14 @@ if (jobType == AiJobType.DOCUMENT_INDEXING) {
             );
         }
 
+        // Internal image-processing jobs are not part of public job history.
         return aiJobRepository
-                .findAllByOwnerIdOrderByCreatedAtDesc(
+                .findAllByOwnerIdAndJobTypeNotInOrderByCreatedAtDesc(
                         ownerId,
+                        List.of(
+                                AiJobType.IMAGE_ANALYSIS,
+                                AiJobType.IMAGE_INDEXING
+                        ),
                         PageRequest.of(pageNumber, pageSize)
                 );
     }
@@ -476,10 +836,13 @@ if (jobType == AiJobType.DOCUMENT_INDEXING) {
 
         var jobs =
                 aiJobRepository
-                        .findAllByOwnerIdAndInputObjectIdAndJobTypeForUpdate(
+                        .findAllByOwnerIdAndInputObjectIdAndJobTypeInForUpdate(
                                 ownerId,
                                 objectId,
-                                AiJobType.DOCUMENT_INDEXING
+                                List.of(
+                                        AiJobType.DOCUMENT_INDEXING,
+                                        AiJobType.IMAGE_INDEXING
+                                )
                         );
 
         boolean allJobsStopped = true;
@@ -541,6 +904,12 @@ if (jobType == AiJobType.DOCUMENT_INDEXING) {
                 .orElseThrow(() ->
                         new AiJobNotFoundException(jobId)
                 );
+
+        // Internal pipeline jobs cannot be controlled through the public API.
+        if (job.getJobType().isInternal()) {
+
+            throw new AiJobNotFoundException(jobId);
+        }
 
         try {
 
@@ -834,6 +1203,159 @@ if (jobType == AiJobType.DOCUMENT_INDEXING) {
                     exception.getMessage()
             );
         }
+    }
+
+    /**
+     * Completes internal VLM analysis and queues image indexing
+     * in one transaction.
+     *
+     * Lock order is deliberate:
+     * 1. Read the parent job without a lock.
+     * 2. Lock and validate its source object.
+     * 3. Lock the parent job and verify its lease.
+     *
+     * This follows the same object-before-job order used by
+     * object deletion.
+     */
+    @Transactional
+    public AiJob completeImageAnalysisAndQueueIndexing(
+            UUID jobId,
+            UUID leaseToken,
+            String description
+    ) {
+
+        if (jobId == null || leaseToken == null) {
+            throw new AiJobLeaseLostException(
+                    "AI job ID and lease token are required."
+            );
+        }
+
+        if (description == null || description.isBlank()) {
+            throw new InvalidRequestException(
+                    "VLM image description cannot be empty."
+            );
+        }
+
+        // --------------------------------------------------------
+        // STEP 1: READ THE PARENT JOB WITHOUT LOCKING IT
+        // --------------------------------------------------------
+
+        AiJob initialJob = aiJobRepository.findById(jobId)
+                .orElseThrow(() ->
+                        new AiJobNotFoundException(jobId)
+                );
+
+        if (initialJob.getJobType() != AiJobType.IMAGE_ANALYSIS
+                || initialJob.getInputObjectId() == null) {
+
+            throw new ObjectStateConflictException(
+                    "Only image-analysis jobs can queue image indexing."
+            );
+        }
+
+        UUID ownerId = initialJob.getOwnerId();
+        UUID inputObjectId = initialJob.getInputObjectId();
+
+        // --------------------------------------------------------
+        // STEP 2: LOCK AND VALIDATE THE SOURCE OBJECT FIRST
+        // --------------------------------------------------------
+
+        StoredObject inputObject = objectRepository
+                .findForAiJobCreation(inputObjectId, ownerId)
+                .filter(object ->
+                        object.getStatus() == ObjectStatus.ACTIVE
+                )
+                .orElseThrow(() ->
+                        new ObjectNotFoundException(inputObjectId)
+                );
+
+        String contentType = inputObject.getContentType();
+
+        if (contentType == null
+                || !contentType.toLowerCase(Locale.ROOT)
+                .startsWith("image/")) {
+
+            throw new InvalidRequestException(
+                    "Image indexing requires an image file."
+            );
+        }
+
+        String checksum = inputObject.getChecksumSha256();
+
+        if (checksum == null || !checksum.matches("[0-9a-fA-F]{64}")) {
+            throw new InvalidRequestException(
+                    "Stored image must have a valid SHA-256 checksum."
+            );
+        }
+
+        // --------------------------------------------------------
+        // STEP 3: LOCK THE PARENT JOB AFTER THE OBJECT
+        // --------------------------------------------------------
+
+        AiJob job = aiJobRepository.findByIdForUpdate(jobId)
+                .orElseThrow(() ->
+                        new AiJobNotFoundException(jobId)
+                );
+
+        if (job.getJobType() != AiJobType.IMAGE_ANALYSIS
+                || !ownerId.equals(job.getOwnerId())
+                || !inputObjectId.equals(job.getInputObjectId())) {
+
+            throw new ObjectStateConflictException(
+                    "The image-analysis job no longer matches its source."
+            );
+        }
+
+        if (!job.isLeaseOwnedBy(leaseToken, Instant.now())) {
+            throw new AiJobLeaseLostException(
+                    "The VLM worker no longer owns this job."
+            );
+        }
+
+        // --------------------------------------------------------
+        // STEP 4: COMPLETE THE VLM JOB
+        // --------------------------------------------------------
+
+        try {
+
+            job.complete(null, description);
+
+        } catch (IllegalStateException exception) {
+
+            throw new ObjectStateConflictException(
+                    "Image analysis cannot be completed in its current state."
+            );
+
+        } catch (IllegalArgumentException exception) {
+
+            throw new InvalidRequestException(
+                    exception.getMessage()
+            );
+        }
+
+        AiJob completedJob = aiJobRepository.save(job);
+
+        publishProgressEvent(
+                completedJob,
+                AiJobProgressEventType.JOB_COMPLETED
+        );
+
+        // --------------------------------------------------------
+        // STEP 5: CREATE THE INTERNAL IMAGE-INDEXING JOB
+        // --------------------------------------------------------
+
+        String childRequestPayload =
+                "{\"sourceAnalysisJobId\":\"" + jobId + "\"}";
+
+        createJob(
+                ownerId,
+                AiJobType.IMAGE_INDEXING,
+                inputObjectId,
+                childRequestPayload,
+                true
+        );
+
+        return completedJob;
     }
 
     /**
@@ -1823,7 +2345,8 @@ if (jobType == AiJobType.DOCUMENT_INDEXING) {
             boolean requireManifest
     ) {
 
-        if (job.getJobType() != AiJobType.DOCUMENT_INDEXING) {
+        if (job.getJobType() != AiJobType.DOCUMENT_INDEXING
+                && job.getJobType() != AiJobType.IMAGE_INDEXING) {
             return;
         }
 
@@ -1835,14 +2358,14 @@ if (jobType == AiJobType.DOCUMENT_INDEXING) {
 
             if (requireManifest) {
                 throw new IllegalStateException(
-                        "Document-indexing manifest was not found for terminal AI job "
+                        "Indexing manifest was not found for terminal AI job "
                                 + job.getId()
                 );
             }
 
             org.slf4j.LoggerFactory.getLogger(AiJobService.class)
                     .warn(
-                            "Document-indexing manifest was missing while "
+                            "indexing manifest was missing while "
                                     + "finalizing cancellation for AI job {}. "
                                     + "Skipping manifest update.",
                             job.getId()

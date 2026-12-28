@@ -1,6 +1,7 @@
 package com.stranger.application.websocket;
 
 import com.stranger.application.ai.domain.AiJob;
+import com.stranger.application.ai.domain.AiJobType;
 import com.stranger.application.ai.repository.AiJobRepository;
 import com.stranger.application.authentication.security.StoreAppUserPrincipal;
 import org.junit.jupiter.api.Test;
@@ -33,20 +34,21 @@ class AiJobSubscriptionAuthorizationManagerTest {
     private AiJobSubscriptionAuthorizationManager authorizationManager;
 
     @Test
-    void shouldAllowOwnerToSubscribeToAiJob() {
+    void shouldAllowOwnerToSubscribeToPublicAiJob() {
 
         UUID userId = UUID.randomUUID();
         UUID jobId = UUID.randomUUID();
 
         Authentication authentication = authenticatedUser(userId);
 
-        // Simulate a subscription to /topic/ai-jobs/{jobId}.
         when(context.getVariables())
                 .thenReturn(Map.of("jobId", jobId.toString()));
 
-        // The repository finds a job belonging to this user.
+        AiJob job = mock(AiJob.class);
+        when(job.getJobType()).thenReturn(AiJobType.DOCUMENT_INDEXING);
+
         when(aiJobRepository.findByIdAndOwnerId(jobId, userId))
-                .thenReturn(Optional.of(mock(AiJob.class)));
+                .thenReturn(Optional.of(job));
 
         AuthorizationDecision decision = authorizationManager.authorize(
                 () -> authentication,
@@ -56,6 +58,18 @@ class AiJobSubscriptionAuthorizationManagerTest {
         assertTrue(decision.isGranted());
 
         verify(aiJobRepository).findByIdAndOwnerId(jobId, userId);
+    }
+
+    @Test
+    void shouldDenyOwnerToSubscribeToInternalImageAnalysisJob() {
+
+        assertInternalJobSubscriptionDenied(AiJobType.IMAGE_ANALYSIS);
+    }
+
+    @Test
+    void shouldDenyOwnerToSubscribeToInternalImageIndexingJob() {
+
+        assertInternalJobSubscriptionDenied(AiJobType.IMAGE_INDEXING);
     }
 
     @Test
@@ -69,7 +83,6 @@ class AiJobSubscriptionAuthorizationManagerTest {
         when(context.getVariables())
                 .thenReturn(Map.of("jobId", jobId.toString()));
 
-        // No job exists for this combination of job ID and owner ID.
         when(aiJobRepository.findByIdAndOwnerId(jobId, userId))
                 .thenReturn(Optional.empty());
 
@@ -95,7 +108,6 @@ class AiJobSubscriptionAuthorizationManagerTest {
 
         assertFalse(decision.isGranted());
 
-        // Database access is unnecessary for an unauthenticated user.
         verifyNoInteractions(aiJobRepository);
     }
 
@@ -167,6 +179,33 @@ class AiJobSubscriptionAuthorizationManagerTest {
         assertFalse(decision.isGranted());
 
         verifyNoInteractions(aiJobRepository);
+    }
+
+    private void assertInternalJobSubscriptionDenied(AiJobType jobType) {
+
+        UUID userId = UUID.randomUUID();
+        UUID jobId = UUID.randomUUID();
+
+        Authentication authentication = authenticatedUser(userId);
+
+        when(context.getVariables())
+                .thenReturn(Map.of("jobId", jobId.toString()));
+
+        AiJob job = mock(AiJob.class);
+        when(job.getJobType()).thenReturn(jobType);
+
+        // Even though the job belongs to this user, internal jobs are private.
+        when(aiJobRepository.findByIdAndOwnerId(jobId, userId))
+                .thenReturn(Optional.of(job));
+
+        AuthorizationDecision decision = authorizationManager.authorize(
+                () -> authentication,
+                context
+        );
+
+        assertFalse(decision.isGranted());
+
+        verify(aiJobRepository).findByIdAndOwnerId(jobId, userId);
     }
 
     // Creates an authenticated principal representing a specific user.

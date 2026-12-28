@@ -2,9 +2,11 @@ package com.stranger.application.service;
 
 import com.stranger.application.ai.rag.service.RagObjectDeletionService;
 
+import com.stranger.application.ai.service.AiJobService;
 import com.stranger.application.cache.ObjectMetadataCacheService;
 import com.stranger.application.domain.ObjectStatus;
 import com.stranger.application.domain.StorageMode;
+import com.stranger.application.domain.StoredObject;
 import com.stranger.application.exception.ObjectStateConflictException;
 import com.stranger.application.metrics.StoreAppMetrics;
 import com.stranger.application.repository.StoredObjectRepository;
@@ -45,7 +47,10 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 @DataJpaTest
 @AutoConfigureTestDatabase(
@@ -506,36 +511,50 @@ class LocalObjectMultiCoordinatorIntegrationTest {
     ) {
 
         RagObjectDeletionService ragObjectDeletionService =
-                org.mockito.Mockito.mock(RagObjectDeletionService.class);
+                mock(RagObjectDeletionService.class);
 
-        org.mockito.Mockito.when(
-                ragObjectDeletionService.prepareForObjectDeletion(
-                        org.mockito.ArgumentMatchers.any(java.util.UUID.class),
-                        org.mockito.ArgumentMatchers.any(java.util.UUID.class)
-                )
-        ).thenReturn(true);
+        when(ragObjectDeletionService.prepareForObjectDeletion(
+                any(UUID.class),
+                any(UUID.class)
+        )).thenReturn(true);
+
+        AiJobService aiJobService = mock(AiJobService.class);
+
+        /*
+         * This integration test uses text files, so VLM analysis
+         * is unnecessary. Simulate activation using real PostgreSQL.
+         */
+        when(aiJobService.activateLocalUploadAndQueueImageAnalysis(
+                any(UUID.class),
+                any(UUID.class),
+                anyString()
+        )).thenAnswer(invocation -> {
+
+            UUID ownerId = invocation.getArgument(0);
+            UUID objectId = invocation.getArgument(1);
+            String checksum = invocation.getArgument(2);
+
+            StoredObject object = objectRepository
+                    .findByIdAndOwnerId(objectId, ownerId)
+                    .orElseThrow();
+
+            object.markActive(checksum);
+
+            return objectRepository.saveAndFlush(object);
+        });
 
         return new ObjectService(
-
                 objectRepository,
                 storageService,
-
                 mock(DistributedObjectDownloadService.class),
-
                 mock(ObjectMetadataCacheService.class),
-
                 mock(ChunkAvailabilityService.class),
-
                 mock(DistributedObjectDeletionService.class),
-
                 mock(ObjectDeletionCoordinatorService.class),
-
                 mock(DeletionLeaseHeartbeatService.class),
-
                 mock(StoreAppMetrics.class),
                 ragObjectDeletionService,
-                new UploadSizeValidator(1073741824L)
+                new UploadSizeValidator(1073741824L),
+                aiJobService
         );
-
-    }
-}
+    }}
