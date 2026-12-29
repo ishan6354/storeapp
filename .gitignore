@@ -51,3 +51,4 @@ build/
 **/test_image*
 *.before-*
 *.bak*
+/logs/
