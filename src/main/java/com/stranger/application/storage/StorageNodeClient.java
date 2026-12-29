@@ -58,12 +58,17 @@ import java.util.UUID;
  *
  * HTTP CLIENT CONFIGURATION
  *
- * This class creates one reusable Spring RestClient.
+ * This class creates separate reusable Spring RestClients for storage transfers and health checks.
  *
  * Its underlying Java HTTP client uses:
  *
+ * Storage transfers:
  * - 5-second connection timeout.
- * - 2-minute response read timeout.
+ * - 2-minute response timeout.
+ *
+ * Health checks:
+ * - 2-second connection timeout.
+ * - 3-second response timeout.
  *
  * The connection timeout controls how long the client waits
  * to establish a connection.
@@ -113,6 +118,9 @@ public class StorageNodeClient {
      */
     private final RestClient restClient;
 
+    /* Dedicated short-timeout client for node health checks. */
+    private final RestClient healthRestClient;
+
 
     /**
      * Creates the HTTP client used for all storage-node requests.
@@ -140,34 +148,56 @@ public class StorageNodeClient {
             );
         }
 
-        // Configure the underlying Java HTTP client.
-        HttpClient httpClient = HttpClient.newBuilder()
+        // ========================================================
+        // STORAGE TRANSFER HTTP CLIENT
+        // ========================================================
+
+        /*
+         * Preserve the existing HTTP configuration.
+         *
+         * Large chunk uploads and downloads may require
+         * substantially longer response times.
+         */
+        HttpClient storageHttpClient = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(5))
                 .build();
 
-        // Configure Spring's HTTP request factory.
-        JdkClientHttpRequestFactory requestFactory =
-                new JdkClientHttpRequestFactory(httpClient);
+        JdkClientHttpRequestFactory storageRequestFactory =
+                new JdkClientHttpRequestFactory(storageHttpClient);
 
-        // Allow up to two minutes for larger chunk transfers.
-        requestFactory.setReadTimeout(Duration.ofMinutes(2));
+        storageRequestFactory.setReadTimeout(Duration.ofMinutes(2));
+
+        this.restClient = builder.clone()
+                .requestFactory(storageRequestFactory)
+                .defaultHeader(NODE_AUTH_HEADER, sharedToken)
+                .build();
+
+
+        // ========================================================
+        // DEDICATED HEALTH-CHECK HTTP CLIENT
+        // ========================================================
 
         /*
-         * Build one reusable client.
+         * Health checks must fail quickly.
          *
-         * defaultHeader ensures that every request made through this
-         * StorageNodeClient automatically includes the authentication token.
-         *
-         * This includes health checks, uploads, downloads and deletions.
+         * They must not inherit the long timeout required
+         * for transferring large storage chunks.
          */
-        this.restClient = builder
-                .requestFactory(requestFactory)
+        HttpClient healthHttpClient = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(2))
+                .build();
+
+        JdkClientHttpRequestFactory healthRequestFactory =
+                new JdkClientHttpRequestFactory(healthHttpClient);
+
+        healthRequestFactory.setReadTimeout(Duration.ofSeconds(3));
+
+        this.healthRestClient = builder.clone()
+                .requestFactory(healthRequestFactory)
                 .defaultHeader(NODE_AUTH_HEADER, sharedToken)
                 .build();
     }
 
-
-    // ============================================================
     // 1. CHECK STORAGE-NODE HEALTH
     // ============================================================
 
@@ -206,7 +236,7 @@ public class StorageNodeClient {
 
 
         // Send the GET request and convert the JSON response into a Java record.
-        return restClient.get()
+        return healthRestClient.get()
                 .uri(healthUrl)
                 .retrieve()
                 .body(StorageNodeHealthResponse.class);
@@ -258,7 +288,7 @@ public class StorageNodeClient {
          * The monitor only needs to know whether the response
          * indicates readiness.
          */
-        return restClient.get()
+        return healthRestClient.get()
                 .uri(readinessUri)
                 .exchange((request, response) ->
 

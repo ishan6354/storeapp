@@ -57,3 +57,11 @@ databaseChangeLog:
   - include:
       file: changes/015-create-ai-usage-accounting.sql
       relativeToChangelogFile: true
+
+  - include:
+      file: changes/016-add-ai-usage-budget-versioning.sql
+      relativeToChangelogFile: true
+
+  - include:
+      file: changes/017-add-ai-usage-redis-initialization-state.sql
+      relativeToChangelogFile: true

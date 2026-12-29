@@ -4,6 +4,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.scheduling.annotation.EnableScheduling;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 
 
 /**
@@ -38,6 +39,49 @@ public class SchedulingConfig {
         scheduler.setAwaitTerminationSeconds(60);
 
         return scheduler;
+    }
+
+    /**
+     * Dedicated bounded executor for storage-node health checks.
+     *
+     * Health checks must execute independently so that one
+     * unresponsive storage node cannot delay the health updates
+     * of other nodes.
+     *
+     * At most three nodes are checked concurrently.
+     * The bounded queue can hold one monitoring cycle's
+     * configured nodes.
+     */
+    @Bean(name = "storageNodeHealthExecutor")
+    public ThreadPoolTaskExecutor storageNodeHealthExecutor(
+            StorageNodeProperties nodeProperties
+    ) {
+
+        int configuredNodeCount = nodeProperties.nodes().size();
+
+        int workerCount = Math.max(
+                1,
+                Math.min(configuredNodeCount, 3)
+        );
+
+        ThreadPoolTaskExecutor executor =
+                new ThreadPoolTaskExecutor();
+
+        executor.setCorePoolSize(workerCount);
+        executor.setMaxPoolSize(workerCount);
+
+        executor.setQueueCapacity(
+                Math.max(1, configuredNodeCount)
+        );
+
+        executor.setThreadNamePrefix(
+                "storeapp-node-health-"
+        );
+
+        executor.setWaitForTasksToCompleteOnShutdown(true);
+        executor.setAwaitTerminationSeconds(10);
+
+        return executor;
     }
 
     /**

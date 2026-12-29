@@ -34,17 +34,17 @@ public class RagObjectDeletionService {
 
 
     /**
-     * Requests cancellation of indexing jobs and prepares manifests
+     * Requests cancellation of AI jobs and prepares manifests
      * for Qdrant cleanup.
      *
-     * This method deliberately returns false while indexing workers
+     * This method deliberately returns false while AI workers
      * are still running or cancelling.
      *
      * In that situation, manifest preparation is deferred until the
      * worker acknowledges cancellation or cancellation recovery
      * finalizes the expired worker lease.
      *
-     * @return true only when all indexing jobs have stopped and all
+     * @return true only when all relevant AI jobs have stopped and all
      *         associated Qdrant cleanup tasks are completed
      */
     @Transactional
@@ -55,9 +55,9 @@ public class RagObjectDeletionService {
 
         validateIdentifiers(ownerId, objectId);
 
-        // Phase 1: Stop all document-indexing workers.
+        // Phase 1: Stop all AI workers using this object.
         boolean allJobsStopped =
-                aiJobService.cancelDocumentIndexingJobsForObject(
+                aiJobService.cancelAiJobsForObject(
                         ownerId,
                         objectId
                 );

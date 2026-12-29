@@ -267,7 +267,7 @@ public interface AiJobRepository extends JpaRepository<AiJob, UUID> {
     );
 
     // ============================================================
-    // FIND INDEXING JOBS FOR OBJECT DELETION
+    // FIND AI JOBS FOR OBJECT DELETION
     // ============================================================
 
     /**

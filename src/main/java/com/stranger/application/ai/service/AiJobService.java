@@ -811,10 +811,10 @@ public class AiJobService {
      *
      * Existing CANCELLING jobs remain unchanged.
      *
-     * @return true when no indexing job is still running or cancelling
+     * @return true when no AI job is still running or cancelling
      */
     @Transactional
-    public boolean cancelDocumentIndexingJobsForObject(
+    public boolean cancelAiJobsForObject(
             UUID ownerId,
             UUID objectId
     ) {
@@ -832,7 +832,8 @@ public class AiJobService {
                                 objectId,
                                 List.of(
                                         AiJobType.DOCUMENT_INDEXING,
-                                        AiJobType.IMAGE_INDEXING
+                                        AiJobType.IMAGE_INDEXING,
+                                        AiJobType.IMAGE_ANALYSIS
                                 )
                         );
 

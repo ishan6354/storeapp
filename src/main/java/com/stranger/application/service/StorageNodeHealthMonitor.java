@@ -12,18 +12,23 @@ import com.stranger.application.service.records.StorageNodeHealthState;
 // Handles HTTP communication with storage nodes.
 import com.stranger.application.storage.StorageNodeClient;
 
-import lombok.RequiredArgsConstructor;
-
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.stereotype.Service;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 
 /**
@@ -86,7 +91,6 @@ import java.util.List;
  * are healthy.
  */
 @Service
-@RequiredArgsConstructor
 public class StorageNodeHealthMonitor {
 
     private static final Logger log =
@@ -116,6 +120,31 @@ public class StorageNodeHealthMonitor {
      * Redis acts as the shared health registry for other services.
      */
     private final RedisNodeHealthRegistry healthRegistry;
+
+    /*
+     * Dedicated bounded executor for independent node checks.
+     */
+    private final ThreadPoolTaskExecutor healthCheckExecutor;
+
+    /*
+     * Prevents startup and scheduled checks from overlapping.
+     */
+    private final AtomicBoolean healthCheckCycleInProgress =
+            new AtomicBoolean(false);
+
+    public StorageNodeHealthMonitor(
+            StorageNodeProperties nodeProperties,
+            StorageNodeClient storageNodeClient,
+            RedisNodeHealthRegistry healthRegistry,
+            @Qualifier("storageNodeHealthExecutor")
+            ThreadPoolTaskExecutor healthCheckExecutor
+    ) {
+
+        this.nodeProperties = nodeProperties;
+        this.storageNodeClient = storageNodeClient;
+        this.healthRegistry = healthRegistry;
+        this.healthCheckExecutor = healthCheckExecutor;
+    }
 
 
     // ============================================================
@@ -176,14 +205,113 @@ public class StorageNodeHealthMonitor {
      * Keeping iteration in one method avoids duplicating the
      * same node-checking logic in both entry points.
      */
+    /**
+     * Checks all configured storage nodes concurrently.
+     *
+     * Each node is submitted independently to the dedicated
+     * bounded health-check executor.
+     *
+     * A slow node therefore cannot delay the health checks
+     * or Redis updates of other nodes.
+     *
+     * The current monitoring cycle waits for submitted checks
+     * to finish before releasing the overlap guard.
+     */
     private void checkAllNodes() {
 
-        for (StorageNodeProperties.Node node : nodeProperties.nodes()) {
+        if (!healthCheckCycleInProgress.compareAndSet(false, true)) {
 
-            checkNode(node);
+            log.debug(
+                    "Skipping storage-node health checks because "
+                            + "the previous monitoring cycle is still running."
+            );
+
+            return;
+        }
+
+        List<CompletableFuture<Void>> checks = new ArrayList<>();
+
+        try {
+
+            List<StorageNodeProperties.Node> nodes =
+                    nodeProperties.nodes();
+
+            if (nodes.isEmpty()) {
+                return;
+            }
+
+            /*
+             * Submit every node independently.
+             *
+             * The executor runs up to three checks concurrently.
+             */
+            for (StorageNodeProperties.Node node : nodes) {
+
+                checks.add(
+                        CompletableFuture.runAsync(
+                                () -> checkNode(node),
+                                healthCheckExecutor
+                        )
+                );
+            }
+
+            awaitHealthChecks(checks);
+
+        } catch (RejectedExecutionException exception) {
+
+            /*
+             * This normally occurs only during executor shutdown.
+             *
+             * Wait for checks already submitted before allowing
+             * another monitoring cycle to begin.
+             */
+            log.error(
+                    "Storage-node health executor rejected a check.",
+                    exception
+            );
+
+            awaitHealthChecks(checks);
+
+        } finally {
+
+            healthCheckCycleInProgress.set(false);
         }
     }
 
+
+    /**
+     * Waits until all submitted node checks have completed.
+     *
+     * One unexpected task failure must not prevent the other
+     * already-submitted node checks from finishing.
+     */
+    private void awaitHealthChecks(
+            List<CompletableFuture<Void>> checks
+    ) {
+
+        if (checks.isEmpty()) {
+            return;
+        }
+
+        CompletableFuture<Void> allChecks =
+                CompletableFuture.allOf(
+                        checks.toArray(new CompletableFuture<?>[0])
+                );
+
+        try {
+
+            allChecks.join();
+
+        } catch (CompletionException exception) {
+
+            log.error(
+                    "An unexpected error occurred during storage-node monitoring.",
+                    exception.getCause() == null
+                            ? exception
+                            : exception.getCause()
+            );
+        }
+    }
 
     // ============================================================
     // CHECK ONE STORAGE NODE

@@ -58,7 +58,7 @@ class RagObjectDeletionServiceTest {
     @Test
     void shouldDeferPreparationWhileIndexingJobsAreStillRunning() {
 
-        when(aiJobService.cancelDocumentIndexingJobsForObject(
+        when(aiJobService.cancelAiJobsForObject(
                 ownerId,
                 objectId
         )).thenReturn(false);
@@ -81,7 +81,7 @@ class RagObjectDeletionServiceTest {
     @Test
     void shouldAllowDeletionWhenObjectHasNoManifests() {
 
-        when(aiJobService.cancelDocumentIndexingJobsForObject(
+        when(aiJobService.cancelAiJobsForObject(
                 ownerId,
                 objectId
         )).thenReturn(true);
@@ -110,7 +110,7 @@ class RagObjectDeletionServiceTest {
 
         DocumentIndexVersion manifest = createPublishedManifest();
 
-        when(aiJobService.cancelDocumentIndexingJobsForObject(
+        when(aiJobService.cancelAiJobsForObject(
                 ownerId,
                 objectId
         )).thenReturn(true);
@@ -146,7 +146,7 @@ class RagObjectDeletionServiceTest {
 
         DocumentIndexVersion manifest = createIndexingManifest();
 
-        when(aiJobService.cancelDocumentIndexingJobsForObject(
+        when(aiJobService.cancelAiJobsForObject(
                 ownerId,
                 objectId
         )).thenReturn(true);
@@ -188,7 +188,7 @@ class RagObjectDeletionServiceTest {
         DocumentIndexVersion first = createCompletedFailedManifest();
         DocumentIndexVersion second = createCompletedSupersededManifest();
 
-        when(aiJobService.cancelDocumentIndexingJobsForObject(
+        when(aiJobService.cancelAiJobsForObject(
                 ownerId,
                 objectId
         )).thenReturn(true);
@@ -228,7 +228,7 @@ class RagObjectDeletionServiceTest {
         DocumentIndexVersion completed = createCompletedFailedManifest();
         DocumentIndexVersion pending = createIndexingManifest();
 
-        when(aiJobService.cancelDocumentIndexingJobsForObject(
+        when(aiJobService.cancelAiJobsForObject(
                 ownerId,
                 objectId
         )).thenReturn(true);

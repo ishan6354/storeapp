@@ -900,7 +900,8 @@ class AiJobServiceTest {
                         objectId,
                         List.of(
                                 AiJobType.DOCUMENT_INDEXING,
-                                AiJobType.IMAGE_INDEXING
+                                AiJobType.IMAGE_INDEXING,
+                                AiJobType.IMAGE_ANALYSIS
                         )
                 )).thenReturn(List.of(job));
 
@@ -911,7 +912,7 @@ class AiJobServiceTest {
         when(aiJobRepository.save(job)).thenReturn(job);
 
         boolean allJobsStopped =
-                aiJobService.cancelDocumentIndexingJobsForObject(
+                aiJobService.cancelAiJobsForObject(
                         ownerId,
                         objectId
                 );
@@ -941,14 +942,15 @@ class AiJobServiceTest {
                         objectId,
                         List.of(
                                 AiJobType.DOCUMENT_INDEXING,
-                                AiJobType.IMAGE_INDEXING
+                                AiJobType.IMAGE_INDEXING,
+                                AiJobType.IMAGE_ANALYSIS
                         )
                 )).thenReturn(List.of(job));
 
         when(aiJobRepository.save(job)).thenReturn(job);
 
         boolean allJobsStopped =
-                aiJobService.cancelDocumentIndexingJobsForObject(
+                aiJobService.cancelAiJobsForObject(
                         ownerId,
                         objectId
                 );
@@ -985,12 +987,13 @@ class AiJobServiceTest {
                         objectId,
                         List.of(
                                 AiJobType.DOCUMENT_INDEXING,
-                                AiJobType.IMAGE_INDEXING
+                                AiJobType.IMAGE_INDEXING,
+                                AiJobType.IMAGE_ANALYSIS
                         )
                 )).thenReturn(List.of(job));
 
         boolean allJobsStopped =
-                aiJobService.cancelDocumentIndexingJobsForObject(
+                aiJobService.cancelAiJobsForObject(
                         ownerId,
                         objectId
                 );
@@ -1011,12 +1014,13 @@ class AiJobServiceTest {
                         objectId,
                         List.of(
                                 AiJobType.DOCUMENT_INDEXING,
-                                AiJobType.IMAGE_INDEXING
+                                AiJobType.IMAGE_INDEXING,
+                                AiJobType.IMAGE_ANALYSIS
                         )
                 )).thenReturn(List.of());
 
         boolean allJobsStopped =
-                aiJobService.cancelDocumentIndexingJobsForObject(
+                aiJobService.cancelAiJobsForObject(
                         ownerId,
                         objectId
                 );
@@ -1027,6 +1031,87 @@ class AiJobServiceTest {
         verify(documentIndexVersionRepository, never())
                 .findByAiJobIdForUpdate(any(UUID.class));
     }
+
+    @Test
+    void shouldCancelQueuedImageAnalysisJobWhenObjectIsDeleted() {
+
+        AiJob job = new AiJob(
+                ownerId,
+                AiJobType.IMAGE_ANALYSIS,
+                objectId,
+                "{}",
+                3
+        );
+
+        when(aiJobRepository
+                .findAllByOwnerIdAndInputObjectIdAndJobTypeInForUpdate(
+                        ownerId,
+                        objectId,
+                        List.of(
+                                AiJobType.DOCUMENT_INDEXING,
+                                AiJobType.IMAGE_INDEXING,
+                                AiJobType.IMAGE_ANALYSIS
+                        )
+                )).thenReturn(List.of(job));
+
+        when(aiJobRepository.save(job)).thenReturn(job);
+
+        boolean allJobsStopped =
+                aiJobService.cancelAiJobsForObject(
+                        ownerId,
+                        objectId
+                );
+
+        assertTrue(allJobsStopped);
+        assertEquals(AiJobStatus.CANCELLED, job.getStatus());
+
+        verify(aiJobRepository).save(job);
+
+        // Image analysis jobs do not have document-indexing manifests.
+        verify(documentIndexVersionRepository, never())
+                .findByAiJobIdForUpdate(job.getId());
+    }
+
+
+    @Test
+    void shouldWaitForRunningImageAnalysisJobCancellationWhenObjectIsDeleted() {
+
+        UUID token = UUID.randomUUID();
+
+        AiJob job = createRunningJobWithLease(
+                AiJobType.IMAGE_ANALYSIS,
+                token
+        );
+
+        when(aiJobRepository
+                .findAllByOwnerIdAndInputObjectIdAndJobTypeInForUpdate(
+                        ownerId,
+                        objectId,
+                        List.of(
+                                AiJobType.DOCUMENT_INDEXING,
+                                AiJobType.IMAGE_INDEXING,
+                                AiJobType.IMAGE_ANALYSIS
+                        )
+                )).thenReturn(List.of(job));
+
+        when(aiJobRepository.save(job)).thenReturn(job);
+
+        boolean allJobsStopped =
+                aiJobService.cancelAiJobsForObject(
+                        ownerId,
+                        objectId
+                );
+
+        assertFalse(allJobsStopped);
+        assertEquals(AiJobStatus.CANCELLING, job.getStatus());
+
+        verify(aiJobRepository).save(job);
+
+        // Object deletion must wait for the image worker to acknowledge.
+        verify(documentIndexVersionRepository, never())
+                .findByAiJobIdForUpdate(job.getId());
+    }
+
 
     // 15. REJECT CANCELLATION OF COMPLETED JOB
     // ============================================================
