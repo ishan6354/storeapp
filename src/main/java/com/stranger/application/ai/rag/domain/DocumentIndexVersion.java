@@ -462,7 +462,12 @@ public class DocumentIndexVersion {
         if (!pendingAndAvailable && !previousLeaseExpired) {
 
             throw new IllegalStateException(
-                    "Qdrant cleanup is not currently available."
+                    "Qdrant cleanup is not currently available. "
+                            + "id=" + id
+                            + ", status=" + qdrantCleanupStatus
+                            + ", nextAttemptAt=" + qdrantCleanupNextAttemptAt
+                            + ", leaseUntil=" + qdrantCleanupLeaseUntil
+                            + ", now=" + now
             );
         }
 

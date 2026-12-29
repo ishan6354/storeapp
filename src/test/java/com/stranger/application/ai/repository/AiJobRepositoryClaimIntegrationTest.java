@@ -388,7 +388,7 @@ class AiJobRepositoryClaimIntegrationTest {
              * its PostgreSQL transaction open.
              *
              * This keeps the row lock active while worker 2
-             * attempts to claim another job.
+             * attempts to claim the same job.
              */
             Future<Optional<AiJob>> firstWorker =
                     executor.submit(() ->
@@ -399,7 +399,10 @@ class AiJobRepositoryClaimIntegrationTest {
                                                 AiJobType.IMAGE_ANALYSIS
                                         );
 
-                                assertTrue(claimed.isPresent());
+                                assertTrue(
+                                        claimed.isPresent(),
+                                        "First worker should claim the available job."
+                                );
 
                                 firstWorkerClaimed.countDown();
 
@@ -427,10 +430,35 @@ class AiJobRepositoryClaimIntegrationTest {
                     );
 
             // Wait until worker 1 has successfully claimed the job.
-            assertTrue(
-                    firstWorkerClaimed.await(10, TimeUnit.SECONDS),
-                    "First worker did not claim the job."
-            );
+            boolean firstWorkerSignalled =
+                    firstWorkerClaimed.await(10, TimeUnit.SECONDS);
+
+            if (!firstWorkerSignalled) {
+
+                try {
+
+                    // Retrieve the background worker's actual exception.
+                    firstWorker.get(1, TimeUnit.SECONDS);
+
+                    fail(
+                            "First worker finished without signalling a successful claim."
+                    );
+
+                } catch (java.util.concurrent.ExecutionException exception) {
+
+                    throw new AssertionError(
+                            "First worker failed before successfully claiming the job.",
+                            exception.getCause()
+                    );
+
+                } catch (java.util.concurrent.TimeoutException exception) {
+
+                    throw new AssertionError(
+                            "First worker did not claim the job or finish within 11 seconds.",
+                            exception
+                    );
+                }
+            }
 
             // Worker 2 attempts to claim the same job.
             Optional<AiJob> secondWorker =
@@ -943,6 +971,284 @@ private static class ManifestPersistenceFailure
      *
      * Child records are deleted before their parent records.
      */
+    // ============================================================
+    // TEST: IMAGE ANALYSIS OBJECT-DELETION CANCELLATION
+    // ============================================================
+
+    @Test
+    void shouldCancelQueuedImageAnalysisJobWhenSourceObjectIsDeleted() {
+
+        UUID ownerId = insertUser();
+        UUID objectId = UUID.randomUUID();
+
+        UUID imageAnalysisJobId = insertJobForObject(
+                ownerId,
+                objectId,
+                AiJobType.IMAGE_ANALYSIS,
+                Instant.now().minusSeconds(10),
+                Instant.now().minusSeconds(10),
+                0,
+                3
+        );
+
+        // A different job type for the same object must remain untouched.
+        UUID unrelatedJobId = insertJobForObject(
+                ownerId,
+                objectId,
+                AiJobType.RAG_QUESTION,
+                Instant.now().minusSeconds(5),
+                Instant.now().minusSeconds(5),
+                0,
+                3
+        );
+
+        // An image-analysis job belonging to another object must also remain untouched.
+        UUID anotherObjectJobId = insertJobForObject(
+                ownerId,
+                UUID.randomUUID(),
+                AiJobType.IMAGE_ANALYSIS,
+                Instant.now(),
+                Instant.now(),
+                0,
+                3
+        );
+
+        // Act.
+        Boolean allJobsStopped = transactionTemplate.execute(
+                transaction ->
+                        aiJobService.cancelAiJobsForObject(ownerId, objectId)
+        );
+
+        // Assert.
+        assertNotNull(allJobsStopped);
+        assertTrue(allJobsStopped);
+
+        assertEquals(
+                AiJobStatus.CANCELLED.name(),
+                findJobStatus(imageAnalysisJobId)
+        );
+
+        assertTrue(
+                jdbcTemplate.queryForObject(
+                        """
+                        SELECT cancelled_at IS NOT NULL
+                           AND lease_token IS NULL
+                           AND lease_expires_at IS NULL
+                        FROM ai_jobs
+                        WHERE id = ?
+                        """,
+                        Boolean.class,
+                        imageAnalysisJobId
+                )
+        );
+
+        assertEquals(
+                AiJobStatus.QUEUED.name(),
+                findJobStatus(unrelatedJobId)
+        );
+
+        assertEquals(
+                AiJobStatus.QUEUED.name(),
+                findJobStatus(anotherObjectJobId)
+        );
+    }
+
+
+    @Test
+    void shouldWaitForImageAnalysisWorkerCancellationAcknowledgement() {
+
+        UUID ownerId = insertUser();
+        UUID objectId = UUID.randomUUID();
+
+        UUID jobId = insertJobForObject(
+                ownerId,
+                objectId,
+                AiJobType.IMAGE_ANALYSIS,
+                Instant.now().minusSeconds(10),
+                Instant.now().minusSeconds(10),
+                0,
+                3
+        );
+
+        UUID leaseToken = UUID.randomUUID();
+
+        markJobRunning(
+                jobId,
+                leaseToken,
+                Instant.now().plusSeconds(300)
+        );
+
+        // Act: deleting the source object requests cancellation.
+        Boolean allJobsStopped = transactionTemplate.execute(
+                transaction ->
+                        aiJobService.cancelAiJobsForObject(ownerId, objectId)
+        );
+
+        // The service must wait because the worker still owns an active lease.
+        assertNotNull(allJobsStopped);
+        assertFalse(allJobsStopped);
+
+        assertEquals(
+                AiJobStatus.CANCELLING.name(),
+                findJobStatus(jobId)
+        );
+
+        assertTrue(
+                jdbcTemplate.queryForObject(
+                        """
+                        SELECT lease_token = ?
+                           AND lease_expires_at > CURRENT_TIMESTAMP
+                        FROM ai_jobs
+                        WHERE id = ?
+                        """,
+                        Boolean.class,
+                        leaseToken,
+                        jobId
+                )
+        );
+
+        // Act: the original worker acknowledges that it has stopped.
+        AiJob acknowledgedJob = transactionTemplate.execute(
+                transaction ->
+                        aiJobService.acknowledgeCancellation(jobId, leaseToken)
+        );
+
+        // Assert.
+        assertNotNull(acknowledgedJob);
+
+        assertEquals(
+                AiJobStatus.CANCELLED,
+                acknowledgedJob.getStatus()
+        );
+
+        assertEquals(
+                AiJobStatus.CANCELLED.name(),
+                findJobStatus(jobId)
+        );
+
+        assertTrue(
+                jdbcTemplate.queryForObject(
+                        """
+                        SELECT cancelled_at IS NOT NULL
+                           AND lease_token IS NULL
+                           AND lease_expires_at IS NULL
+                        FROM ai_jobs
+                        WHERE id = ?
+                        """,
+                        Boolean.class,
+                        jobId
+                )
+        );
+    }
+
+
+    @Test
+    void shouldRecoverImageAnalysisCancellationAfterWorkerLeaseExpires() {
+
+        UUID ownerId = insertUser();
+        UUID objectId = UUID.randomUUID();
+
+        UUID jobId = insertJobForObject(
+                ownerId,
+                objectId,
+                AiJobType.IMAGE_ANALYSIS,
+                Instant.now().minusSeconds(10),
+                Instant.now().minusSeconds(10),
+                0,
+                3
+        );
+
+        UUID leaseToken = UUID.randomUUID();
+
+        markJobRunning(
+                jobId,
+                leaseToken,
+                Instant.now().plusSeconds(300)
+        );
+
+        // First request cancellation while the worker still owns its lease.
+        Boolean allJobsStopped = transactionTemplate.execute(
+                transaction ->
+                        aiJobService.cancelAiJobsForObject(ownerId, objectId)
+        );
+
+        assertNotNull(allJobsStopped);
+        assertFalse(allJobsStopped);
+
+        assertEquals(
+                AiJobStatus.CANCELLING.name(),
+                findJobStatus(jobId)
+        );
+
+        // Simulate the worker abandoning its cancellation request.
+        jdbcTemplate.update(
+                """
+                UPDATE ai_jobs
+                SET lease_expires_at = ?
+                WHERE id = ?
+                """,
+                Timestamp.from(Instant.now().minusSeconds(10)),
+                jobId
+        );
+
+        // Act: recover expired cancellation leases.
+        Integer recoveredCount = transactionTemplate.execute(
+                transaction ->
+                        aiJobService.recoverExpiredCancellations(10)
+        );
+
+        // Assert.
+        assertNotNull(recoveredCount);
+        assertEquals(1, recoveredCount);
+
+        assertEquals(
+                AiJobStatus.CANCELLED.name(),
+                findJobStatus(jobId)
+        );
+
+        assertTrue(
+                jdbcTemplate.queryForObject(
+                        """
+                        SELECT cancelled_at IS NOT NULL
+                           AND lease_token IS NULL
+                           AND lease_expires_at IS NULL
+                        FROM ai_jobs
+                        WHERE id = ?
+                        """,
+                        Boolean.class,
+                        jobId
+                )
+        );
+    }
+
+
+    private void markJobRunning(
+            UUID jobId,
+            UUID leaseToken,
+            Instant leaseExpiresAt
+    ) {
+
+        transactionTemplate.executeWithoutResult(transaction -> {
+
+            AiJob job = aiJobRepository.findById(jobId)
+                    .orElseThrow();
+
+            job.markRunning(leaseToken, leaseExpiresAt);
+
+            aiJobRepository.saveAndFlush(job);
+        });
+    }
+
+
+    private String findJobStatus(UUID jobId) {
+
+        return jdbcTemplate.queryForObject(
+                "SELECT status FROM ai_jobs WHERE id = ?",
+                String.class,
+                jobId
+        );
+    }
+
     private void cleanupTestFixtures() {
 
         jdbcTemplate.update("""
@@ -1007,6 +1313,53 @@ private static class ManifestPersistenceFailure
      *
      * All other columns use their database defaults.
      */
+    private UUID insertJobForObject(
+            UUID ownerId,
+            UUID objectId,
+            AiJobType jobType,
+            Instant createdAt,
+            Instant availableAt,
+            int attemptCount,
+            int maxAttempts
+    ) {
+
+        UUID jobId = UUID.randomUUID();
+
+        jdbcTemplate.update(
+                """
+                INSERT INTO ai_jobs (
+                    id,
+                    owner_id,
+                    job_type,
+                    status,
+                    input_object_id,
+                    request_payload,
+                    attempt_count,
+                    max_attempts,
+                    available_at,
+                    created_at,
+                    updated_at
+                )
+                VALUES (
+                    ?, ?, ?, 'QUEUED', ?, '{}',
+                    ?, ?, ?, ?, ?
+                )
+                """,
+
+                jobId,
+                ownerId,
+                jobType.name(),
+                objectId,
+                attemptCount,
+                maxAttempts,
+                Timestamp.from(availableAt),
+                Timestamp.from(createdAt),
+                Timestamp.from(createdAt)
+        );
+
+        return jobId;
+    }
+
     private UUID insertJob(
             UUID ownerId,
             AiJobType jobType,
