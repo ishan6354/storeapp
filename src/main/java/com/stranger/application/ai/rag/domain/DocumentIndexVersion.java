@@ -468,6 +468,8 @@ public class DocumentIndexVersion {
                             + ", nextAttemptAt=" + qdrantCleanupNextAttemptAt
                             + ", leaseUntil=" + qdrantCleanupLeaseUntil
                             + ", now=" + now
+                            + ", pendingAndAvailable=" + pendingAndAvailable
+                            + ", previousLeaseExpired=" + previousLeaseExpired
             );
         }
 
