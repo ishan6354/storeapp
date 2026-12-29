@@ -12,6 +12,7 @@ import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -32,6 +33,11 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
+import org.springframework.transaction.support.TransactionTemplate;
+
+import java.sql.Timestamp;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 @DataJpaTest
 @AutoConfigureTestDatabase(
@@ -81,6 +87,9 @@ class DistributedChunkMetadataServiceConcurrencyTest {
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
+
+    @Autowired
+    private PlatformTransactionManager transactionManager;
 
     // Configure PostgreSQL and the test-specific replication factor.
     @DynamicPropertySource
@@ -266,6 +275,391 @@ class DistributedChunkMetadataServiceConcurrencyTest {
             // Wait for executor termination.
             executor.awaitTermination(5, TimeUnit.SECONDS);
         }
+    }
+
+    @Test
+    @Timeout(value = 30, unit = TimeUnit.SECONDS)
+    void concurrentCorruptCleanupClaims_shouldAllowOnlyOneWorkerToOwnTarget()
+            throws Exception {
+
+        // ---------------------------------------------------------
+        // 1. PREPARE AN ISOLATED DATABASE SCENARIO
+        // ---------------------------------------------------------
+
+        UUID objectId = UUID.randomUUID();
+        UUID verificationToken = UUID.randomUUID();
+
+        insertObject(objectId);
+        insertChunk(objectId, 1);
+
+        Instant now = Instant.now();
+
+        // Node 1 contains the independently verified alternate.
+        insertCorruptCleanupReplica(
+                objectId,
+                NODE_1,
+                "AVAILABLE",
+                verificationToken,
+                now.plus(Duration.ofMinutes(15)),
+                now.minusSeconds(30),
+                now.minusSeconds(10)
+        );
+
+        // Node 2 contains the corrupt replica that both workers target.
+        insertCorruptCleanupReplica(
+                objectId,
+                NODE_2,
+                "CORRUPT",
+                null,
+                null,
+                null,
+                null
+        );
+
+        // ---------------------------------------------------------
+        // 2. PREPARE TWO INDEPENDENT TRANSACTIONS
+        // ---------------------------------------------------------
+
+        CountDownLatch firstClaimAcquired = new CountDownLatch(1);
+
+        // Keeps the first transaction open after acquiring its lease.
+        CountDownLatch releaseFirstTransaction = new CountDownLatch(1);
+
+        CountDownLatch secondAttemptStarted = new CountDownLatch(1);
+
+        AtomicReference<UUID> firstCleanupToken = new AtomicReference<>();
+
+        AtomicInteger firstBackendPid = new AtomicInteger();
+        AtomicInteger secondBackendPid = new AtomicInteger();
+
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+
+        TransactionTemplate transactions =
+                new TransactionTemplate(transactionManager);
+
+        try {
+
+            // -----------------------------------------------------
+            // 3. WORKER 1 CLAIMS CLEANUP AND HOLDS THE TRANSACTION
+            // -----------------------------------------------------
+
+            Future<Optional<UUID>> firstWorker = executor.submit(() ->
+                    transactions.execute(transaction -> {
+
+                        Optional<UUID> result =
+                                metadataService.claimCorruptReplicaCleanup(
+                                        objectId,
+                                        1,
+                                        NODE_2,
+                                        NODE_1,
+                                        verificationToken,
+                                        Instant.now().plus(Duration.ofMinutes(10))
+                                );
+
+                        result.ifPresent(firstCleanupToken::set);
+
+                        firstBackendPid.set(
+                                jdbcTemplate.queryForObject(
+                                        "SELECT pg_backend_pid()",
+                                        Integer.class
+                                )
+                        );
+
+                        // Notify the main thread that the claim is complete.
+                        firstClaimAcquired.countDown();
+
+                        /*
+                         * Keep the transaction open.
+                         *
+                         * The PostgreSQL object and replica locks remain
+                         * held until this transaction commits.
+                         */
+                        awaitCorruptCleanupLatch(releaseFirstTransaction);
+
+                        return result;
+                    })
+            );
+
+            assertTrue(
+                    firstClaimAcquired.await(10, TimeUnit.SECONDS),
+                    "First worker should acquire its cleanup claim."
+            );
+
+            assertNotNull(
+                    firstCleanupToken.get(),
+                    "First worker must obtain a cleanup lease."
+            );
+
+            // -----------------------------------------------------
+            // 4. WORKER 2 ATTEMPTS THE SAME CLEANUP CLAIM
+            // -----------------------------------------------------
+
+            Future<Optional<UUID>> secondWorker = executor.submit(() ->
+                    transactions.execute(transaction -> {
+
+                        secondBackendPid.set(
+                                jdbcTemplate.queryForObject(
+                                        "SELECT pg_backend_pid()",
+                                        Integer.class
+                                )
+                        );
+
+                        secondAttemptStarted.countDown();
+
+                        return metadataService.claimCorruptReplicaCleanup(
+                                objectId,
+                                1,
+                                NODE_2,
+                                NODE_1,
+                                verificationToken,
+                                Instant.now().plus(Duration.ofMinutes(10))
+                        );
+                    })
+            );
+
+            assertTrue(
+                    secondAttemptStarted.await(10, TimeUnit.SECONDS),
+                    "Second worker should start its transaction."
+            );
+
+            // -----------------------------------------------------
+            // 5. VERIFY ACTUAL POSTGRESQL LOCK CONTENTION
+            // -----------------------------------------------------
+
+            assertTrue(
+                    awaitCorruptCleanupDatabaseBlock(
+                            secondBackendPid.get(),
+                            firstBackendPid.get()
+                    ),
+                    "Second transaction should wait for the first transaction's object lock."
+            );
+
+            // -----------------------------------------------------
+            // 6. RELEASE THE FIRST TRANSACTION
+            // -----------------------------------------------------
+
+            releaseFirstTransaction.countDown();
+
+            Optional<UUID> firstResult =
+                    firstWorker.get(10, TimeUnit.SECONDS);
+
+            Optional<UUID> secondResult =
+                    secondWorker.get(10, TimeUnit.SECONDS);
+
+            // -----------------------------------------------------
+            // 7. VERIFY EXCLUSIVE CLEANUP OWNERSHIP
+            // -----------------------------------------------------
+
+            assertTrue(
+                    firstResult.isPresent(),
+                    "First worker should successfully claim cleanup."
+            );
+
+            assertTrue(
+                    secondResult.isEmpty(),
+                    "Second worker must not acquire another cleanup lease."
+            );
+
+            Integer activeCleanupLeases = jdbcTemplate.queryForObject(
+                    """
+                    SELECT COUNT(*)
+                    FROM object_chunk_replicas
+                    WHERE object_id = ?
+                      AND chunk_number = 1
+                      AND cleanup_lease_token IS NOT NULL
+                      AND cleanup_lease_until > CURRENT_TIMESTAMP
+                    """,
+                    Integer.class,
+                    objectId
+            );
+
+            assertEquals(
+                    1,
+                    activeCleanupLeases,
+                    "Exactly one active cleanup lease should exist."
+            );
+
+            UUID storedCleanupToken = jdbcTemplate.queryForObject(
+                    """
+                    SELECT cleanup_lease_token
+                    FROM object_chunk_replicas
+                    WHERE object_id = ?
+                      AND chunk_number = 1
+                      AND node_id = ?
+                    """,
+                    UUID.class,
+                    objectId,
+                    NODE_2
+            );
+
+            assertEquals(
+                    firstResult.orElseThrow(),
+                    storedCleanupToken,
+                    "PostgreSQL must preserve the first worker's ownership token."
+            );
+
+            // The independently verified alternate must remain unchanged.
+            UUID storedVerificationToken = jdbcTemplate.queryForObject(
+                    """
+                    SELECT verification_lease_token
+                    FROM object_chunk_replicas
+                    WHERE object_id = ?
+                      AND chunk_number = 1
+                      AND node_id = ?
+                    """,
+                    UUID.class,
+                    objectId,
+                    NODE_1
+            );
+
+            assertEquals(verificationToken, storedVerificationToken);
+
+            assertEquals(
+                    "AVAILABLE",
+                    findReplicaStatus(objectId, NODE_1)
+            );
+
+            assertEquals(
+                    "CORRUPT",
+                    findReplicaStatus(objectId, NODE_2)
+            );
+
+            System.out.println(
+                    "Corrupt cleanup contention passed. "
+                            + "Exactly one transaction acquired the cleanup lease."
+            );
+
+        } finally {
+
+            // Never leave the first transaction waiting.
+            releaseFirstTransaction.countDown();
+
+            executor.shutdownNow();
+            executor.awaitTermination(5, TimeUnit.SECONDS);
+        }
+    }
+
+    private void insertCorruptCleanupReplica(
+            UUID objectId,
+            String nodeId,
+            String status,
+            UUID verificationToken,
+            Instant verificationUntil,
+            Instant lastAttemptAt,
+            Instant lastVerifiedAt
+    ) {
+
+        jdbcTemplate.update(
+                """
+                INSERT INTO object_chunk_replicas (
+                    object_id,
+                    chunk_number,
+                    node_id,
+                    status,
+                    created_at,
+                    updated_at,
+                    verification_lease_token,
+                    verification_lease_until,
+                    last_verification_attempt_at,
+                    last_verified_at,
+                    repair_lease_token,
+                    repair_lease_until,
+                    cleanup_lease_token,
+                    cleanup_lease_until
+                )
+                VALUES (
+                    ?, 1, ?, ?,
+                    CURRENT_TIMESTAMP,
+                    CURRENT_TIMESTAMP,
+                    ?, ?, ?, ?,
+                    NULL, NULL,
+                    NULL, NULL
+                )
+                """,
+                objectId,
+                nodeId,
+                status,
+                verificationToken,
+                timestampForCorruptCleanupTest(verificationUntil),
+                timestampForCorruptCleanupTest(lastAttemptAt),
+                timestampForCorruptCleanupTest(lastVerifiedAt)
+        );
+    }
+
+
+    private Timestamp timestampForCorruptCleanupTest(Instant instant) {
+        return instant == null ? null : Timestamp.from(instant);
+    }
+
+
+    private String findReplicaStatus(UUID objectId, String nodeId) {
+
+        return jdbcTemplate.queryForObject(
+                """
+                SELECT status
+                FROM object_chunk_replicas
+                WHERE object_id = ?
+                  AND chunk_number = 1
+                  AND node_id = ?
+                """,
+                String.class,
+                objectId,
+                nodeId
+        );
+    }
+
+
+    private void awaitCorruptCleanupLatch(CountDownLatch latch) {
+
+        try {
+            if (!latch.await(15, TimeUnit.SECONDS)) {
+                throw new IllegalStateException(
+                        "Timed out waiting to release the first transaction."
+                );
+            }
+        } catch (InterruptedException exception) {
+
+            Thread.currentThread().interrupt();
+
+            throw new IllegalStateException(
+                    "Interrupted while waiting for transaction release.",
+                    exception
+            );
+        }
+    }
+
+
+    private boolean awaitCorruptCleanupDatabaseBlock(
+            int waitingPid,
+            int blockingPid
+    ) throws InterruptedException {
+
+        long deadline = System.nanoTime()
+                + TimeUnit.SECONDS.toNanos(10);
+
+        while (System.nanoTime() < deadline) {
+
+            Integer blocked = jdbcTemplate.queryForObject(
+                    """
+                    SELECT COUNT(*)
+                    FROM pg_stat_activity
+                    WHERE pid = ?
+                      AND wait_event_type = 'Lock'
+                      AND CAST(? AS integer) = ANY(pg_blocking_pids(pid))
+                    """,
+                    Integer.class,
+                    waitingPid,
+                    blockingPid
+            );
+
+            if (blocked != null && blocked > 0) {
+                return true;
+            }
+
+            Thread.sleep(25);
+        }
+
+        return false;
     }
 
     // ---------------------------------------------------------

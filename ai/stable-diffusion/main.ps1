@@ -1,0 +1,11 @@
+python .\inference.py `
+--prompt "A close-up photo of a kitten wearing a colorful cone-shaped party hat, sitting happily" `
+--do_cfg `
+--cfg_scale 9 `
+--strength 0.45 `
+--sampler ddpm `
+--steps 100 `
+--seed 42 `
+--model_file "./data/v1-5-pruned-emaonly.ckpt" `
+--vocab "./data/vocab.json" `
+--merges "./data/merges.txt"
