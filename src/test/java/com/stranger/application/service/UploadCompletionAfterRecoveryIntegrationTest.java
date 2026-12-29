@@ -236,6 +236,11 @@ class UploadCompletionAfterRecoveryIntegrationTest {
                 "storeapp.upload.completion-lease-minutes",
                 () -> 30
         );
+
+        registry.add(
+                "storeapp.upload.max-image-size-bytes",
+                () -> 64
+        );
     }
 
 
@@ -524,6 +529,127 @@ class UploadCompletionAfterRecoveryIntegrationTest {
     // =========================================================
     // USER FIXTURE
     // =========================================================
+
+    @Test
+    @Timeout(value = 30, unit = TimeUnit.SECONDS)
+    void shouldCompleteMultipartCsvWithInvalidTiffOffset()
+            throws Exception {
+
+        // Create a real user.
+        UUID ownerId = UUID.randomUUID();
+        insertUser(ownerId);
+
+        // Create a CSV payload larger than the test image-size limit.
+        long fileSizeBytes = 65L;
+
+        byte[] csvContent = new byte[(int) fileSizeBytes];
+
+        /*
+         * The first eight bytes resemble a little-endian TIFF header.
+         *
+         * Bytes 4-7 are interpreted as an IFD offset of
+         * 743001410 bytes, which is outside this 65-byte file.
+         */
+        byte[] tiffLikePrefix = {
+                0x49, 0x49, 0x2A, 0x00,
+                'B', 'M', 'I', ','
+        };
+
+        System.arraycopy(
+                tiffLikePrefix,
+                0,
+                csvContent,
+                0,
+                tiffLikePrefix.length
+        );
+
+        byte[] csvText = "account,total\n123,456\n"
+                .getBytes(StandardCharsets.UTF_8);
+
+        System.arraycopy(
+                csvText,
+                0,
+                csvContent,
+                tiffLikePrefix.length,
+                csvText.length
+        );
+
+        // Create the uploading object.
+        StoredObject object = new StoredObject(
+                "report.csv",
+                "text/csv",
+                fileSizeBytes,
+                ownerId,
+                StorageMode.DISTRIBUTED
+        );
+
+        object = objectRepository.saveAndFlush(object);
+
+        UUID objectId = object.getId();
+
+        // Create a one-part upload session.
+        UploadSession session = new UploadSession(
+                objectId,
+                CHUNK_SIZE,
+                1,
+                Instant.now().plus(Duration.ofHours(1))
+        );
+
+        session = sessionRepository.saveAndFlush(session);
+
+        UUID uploadId = session.getId();
+
+        // Store the actual uploaded part.
+        StoredPart storedPart;
+
+        try (InputStream input =
+                     new ByteArrayInputStream(csvContent)) {
+
+            storedPart = partStorageService.storePart(
+                    uploadId,
+                    1,
+                    input
+            );
+        }
+
+        partRepository.saveAndFlush(
+                new UploadPart(
+                        uploadId,
+                        1,
+                        storedPart.sizeBytes(),
+                        storedPart.checksumSha256()
+                )
+        );
+
+        // Complete the multipart upload.
+        UploadCompletionResult result =
+                completionService.complete(uploadId, ownerId);
+
+        assertTrue(
+                result.newlyCompleted(),
+                "The CSV upload should complete successfully."
+        );
+
+        StoredObject completedObject =
+                objectRepository.findById(objectId).orElseThrow();
+
+        UploadSession completedSession =
+                sessionRepository.findById(uploadId).orElseThrow();
+
+        assertEquals(
+                ObjectStatus.ACTIVE,
+                completedObject.getStatus()
+        );
+
+        assertEquals(
+                UploadStatus.COMPLETED,
+                completedSession.getStatus()
+        );
+
+        System.out.println(
+                "Multipart CSV with invalid TIFF offset completed successfully."
+        );
+    }
 
     private void insertUser(UUID ownerId) {
 

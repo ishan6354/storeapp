@@ -1358,4 +1358,105 @@ class ObjectServiceTest {
         );
     }
 
+    @Test
+    void shouldPreserveCsvMimeTypeWhenContentStartsWithIcoSignature()
+            throws Exception {
+
+        MultipartFile file = mock(MultipartFile.class);
+
+        byte[] content = new byte[] {
+                0x00, 0x00, 0x01, 0x00,
+                'n', 'a', 'm', 'e', ',',
+                'v', 'a', 'l', 'u', 'e', '\r', '\n'
+        };
+
+        when(file.isEmpty()).thenReturn(false);
+        when(file.getSize()).thenReturn((long) content.length);
+        when(file.getOriginalFilename()).thenReturn("report.csv");
+        when(file.getContentType()).thenReturn("text/csv");
+
+        when(file.getInputStream()).thenAnswer(
+                invocation -> new ByteArrayInputStream(content)
+        );
+
+        when(objectRepository.save(any(StoredObject.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+
+        String checksum = "a".repeat(64);
+
+        when(storageService.store(
+                any(UUID.class),
+                any(java.io.InputStream.class)
+        )).thenReturn(checksum);
+
+        objectService.upload(file, ownerId);
+
+        ArgumentCaptor<StoredObject> captor =
+                ArgumentCaptor.forClass(StoredObject.class);
+
+        verify(objectRepository).save(captor.capture());
+
+        StoredObject savedObject = captor.getValue();
+
+        assertEquals("text/csv", savedObject.getContentType());
+
+        verify(aiJobService).activateLocalUploadAndQueueImageAnalysis(
+                ownerId,
+                savedObject.getId(),
+                checksum
+        );
+    }
+    @Test
+    void shouldAllowOversizedCsvStartingWithTruncatedTiffSignature()
+            throws Exception {
+
+        MultipartFile file = mock(MultipartFile.class);
+
+        byte[] csv = {
+                0x49, 0x49, 0x2A, 0x00,
+                'B', 'M', 'I', ',',
+                'a', 'c', 'c', 'o', 'u', 'n', 't',
+                ',', 't', 'o', 't', 'a', 'l'
+        };
+
+        long size = 10L * 1024 * 1024 + 1;
+
+        when(file.isEmpty()).thenReturn(false);
+        when(file.getSize()).thenReturn(size);
+        when(file.getOriginalFilename()).thenReturn("report.csv");
+        when(file.getContentType()).thenReturn("text/csv");
+
+        when(file.getInputStream()).thenAnswer(
+                invocation -> new ByteArrayInputStream(csv)
+        );
+
+        when(objectRepository.save(any(StoredObject.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+
+        String checksum = "d".repeat(64);
+
+        when(storageService.store(
+                any(UUID.class),
+                any(java.io.InputStream.class)
+        )).thenReturn(checksum);
+
+        objectService.upload(file, ownerId);
+
+        ArgumentCaptor<StoredObject> captor =
+                ArgumentCaptor.forClass(StoredObject.class);
+
+        verify(objectRepository).save(captor.capture());
+
+        StoredObject savedObject = captor.getValue();
+
+        assertEquals("text/csv", savedObject.getContentType());
+        assertEquals(size, savedObject.getSizeBytes());
+
+        verify(aiJobService).activateLocalUploadAndQueueImageAnalysis(
+                ownerId,
+                savedObject.getId(),
+                checksum
+        );
+    }
+
 }

@@ -9,11 +9,14 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
 
+import org.springframework.data.redis.RedisConnectionFailureException;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.RedisScript;
 
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.junit.jupiter.Container;
@@ -41,6 +44,11 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
+
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.reset;
 
 /**
  * Tests authentication rate limiting through StoreApp's actual HTTP API.
@@ -250,7 +258,7 @@ class AuthenticationRateLimitHttpIntegrationTest {
     @Autowired
     private JsonMapper objectMapper;
 
-    @Autowired
+    @MockitoSpyBean
     private StringRedisTemplate redisTemplate;
 
 
@@ -649,6 +657,122 @@ class AuthenticationRateLimitHttpIntegrationTest {
     }
 
 
+
+// ============================================================
+// REDIS FAILURE HTTP RESPONSE
+// ============================================================
+
+@Test
+void shouldReturn503WhenRedisIsUnavailable()
+        throws Exception {
+
+    TestHttpClient client = createHttpClient();
+
+    /*
+     * Simulate a Redis connection failure during authentication
+     * rate-limit evaluation.
+     *
+     * The real Redis-backed HTTP session remains available.
+     */
+    doThrow(
+            new RedisConnectionFailureException(
+                    "Simulated Redis connection failure"
+            )
+    ).when(redisTemplate).execute(
+            any(RedisScript.class),
+            anyList(),
+            any(Object[].class)
+    );
+
+    try {
+
+        // ----------------------------------------------------
+        // LOGIN
+        // ----------------------------------------------------
+
+        HttpResponse<String> loginResponse = postJson(
+                client,
+                "/api/auth/login",
+                Map.of(
+                        "email",
+                        "redis-outage@example.test",
+                        "password",
+                        TEST_PASSWORD
+                )
+        );
+
+        assertServiceUnavailable(
+                loginResponse,
+                "/api/auth/login"
+        );
+
+
+        // ----------------------------------------------------
+        // REGISTRATION
+        // ----------------------------------------------------
+
+        HttpResponse<String> registrationResponse = postJson(
+                client,
+                "/api/auth/register",
+                Map.of(
+                        "email",
+                        "redis-outage-register@example.test",
+                        "password",
+                        TEST_PASSWORD
+                )
+        );
+
+        assertServiceUnavailable(
+                registrationResponse,
+                "/api/auth/register"
+        );
+
+    } finally {
+
+        // Restore the real Redis template behavior.
+        reset(redisTemplate);
+    }
+}
+
+
+/**
+ * Verifies StoreApp's standard HTTP 503 response.
+ */
+private void assertServiceUnavailable(
+        HttpResponse<String> response,
+        String expectedPath
+) throws Exception {
+
+    assertEquals(
+            503,
+            response.statusCode(),
+            "Expected HTTP 503. Response: " + response.body()
+    );
+
+    JsonNode error = objectMapper.readTree(
+            response.body()
+    );
+
+    assertEquals(
+            503,
+            error.path("status").asInt()
+    );
+
+    assertEquals(
+            "Service Unavailable",
+            error.path("error").asText()
+    );
+
+    assertEquals(
+            "Authentication is temporarily unavailable",
+            error.path("message").asText()
+    );
+
+    assertEquals(
+            expectedPath,
+            error.path("path").asText()
+    );
+}
     // ============================================================
     // HTTP CLIENT AND CSRF HELPERS
     // ============================================================

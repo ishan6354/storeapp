@@ -1,34 +1,41 @@
 package com.stranger.application.websocket;
 
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.messaging.simp.config.MessageBrokerRegistry;
 import org.springframework.web.socket.config.annotation.EnableWebSocketMessageBroker;
 import org.springframework.web.socket.config.annotation.StompEndpointRegistry;
 import org.springframework.web.socket.config.annotation.WebSocketMessageBrokerConfigurer;
 
+import java.util.List;
+
 @Configuration
 @EnableWebSocketMessageBroker
 public class UploadWebSocketConfig implements WebSocketMessageBrokerConfigurer {
 
+    private final List<String> allowedOrigins;
+
+    public UploadWebSocketConfig(
+            @Value("${storeapp.cors.allowed-origins}")
+            List<String> allowedOrigins
+    ) {
+        this.allowedOrigins = List.copyOf(allowedOrigins);
+    }
+
     @Override
     public void configureMessageBroker(MessageBrokerRegistry registry) {
 
-        // Clients subscribe to destinations beginning with /topic.
-        // The coordinator publishes upload progress to these destinations.
         registry.enableSimpleBroker("/topic");
 
-        // Reserved for messages sent from clients to the application.
         registry.setApplicationDestinationPrefixes("/app");
     }
 
     @Override
     public void registerStompEndpoints(StompEndpointRegistry registry) {
 
-        // The frontend establishes its WebSocket connection through /ws.
         registry.addEndpoint("/ws")
                 .setAllowedOrigins(
-                        "http://localhost:5173",
-                        "http://127.0.0.1:5173"
+                        allowedOrigins.toArray(String[]::new)
                 );
     }
 }

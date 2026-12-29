@@ -343,7 +343,10 @@ public class UploadCompletionService {
                          ).getInputStream()) {
 
                 detectedContentType =
-                        FileSignatureDetector.detectContentType(signatureInput);
+                        FileSignatureDetector.detectContentType(
+                                signatureInput,
+                                object.getSizeBytes()
+                        );
             }
 
 

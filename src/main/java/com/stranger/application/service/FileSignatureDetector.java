@@ -54,13 +54,36 @@ public final class FileSignatureDetector {
     public static String detectContentType(InputStream input)
             throws IOException {
 
+        return detectContentType(input, -1L);
+    }
+
+    /**
+     * Detects the actual content type using the file signature.
+     *
+     * @param input file input stream
+     * @param fileSizeBytes total file size, or -1 when unknown
+     *
+     * The supplied stream remains open.
+     */
+    public static String detectContentType(
+            InputStream input,
+            long fileSizeBytes
+    ) throws IOException {
+
         if (input == null) {
             throw new IllegalArgumentException(
                     "Input stream cannot be null."
             );
         }
 
+        if (fileSizeBytes < -1L) {
+            throw new IllegalArgumentException(
+                    "File size cannot be negative except when unknown."
+            );
+        }
+
         byte[] header = input.readNBytes(MAX_HEADER_BYTES);
+        header = readCompleteIcoDirectory(input, header);
 
         if (isJpeg(header)) {
             return "image/jpeg";
@@ -82,7 +105,7 @@ public final class FileSignatureDetector {
             return "image/bmp";
         }
 
-        if (isTiff(header)) {
+        if (isTiff(header, fileSizeBytes)) {
             return "image/tiff";
         }
 
@@ -246,49 +269,296 @@ public final class FileSignatureDetector {
                 && pixelDataOffset >= dibHeaderEnd
                 && pixelDataOffset < declaredFileSize;
     }
-    private static boolean isTiff(byte[] header) {
+    private static boolean isTiff(
+            byte[] header,
+            long fileSizeBytes
+    ) {
+
+        if (header.length < 4) {
+            return false;
+        }
 
         boolean littleEndian =
-                header.length >= 4
-                        && unsigned(header[0]) == 0x49
-                        && unsigned(header[1]) == 0x49
-                        && unsigned(header[2]) == 0x2A
-                        && unsigned(header[3]) == 0x00;
+                unsigned(header[0]) == 0x49
+                        && unsigned(header[1]) == 0x49;
 
         boolean bigEndian =
-                header.length >= 4
-                        && unsigned(header[0]) == 0x4D
-                        && unsigned(header[1]) == 0x4D
-                        && unsigned(header[2]) == 0x00
-                        && unsigned(header[3]) == 0x2A;
+                unsigned(header[0]) == 0x4D
+                        && unsigned(header[1]) == 0x4D;
 
-        boolean littleEndianBigTiff =
-                header.length >= 4
-                        && unsigned(header[0]) == 0x49
-                        && unsigned(header[1]) == 0x49
-                        && unsigned(header[2]) == 0x2B
-                        && unsigned(header[3]) == 0x00;
+        if (!littleEndian && !bigEndian) {
+            return false;
+        }
 
-        boolean bigEndianBigTiff =
-                header.length >= 4
-                        && unsigned(header[0]) == 0x4D
-                        && unsigned(header[1]) == 0x4D
-                        && unsigned(header[2]) == 0x00
-                        && unsigned(header[3]) == 0x2B;
+        int magic = readTiffUnsignedShort(
+                header,
+                2,
+                littleEndian
+        );
+
+        // Classic TIFF: 8-byte header.
+        if (magic == 42) {
+
+            if (header.length < 8) {
+                return false;
+            }
+
+            long firstIfdOffset = readTiffUnsignedInt(
+                    header,
+                    4,
+                    littleEndian
+            );
+
+            // Minimum classic TIFF IFD:
+            // 2-byte entry count + 4-byte next-IFD offset.
+            long minimumIfdSize = 6L;
+
+            return firstIfdOffset >= 8
+                    && (firstIfdOffset & 1L) == 0
+                    && (
+                    fileSizeBytes < 0
+                            || (
+                            fileSizeBytes >= minimumIfdSize
+                                    && firstIfdOffset
+                                    <= fileSizeBytes - minimumIfdSize
+                    )
+            );
+        }
+
+        // BigTIFF: 16-byte header.
+        if (magic == 43) {
+
+            if (header.length < 16) {
+                return false;
+            }
+
+            int offsetSize = readTiffUnsignedShort(
+                    header,
+                    4,
+                    littleEndian
+            );
+
+            int reserved = readTiffUnsignedShort(
+                    header,
+                    6,
+                    littleEndian
+            );
+
+            if (offsetSize != 8 || reserved != 0) {
+                return false;
+            }
+
+            long firstIfdOffset = readTiffUnsignedLong(
+                    header,
+                    8,
+                    littleEndian
+            );
+
+            // Minimum BigTIFF IFD:
+            // 8-byte entry count + 8-byte next-IFD offset.
+            long minimumIfdSize = 16L;
+
+            return firstIfdOffset >= 16
+                    && (firstIfdOffset & 7L) == 0
+                    && (
+                    fileSizeBytes < 0
+                            || (
+                            fileSizeBytes >= minimumIfdSize
+                                    && firstIfdOffset
+                                    <= fileSizeBytes - minimumIfdSize
+                    )
+            );
+        }
+
+        return false;
+    }
+    private static int readTiffUnsignedShort(
+            byte[] data,
+            int offset,
+            boolean littleEndian
+    ) {
+
+        int first = unsigned(data[offset]);
+        int second = unsigned(data[offset + 1]);
 
         return littleEndian
-                || bigEndian
-                || littleEndianBigTiff
-                || bigEndianBigTiff;
+                ? first | (second << 8)
+                : (first << 8) | second;
+    }
+
+
+    private static long readTiffUnsignedInt(
+            byte[] data,
+            int offset,
+            boolean littleEndian
+    ) {
+
+        long value = 0;
+
+        if (littleEndian) {
+
+            for (int i = 3; i >= 0; i--) {
+                value = (value << 8)
+                        | unsigned(data[offset + i]);
+            }
+
+        } else {
+
+            for (int i = 0; i < 4; i++) {
+                value = (value << 8)
+                        | unsigned(data[offset + i]);
+            }
+        }
+
+        return value;
+    }
+
+
+    private static long readTiffUnsignedLong(
+            byte[] data,
+            int offset,
+            boolean littleEndian
+    ) {
+
+        int mostSignificantByte = littleEndian
+                ? offset + 7
+                : offset;
+
+        // Java long cannot represent unsigned values
+        // greater than Long.MAX_VALUE.
+        if ((unsigned(data[mostSignificantByte]) & 0x80) != 0) {
+            return -1L;
+        }
+
+        long value = 0;
+
+        if (littleEndian) {
+
+            for (int i = 7; i >= 0; i--) {
+                value = (value << 8)
+                        | unsigned(data[offset + i]);
+            }
+
+        } else {
+
+            for (int i = 0; i < 8; i++) {
+                value = (value << 8)
+                        | unsigned(data[offset + i]);
+            }
+        }
+
+        return value;
     }
 
     private static boolean isIco(byte[] header) {
+
+        // ICONDIR is six bytes.
+        if (header.length < 6 || !hasIcoSignature(header)) {
+            return false;
+        }
+
+        // Reserved field must be zero.
+        if (unsigned(header[0]) != 0
+                || unsigned(header[1]) != 0) {
+            return false;
+        }
+
+        // Only icon files are supported here.
+        if (unsigned(header[2]) != 1
+                || unsigned(header[3]) != 0) {
+            return false;
+        }
+
+        int imageCount = unsigned(header[4])
+                | (unsigned(header[5]) << 8);
+
+        if (imageCount == 0) {
+            return false;
+        }
+
+        long directoryEnd = 6L + (long) imageCount * 16L;
+
+        // Every declared directory entry must be present.
+        if (directoryEnd > header.length) {
+            return false;
+        }
+
+        for (int i = 0; i < imageCount; i++) {
+
+            int entryOffset = 6 + (i * 16);
+
+            // ICONDIRENTRY reserved byte must be zero.
+            if (unsigned(header[entryOffset + 3]) != 0) {
+                return false;
+            }
+
+            long imageSize = readUnsignedIntLittleEndian(
+                    header,
+                    entryOffset + 8
+            );
+
+            long imageOffset = readUnsignedIntLittleEndian(
+                    header,
+                    entryOffset + 12
+            );
+
+            // Every image resource must have a non-empty size
+            // and begin after the complete directory.
+            if (imageSize == 0 || imageOffset < directoryEnd) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+    private static boolean hasIcoSignature(byte[] header) {
 
         return header.length >= 4
                 && unsigned(header[0]) == 0x00
                 && unsigned(header[1]) == 0x00
                 && unsigned(header[2]) == 0x01
                 && unsigned(header[3]) == 0x00;
+    }
+    private static byte[] readCompleteIcoDirectory(
+            InputStream input,
+            byte[] header
+    ) throws IOException {
+
+        if (header.length < 6 || !hasIcoSignature(header)) {
+            return header;
+        }
+
+        int imageCount = unsigned(header[4])
+                | (unsigned(header[5]) << 8);
+
+        if (imageCount == 0) {
+            return header;
+        }
+
+        int requiredLength = (int) (
+                6L + (long) imageCount * 16L
+        );
+
+        if (header.length >= requiredLength) {
+            return header;
+        }
+
+        byte[] expanded = java.util.Arrays.copyOf(
+                header,
+                requiredLength
+        );
+
+        int additionalBytes = input.readNBytes(
+                expanded,
+                header.length,
+                requiredLength - header.length
+        );
+
+        int totalLength = header.length + additionalBytes;
+
+        return totalLength == requiredLength
+                ? expanded
+                : java.util.Arrays.copyOf(expanded, totalLength);
     }
 
     /**

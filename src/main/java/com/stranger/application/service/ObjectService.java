@@ -266,7 +266,10 @@ public class ObjectService {
         try (InputStream signatureInput = file.getInputStream()) {
 
             detectedContentType =
-                    FileSignatureDetector.detectContentType(signatureInput);
+                    FileSignatureDetector.detectContentType(
+                            signatureInput,
+                            file.getSize()
+                    );
         }
 
         /*
