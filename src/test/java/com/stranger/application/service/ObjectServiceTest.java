@@ -220,6 +220,30 @@ class ObjectServiceTest {
     // ============================================================
 
     @Test
+    void shouldRejectDirectUploadWithContentTypeLongerThan255Characters() throws IOException {
+
+        MultipartFile file = mock(MultipartFile.class);
+
+        when(file.isEmpty()).thenReturn(false);
+        when(file.getOriginalFilename()).thenReturn("document.pdf");
+        when(file.getContentType()).thenReturn("x".repeat(256));
+
+        when(file.getSize()).thenReturn(4L);
+
+        when(file.getInputStream()).thenReturn(
+                new ByteArrayInputStream(
+                        new byte[]{1, 2, 3, 4}
+                )
+        );
+
+        assertThrows(
+                InvalidUploadException.class,
+                () -> objectService.upload(file, ownerId)
+        );
+
+        verifyNoInteractions(objectRepository, storageService);
+    }
+    @Test
     void shouldRejectLocalUploadAboveMaximumBeforePersistingOrStoring() {
 
         MultipartFile file = mock(MultipartFile.class);
@@ -230,6 +254,30 @@ class ObjectServiceTest {
         assertThrows(
                 InvalidUploadException.class,
                 () -> objectService.upload(file, ownerId)
+        );
+
+        verifyNoInteractions(
+                objectRepository,
+                storageService
+        );
+    }
+
+    @Test
+    void shouldRejectFilenameAboveDatabaseLimitBeforePersistingOrStoring() {
+
+        MultipartFile file = mock(MultipartFile.class);
+
+        when(file.isEmpty()).thenReturn(false);
+        when(file.getOriginalFilename()).thenReturn("x".repeat(256));
+
+        InvalidUploadException exception = assertThrows(
+                InvalidUploadException.class,
+                () -> objectService.upload(file, ownerId)
+        );
+
+        assertEquals(
+                "Filename cannot exceed 255 characters.",
+                exception.getMessage()
         );
 
         verifyNoInteractions(
@@ -1171,7 +1219,7 @@ class ObjectServiceTest {
         );
     }
     @Test
-    void shouldPersistDetectedJpegMimeTypeWhenDisguisedAsPdf()
+    void shouldPersistDetectedJpegMimeTypeWhenDeclaredContentTypeIsTooLong()
             throws Exception {
 
         MultipartFile file = mock(MultipartFile.class);
@@ -1186,7 +1234,7 @@ class ObjectServiceTest {
         when(file.isEmpty()).thenReturn(false);
         when(file.getSize()).thenReturn((long) jpegHeader.length);
         when(file.getOriginalFilename()).thenReturn("report.pdf");
-        when(file.getContentType()).thenReturn("application/pdf");
+        when(file.getContentType()).thenReturn("x".repeat(256));
 
         when(file.getInputStream()).thenAnswer(
                 invocation -> new ByteArrayInputStream(jpegHeader)

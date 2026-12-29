@@ -73,7 +73,9 @@ public class UploadSessionService {
         // Sanitize the filename before applying upload-specific limits.
         String filename = sanitizeFilename(originalFilename);
 
-        // Validate the general limit; actual image validation occurs during completion.
+        
+        UploadMetadataValidator.validateContentType(contentType);
+// Validate the general limit; actual image validation occurs during completion.
         uploadSizeValidator.validate(totalSizeBytes);
 
         if (chunkSize <= 0
@@ -746,11 +748,14 @@ public class UploadSessionService {
                 normalized.lastIndexOf('/') + 1
         );
 
-        if (sanitized.isBlank() || sanitized.length() > 255) {
+        if (sanitized.isBlank()) {
             throw new InvalidUploadException(
                     "Invalid filename."
             );
         }
+
+        
+        UploadMetadataValidator.validateFilename(sanitized);
 
         return sanitized;
     }

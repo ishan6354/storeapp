@@ -10,6 +10,7 @@ import com.stranger.application.exception.ObjectUnavailableException;
 import com.stranger.application.repository.ObjectChunkReplicaRepository;
 import com.stranger.application.repository.ObjectChunkRepository;
 import com.stranger.application.storage.DeleteOnCloseResource;
+import com.stranger.application.storage.TemporaryDirectoryLease;
 import com.stranger.application.storage.StorageNodeClient;
 import lombok.RequiredArgsConstructor;
 import org.springframework.core.io.Resource;
@@ -147,7 +148,12 @@ public class DistributedObjectDownloadService {
         Path assembledFile =
                 temporaryDirectory.resolve("object.bin");
 
+        TemporaryDirectoryLease directoryLease = null;
+
         try {
+
+            directoryLease =
+                    TemporaryDirectoryLease.acquire(temporaryDirectory);
 
             MessageDigest objectDigest = createSha256Digest();
 
@@ -228,10 +234,7 @@ public class DistributedObjectDownloadService {
             }
 
             // Return a Resource that deletes temporary files when consumed.
-            Resource resource = new DeleteOnCloseResource(
-                    assembledFile,
-                    temporaryDirectory
-            );
+            Resource resource = new DeleteOnCloseResource(assembledFile, temporaryDirectory, directoryLease);
 
             return resource;
 
@@ -242,6 +245,16 @@ public class DistributedObjectDownloadService {
                 deleteTemporaryDirectory(temporaryDirectory);
             } catch (IOException cleanupException) {
                 exception.addSuppressed(cleanupException);
+            }
+
+            if (directoryLease != null) {
+
+                try {
+                    directoryLease.close();
+
+                } catch (IOException leaseCleanupException) {
+                    exception.addSuppressed(leaseCleanupException);
+                }
             }
 
             throw exception;

@@ -34,7 +34,6 @@ public class AuthenticationService {
     private final UserRegistrationWriter userRegistrationWriter;
 
     // Registers a new StoreApp user without revealing email existence.
-    @Transactional
     public RegistrationResponse register(RegisterRequest request) {
 
         // Normalize the email to avoid casing inconsistencies.

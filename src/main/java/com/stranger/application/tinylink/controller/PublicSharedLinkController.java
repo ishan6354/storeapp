@@ -5,6 +5,7 @@ import com.stranger.application.domain.StoredObject;
 
 // Handles the actual object download.
 import com.stranger.application.service.ObjectService;
+import com.stranger.application.storage.DownloadResourceCleanup;
 import com.stranger.application.service.records.ObjectDownload;
 
 import com.stranger.application.tinylink.service.SharedLinkService;
@@ -22,6 +23,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RequestMapping;
+import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.io.IOException;
@@ -99,7 +101,8 @@ public class PublicSharedLinkController {
     @GetMapping("/{shortCode}")
     public ResponseEntity<Resource> downloadSharedObject(
 
-            @PathVariable String shortCode
+            @PathVariable String shortCode,
+            HttpServletRequest request
 
     ) throws IOException {
 
@@ -126,6 +129,9 @@ public class PublicSharedLinkController {
          */
         // Download the object using its resolved ID.
         ObjectDownload download = objectService.downloadShared(objectId);
+
+        // Clean up temporary distributed-download files after this request.
+        DownloadResourceCleanup.register(request, download.resource());
 
 
         // Extract the object's metadata.

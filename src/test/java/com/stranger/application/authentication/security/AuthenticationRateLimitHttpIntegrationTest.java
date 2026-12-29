@@ -36,10 +36,7 @@ import java.net.http.HttpResponse;
 
 import java.nio.charset.StandardCharsets;
 
-import java.util.Base64;
-import java.util.Map;
-import java.util.Set;
-import java.util.UUID;
+import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
@@ -249,6 +246,17 @@ class AuthenticationRateLimitHttpIntegrationTest {
         registry.add(
                 "storeapp.storage.upload-root",
                 () -> "target/auth-rate-limit-test/uploads"
+        );
+        // Deliberately small pool to expose nested-transaction starvation.
+        registry.add(
+                "spring.datasource.hikari.maximum-pool-size",
+                () -> 4
+        );
+
+// Fail reasonably quickly if all connections become occupied.
+        registry.add(
+                "spring.datasource.hikari.connection-timeout",
+                () -> 5000L
         );
     }
 
@@ -548,6 +556,94 @@ class AuthenticationRateLimitHttpIntegrationTest {
     // ============================================================
 // CONCURRENT REGISTRATION
 // ============================================================
+
+    @Test
+    void shouldHandleConcurrentRegistrationsWithSmallConnectionPool()
+            throws Exception {
+
+        TestHttpClient client = createHttpClient();
+
+        String emailPrefix = "pool-pressure-"
+                + UUID.randomUUID();
+
+        int registrationCount = 8;
+
+        List<String> emails = new ArrayList<>();
+
+        List<CompletableFuture<HttpResponse<String>>> futures =
+                new ArrayList<>();
+
+        /*
+         * Use different email addresses so the per-email rate limit
+         * does not interfere with the concurrency test.
+         */
+
+        for (int index = 0; index < registrationCount; index++) {
+
+            String email = emailPrefix + "-"
+                    + index
+                    + "@example.test";
+
+            emails.add(email);
+
+            String jsonBody = objectMapper.writeValueAsString(
+                    Map.of(
+                            "email", email,
+                            "password", TEST_PASSWORD
+                    )
+            );
+
+            HttpRequest request = HttpRequest.newBuilder(
+                            client.baseUri().resolve("/api/auth/register")
+                    )
+                    .header("Content-Type", "application/json")
+                    .header(
+                            client.csrfHeaderName(),
+                            client.csrfToken()
+                    )
+                    .POST(
+                            HttpRequest.BodyPublishers.ofString(jsonBody)
+                    )
+                    .build();
+
+            futures.add(
+                    client.httpClient().sendAsync(
+                            request,
+                            HttpResponse.BodyHandlers.ofString()
+                    )
+            );
+        }
+
+        // Wait for every concurrent registration to finish.
+        for (CompletableFuture<HttpResponse<String>> future : futures) {
+
+            HttpResponse<String> response =
+                    future.get(30, TimeUnit.SECONDS);
+
+            assertEquals(
+                    200,
+                    response.statusCode(),
+                    "Registration failed: " + response.body()
+            );
+        }
+
+        // Verify that PostgreSQL contains all eight accounts.
+        Integer userCount = jdbcTemplate.queryForObject(
+                """
+                SELECT COUNT(*)
+                FROM users
+                WHERE email LIKE ?
+                """,
+                Integer.class,
+                emailPrefix + "-%@example.test"
+        );
+
+        assertEquals(
+                registrationCount,
+                userCount,
+                "Every concurrent registration should create one account."
+        );
+    }
 
     @Test
     void shouldHandleConcurrentRegistrationForSameEmail()

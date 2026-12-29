@@ -91,8 +91,6 @@ class Settings(BaseSettings):
 
     log_level: str = "INFO"
 
-    rate_limit: str = "20/minute"
-
     model_config = SettingsConfigDict(
         extra="ignore",
         case_sensitive=False,

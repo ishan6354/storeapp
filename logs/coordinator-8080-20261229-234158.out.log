@@ -1,0 +1,145 @@
+
+  .   ____          _            __ _ _
+ /\\ / ___'_ __ _ _(_)_ __  __ _ \ \ \ \
+( ( )\___ | '_ | '_| | '_ \/ _` | \ \ \ \
+ \\/  ___)| |_)| | | | | || (_| |  ) ) ) )
+  '  |____| .__|_| |_|_| |_\__, | / / / /
+ =========|_|==============|___/=/_/_/_/
+
+ :: Spring Boot ::                (v4.2.1)
+
+2026-12-29T23:42:00.761+05:30  INFO 16204 --- [           main] com.stranger.application.Application     : Starting Application v0.0.1-SNAPSHOT using Java 26.0.2 with PID 16204 (E:\storeapp\target\application-0.0.1-SNAPSHOT.jar started by ishan in E:\storeapp)
+2026-12-29T23:42:00.768+05:30  INFO 16204 --- [           main] com.stranger.application.Application     : No active profile set, falling back to 1 default profile: "default"
+2026-12-29T23:42:02.662+05:30  INFO 16204 --- [           main] .s.d.r.c.RepositoryConfigurationDelegate : Multiple Spring Data modules found, entering strict repository configuration mode
+2026-12-29T23:42:02.665+05:30  INFO 16204 --- [           main] .s.d.r.c.RepositoryConfigurationDelegate : Bootstrapping Spring Data JPA repositories in DEFAULT mode.
+2026-12-29T23:42:02.827+05:30  INFO 16204 --- [           main] .s.d.r.c.RepositoryConfigurationDelegate : Finished Spring Data repository scanning in 147 ms. Found 9 JPA repository interfaces.
+2026-12-29T23:42:02.919+05:30  INFO 16204 --- [           main] .s.d.r.c.RepositoryConfigurationDelegate : Multiple Spring Data modules found, entering strict repository configuration mode
+2026-12-29T23:42:02.924+05:30  INFO 16204 --- [           main] .s.d.r.c.RepositoryConfigurationDelegate : Bootstrapping Spring Data Redis repositories in DEFAULT mode.
+2026-12-29T23:42:02.955+05:30  INFO 16204 --- [           main] .RepositoryConfigurationExtensionSupport : Spring Data Redis - Could not safely identify store assignment for repository candidate interface com.stranger.application.ai.rag.repository.DocumentIndexVersionRepository; If you want this repository to be a Redis repository, consider annotating your entities with one of these annotations: org.springframework.data.redis.core.RedisHash (preferred), or consider extending one of the following types with your repository: org.springframework.data.keyvalue.repository.KeyValueRepository
+2026-12-29T23:42:02.956+05:30  INFO 16204 --- [           main] .RepositoryConfigurationExtensionSupport : Spring Data Redis - Could not safely identify store assignment for repository candidate interface com.stranger.application.ai.repository.AiJobRepository; If you want this repository to be a Redis repository, consider annotating your entities with one of these annotations: org.springframework.data.redis.core.RedisHash (preferred), or consider extending one of the following types with your repository: org.springframework.data.keyvalue.repository.KeyValueRepository
+2026-12-29T23:42:02.957+05:30  INFO 16204 --- [           main] .RepositoryConfigurationExtensionSupport : Spring Data Redis - Could not safely identify store assignment for repository candidate interface com.stranger.application.authentication.repository.UserRepository; If you want this repository to be a Redis repository, consider annotating your entities with one of these annotations: org.springframework.data.redis.core.RedisHash (preferred), or consider extending one of the following types with your repository: org.springframework.data.keyvalue.repository.KeyValueRepository
+2026-12-29T23:42:02.959+05:30  INFO 16204 --- [           main] .RepositoryConfigurationExtensionSupport : Spring Data Redis - Could not safely identify store assignment for repository candidate interface com.stranger.application.repository.ObjectChunkReplicaRepository; If you want this repository to be a Redis repository, consider annotating your entities with one of these annotations: org.springframework.data.redis.core.RedisHash (preferred), or consider extending one of the following types with your repository: org.springframework.data.keyvalue.repository.KeyValueRepository
+2026-12-29T23:42:02.960+05:30  INFO 16204 --- [           main] .RepositoryConfigurationExtensionSupport : Spring Data Redis - Could not safely identify store assignment for repository candidate interface com.stranger.application.repository.ObjectChunkRepository; If you want this repository to be a Redis repository, consider annotating your entities with one of these annotations: org.springframework.data.redis.core.RedisHash (preferred), or consider extending one of the following types with your repository: org.springframework.data.keyvalue.repository.KeyValueRepository
+2026-12-29T23:42:02.961+05:30  INFO 16204 --- [           main] .RepositoryConfigurationExtensionSupport : Spring Data Redis - Could not safely identify store assignment for repository candidate interface com.stranger.application.repository.StoredObjectRepository; If you want this repository to be a Redis repository, consider annotating your entities with one of these annotations: org.springframework.data.redis.core.RedisHash (preferred), or consider extending one of the following types with your repository: org.springframework.data.keyvalue.repository.KeyValueRepository
+2026-12-29T23:42:02.962+05:30  INFO 16204 --- [           main] .RepositoryConfigurationExtensionSupport : Spring Data Redis - Could not safely identify store assignment for repository candidate interface com.stranger.application.repository.UploadPartRepository; If you want this repository to be a Redis repository, consider annotating your entities with one of these annotations: org.springframework.data.redis.core.RedisHash (preferred), or consider extending one of the following types with your repository: org.springframework.data.keyvalue.repository.KeyValueRepository
+2026-12-29T23:42:02.963+05:30  INFO 16204 --- [           main] .RepositoryConfigurationExtensionSupport : Spring Data Redis - Could not safely identify store assignment for repository candidate interface com.stranger.application.repository.UploadSessionRepository; If you want this repository to be a Redis repository, consider annotating your entities with one of these annotations: org.springframework.data.redis.core.RedisHash (preferred), or consider extending one of the following types with your repository: org.springframework.data.keyvalue.repository.KeyValueRepository
+2026-12-29T23:42:02.964+05:30  INFO 16204 --- [           main] .RepositoryConfigurationExtensionSupport : Spring Data Redis - Could not safely identify store assignment for repository candidate interface com.stranger.application.tinylink.repository.SharedLinkRepository; If you want this repository to be a Redis repository, consider annotating your entities with one of these annotations: org.springframework.data.redis.core.RedisHash (preferred), or consider extending one of the following types with your repository: org.springframework.data.keyvalue.repository.KeyValueRepository
+2026-12-29T23:42:02.965+05:30  INFO 16204 --- [           main] .s.d.r.c.RepositoryConfigurationDelegate : Finished Spring Data repository scanning in 19 ms. Found 0 Redis repository interfaces.
+2026-12-29T23:42:05.263+05:30  INFO 16204 --- [           main] o.s.boot.tomcat.TomcatWebServer          : Tomcat initialized with port 8080 (http)
+2026-12-29T23:42:05.302+05:30  INFO 16204 --- [           main] o.apache.catalina.core.StandardService   : Starting service [Tomcat]
+2026-12-29T23:42:05.304+05:30  INFO 16204 --- [           main] o.apache.catalina.core.StandardEngine    : Starting Servlet engine: [Apache Tomcat/11.0.30]
+2026-12-29T23:42:05.381+05:30  INFO 16204 --- [           main] b.w.c.s.WebApplicationContextInitializer : Root WebApplicationContext: initialization completed in 4527 ms
+2026-12-29T23:42:05.879+05:30  INFO 16204 --- [           main] com.zaxxer.hikari.HikariDataSource       : HikariPool-1 - Starting...
+2026-12-29T23:42:06.120+05:30  INFO 16204 --- [           main] com.zaxxer.hikari.pool.HikariPool        : HikariPool-1 - Added connection org.postgresql.jdbc.PgConnection@d512c1
+2026-12-29T23:42:06.123+05:30  INFO 16204 --- [           main] com.zaxxer.hikari.HikariDataSource       : HikariPool-1 - Start completed.
+2026-12-29T23:42:06.295+05:30  INFO 16204 --- [           main] liquibase.database                       : Set default schema name to public
+2026-12-29T23:42:07.853+05:30  INFO 16204 --- [           main] liquibase.changelog                      : Reading from public.databasechangelog
+2026-12-29T23:42:08.177+05:30  INFO 16204 --- [           main] liquibase.ui                             : Database is up to date, no changesets to execute
+2026-12-29T23:42:08.180+05:30  INFO 16204 --- [           main] liquibase.changelog                      : Reading from public.databasechangelog
+2026-12-29T23:42:08.195+05:30  INFO 16204 --- [           main] liquibase.util                           : UPDATE SUMMARY
+2026-12-29T23:42:08.196+05:30  INFO 16204 --- [           main] liquibase.util                           : Run:                          0
+2026-12-29T23:42:08.196+05:30  INFO 16204 --- [           main] liquibase.util                           : Previously run:              17
+2026-12-29T23:42:08.196+05:30  INFO 16204 --- [           main] liquibase.util                           : Filtered out:                 0
+2026-12-29T23:42:08.197+05:30  INFO 16204 --- [           main] liquibase.util                           : -------------------------------
+2026-12-29T23:42:08.197+05:30  INFO 16204 --- [           main] liquibase.util                           : Total change sets:           17
+2026-12-29T23:42:08.198+05:30  INFO 16204 --- [           main] liquibase.util                           : Update summary generated
+2026-12-29T23:42:08.200+05:30  INFO 16204 --- [           main] liquibase.command                        : Command execution complete
+2026-12-29T23:42:08.315+05:30  INFO 16204 --- [           main] org.hibernate.orm.jpa                    : HHH008540: Processing PersistenceUnitInfo [name: default]
+2026-12-29T23:42:08.385+05:30  INFO 16204 --- [           main] org.hibernate.orm.core                   : HHH000001: Hibernate ORM core version 7.4.18.Final
+2026-12-29T23:42:08.891+05:30  INFO 16204 --- [           main] o.s.o.j.p.SpringPersistenceUnitInfo      : No LoadTimeWeaver setup: ignoring JPA class transformer
+2026-12-29T23:42:09.021+05:30  INFO 16204 --- [           main] org.hibernate.orm.connections.pooling    : HHH10001005: Database info:
+	Database JDBC URL [jdbc:postgresql://localhost:5433/storeapp]
+	Database driver: PostgreSQL JDBC Driver
+	Database dialect: PostgreSQLDialect
+	Database version: 16.16
+	Default catalog/schema: storeapp/public
+	Autocommit mode: undefined/unknown
+	Isolation level: READ_COMMITTED [default READ_COMMITTED]
+	JDBC fetch size: none
+	Pool: DataSourceConnectionProvider
+	Minimum pool size: undefined/unknown
+	Maximum pool size: undefined/unknown
+2026-12-29T23:42:10.416+05:30  INFO 16204 --- [           main] org.hibernate.orm.core                   : HHH000489: No JTA platform available (set 'hibernate.transaction.jta.platform' to enable JTA platform integration)
+2026-12-29T23:42:10.478+05:30  INFO 16204 --- [           main] j.LocalContainerEntityManagerFactoryBean : Initialized JPA EntityManagerFactory for persistence unit 'default'
+2026-12-29T23:42:10.937+05:30  INFO 16204 --- [           main] o.s.d.j.r.query.QueryEnhancerFactories   : Hibernate is in classpath; If applicable, HQL parser will be used.
+2026-12-29T23:42:14.211+05:30  INFO 16204 --- [           main] itializeUserDetailsBeanManagerConfigurer : Global AuthenticationManager configured with UserDetailsService bean with name storeAppUserDetailsService
+2026-12-29T23:42:15.767+05:30  INFO 16204 --- [           main] o.s.b.a.e.web.EndpointLinksResolver      : Exposing 3 endpoints beneath base path '/actuator'
+2026-12-29T23:42:15.880+05:30  INFO 16204 --- [           main] o.s.m.s.b.SimpleBrokerMessageHandler     : Starting...
+2026-12-29T23:42:15.882+05:30  INFO 16204 --- [           main] o.s.m.s.b.SimpleBrokerMessageHandler     : BrokerAvailabilityEvent[available=true, SimpleBrokerMessageHandler [org.springframework.messaging.simp.broker.DefaultSubscriptionRegistry@4e328167]]
+2026-12-29T23:42:15.885+05:30  INFO 16204 --- [           main] o.s.m.s.b.SimpleBrokerMessageHandler     : Started.
+2026-12-29T23:42:15.906+05:30  INFO 16204 --- [           main] o.s.boot.tomcat.TomcatWebServer          : Tomcat started on port 8080 (http) with context path '/'
+2026-12-29T23:42:16.795+05:30  INFO 16204 --- [           main] com.stranger.application.Application     : Started Application in 16.794 seconds (process running for 17.992)
+2026-12-29T23:42:16.830+05:30  INFO 16204 --- [app-scheduler-1] c.s.a.worker.UploadCleanupWorker         : Starting upload cleanup cycle.
+2026-12-29T23:42:16.838+05:30  WARN 16204 --- [pp-scheduler-10] c.s.a.worker.ReplicaVerificationWorker   : Replica verification skipped. No healthy storage nodes.
+2026-12-29T23:42:17.105+05:30  WARN 16204 --- [app-scheduler-9] c.s.a.worker.ReplicaRepairWorker         : Replica repair skipped. Required healthy nodes: 2, available: 0
+2026-12-29T23:42:17.235+05:30  INFO 16204 --- [           main] c.s.a.service.StorageNodeHealthMonitor   : Starting initial storage-node health checks.
+2026-12-29T23:42:17.370+05:30  INFO 16204 --- [app-scheduler-1] c.s.a.worker.UploadCleanupWorker         : Upload cleanup cycle finished.
+2026-12-29T23:42:19.857+05:30  INFO 16204 --- [nio-8080-exec-1] o.a.c.c.C.[Tomcat].[localhost].[/]       : Initializing Spring DispatcherServlet 'dispatcherServlet'
+2026-12-29T23:42:19.861+05:30  INFO 16204 --- [nio-8080-exec-1] o.s.web.servlet.DispatcherServlet        : Initializing Servlet 'dispatcherServlet'
+2026-12-29T23:42:19.863+05:30  INFO 16204 --- [nio-8080-exec-1] o.s.web.servlet.DispatcherServlet        : Completed initialization in 2 ms
+2026-12-29T23:43:15.807+05:30  INFO 16204 --- [MessageBroker-1] o.s.w.s.c.WebSocketMessageBrokerStats    : WebSocketSession[0 current WS(0)-HttpStream(0)-HttpPoll(0), 0 total, 0 closed abnormally (0 connect failure, 0 send limit, 0 transport error)], stompSubProtocol[processed CONNECT(0)-CONNECTED(0)-DISCONNECT(0)], stompBrokerRelay[null], inboundChannel[pool size = 0, active threads = 0, queued tasks = 0, completed tasks = 0], outboundChannel[pool size = 0, active threads = 0, queued tasks = 0, completed tasks = 0], sockJsScheduler[pool size = 1, active threads = 1, queued tasks = 0, completed tasks = 0]
+2026-12-29T23:43:17.387+05:30  INFO 16204 --- [app-scheduler-4] c.s.a.worker.UploadCleanupWorker         : Starting upload cleanup cycle.
+2026-12-29T23:43:17.439+05:30  INFO 16204 --- [app-scheduler-4] c.s.a.worker.UploadCleanupWorker         : Upload cleanup cycle finished.
+2026-12-29T23:44:17.442+05:30  INFO 16204 --- [pp-scheduler-10] c.s.a.worker.UploadCleanupWorker         : Starting upload cleanup cycle.
+2026-12-29T23:44:17.493+05:30  INFO 16204 --- [pp-scheduler-10] c.s.a.worker.UploadCleanupWorker         : Upload cleanup cycle finished.
+2026-12-29T23:45:17.497+05:30  INFO 16204 --- [app-scheduler-8] c.s.a.worker.UploadCleanupWorker         : Starting upload cleanup cycle.
+2026-12-29T23:45:17.561+05:30  INFO 16204 --- [app-scheduler-8] c.s.a.worker.UploadCleanupWorker         : Upload cleanup cycle finished.
+2026-12-29T23:46:17.562+05:30  INFO 16204 --- [app-scheduler-9] c.s.a.worker.UploadCleanupWorker         : Starting upload cleanup cycle.
+2026-12-29T23:46:17.634+05:30  INFO 16204 --- [app-scheduler-9] c.s.a.worker.UploadCleanupWorker         : Upload cleanup cycle finished.
+2026-12-29T23:47:16.879+05:30  INFO 16204 --- [app-scheduler-4] c.s.a.worker.ReplicaVerificationWorker   : Found 16 replicas for integrity verification.
+2026-12-29T23:47:17.646+05:30  INFO 16204 --- [app-scheduler-2] c.s.a.worker.UploadCleanupWorker         : Starting upload cleanup cycle.
+2026-12-29T23:47:17.725+05:30  INFO 16204 --- [app-scheduler-2] c.s.a.worker.UploadCleanupWorker         : Upload cleanup cycle finished.
+2026-12-29T23:48:17.741+05:30  INFO 16204 --- [app-scheduler-7] c.s.a.worker.UploadCleanupWorker         : Starting upload cleanup cycle.
+2026-12-29T23:48:17.787+05:30  INFO 16204 --- [app-scheduler-7] c.s.a.worker.UploadCleanupWorker         : Upload cleanup cycle finished.
+2026-12-29T23:49:17.802+05:30  INFO 16204 --- [app-scheduler-5] c.s.a.worker.UploadCleanupWorker         : Starting upload cleanup cycle.
+2026-12-29T23:49:17.848+05:30  INFO 16204 --- [app-scheduler-5] c.s.a.worker.UploadCleanupWorker         : Upload cleanup cycle finished.
+2026-12-29T23:50:17.855+05:30  INFO 16204 --- [app-scheduler-5] c.s.a.worker.UploadCleanupWorker         : Starting upload cleanup cycle.
+2026-12-29T23:50:17.898+05:30  INFO 16204 --- [app-scheduler-5] c.s.a.worker.UploadCleanupWorker         : Upload cleanup cycle finished.
+2026-12-29T23:51:17.899+05:30  INFO 16204 --- [app-scheduler-8] c.s.a.worker.UploadCleanupWorker         : Starting upload cleanup cycle.
+2026-12-29T23:51:17.942+05:30  INFO 16204 --- [app-scheduler-8] c.s.a.worker.UploadCleanupWorker         : Upload cleanup cycle finished.
+2026-12-29T23:52:17.951+05:30  INFO 16204 --- [app-scheduler-5] c.s.a.worker.UploadCleanupWorker         : Starting upload cleanup cycle.
+2026-12-29T23:52:18.048+05:30  INFO 16204 --- [app-scheduler-5] c.s.a.worker.UploadCleanupWorker         : Upload cleanup cycle finished.
+2026-12-29T23:52:18.956+05:30  INFO 16204 --- [app-scheduler-4] c.s.a.worker.ReplicaVerificationWorker   : Found 16 replicas for integrity verification.
+2026-12-29T23:53:18.064+05:30  INFO 16204 --- [pp-scheduler-10] c.s.a.worker.UploadCleanupWorker         : Starting upload cleanup cycle.
+2026-12-29T23:53:18.104+05:30  INFO 16204 --- [pp-scheduler-10] c.s.a.worker.UploadCleanupWorker         : Upload cleanup cycle finished.
+2026-12-29T23:54:18.108+05:30  INFO 16204 --- [app-scheduler-4] c.s.a.worker.UploadCleanupWorker         : Starting upload cleanup cycle.
+2026-12-29T23:54:18.160+05:30  INFO 16204 --- [app-scheduler-4] c.s.a.worker.UploadCleanupWorker         : Upload cleanup cycle finished.
+2026-12-29T23:55:18.169+05:30  INFO 16204 --- [app-scheduler-4] c.s.a.worker.UploadCleanupWorker         : Starting upload cleanup cycle.
+2026-12-29T23:55:18.258+05:30  INFO 16204 --- [app-scheduler-4] c.s.a.worker.UploadCleanupWorker         : Upload cleanup cycle finished.
+2026-12-29T23:56:18.263+05:30  INFO 16204 --- [app-scheduler-7] c.s.a.worker.UploadCleanupWorker         : Starting upload cleanup cycle.
+2026-12-29T23:56:18.374+05:30  INFO 16204 --- [app-scheduler-7] c.s.a.worker.UploadCleanupWorker         : Upload cleanup cycle finished.
+2026-12-29T23:57:18.387+05:30  INFO 16204 --- [app-scheduler-1] c.s.a.worker.UploadCleanupWorker         : Starting upload cleanup cycle.
+2026-12-29T23:57:18.435+05:30  INFO 16204 --- [app-scheduler-1] c.s.a.worker.UploadCleanupWorker         : Upload cleanup cycle finished.
+2026-12-29T23:57:20.150+05:30  INFO 16204 --- [pp-scheduler-10] c.s.a.worker.ReplicaVerificationWorker   : Found 16 replicas for integrity verification.
+2026-12-29T23:58:18.436+05:30  INFO 16204 --- [app-scheduler-1] c.s.a.worker.UploadCleanupWorker         : Starting upload cleanup cycle.
+2026-12-29T23:58:18.470+05:30  INFO 16204 --- [app-scheduler-1] c.s.a.worker.UploadCleanupWorker         : Upload cleanup cycle finished.
+2026-12-29T23:59:18.475+05:30  INFO 16204 --- [pp-scheduler-10] c.s.a.worker.UploadCleanupWorker         : Starting upload cleanup cycle.
+2026-12-29T23:59:18.510+05:30  INFO 16204 --- [pp-scheduler-10] c.s.a.worker.UploadCleanupWorker         : Upload cleanup cycle finished.
+2026-12-30T00:00:18.517+05:30  INFO 16204 --- [app-scheduler-5] c.s.a.worker.UploadCleanupWorker         : Starting upload cleanup cycle.
+2026-12-30T00:00:18.564+05:30  INFO 16204 --- [app-scheduler-5] c.s.a.worker.UploadCleanupWorker         : Upload cleanup cycle finished.
+2026-12-30T00:01:18.568+05:30  INFO 16204 --- [app-scheduler-3] c.s.a.worker.UploadCleanupWorker         : Starting upload cleanup cycle.
+2026-12-30T00:01:18.628+05:30  INFO 16204 --- [app-scheduler-3] c.s.a.worker.UploadCleanupWorker         : Upload cleanup cycle finished.
+2026-12-30T00:02:18.641+05:30  INFO 16204 --- [app-scheduler-8] c.s.a.worker.UploadCleanupWorker         : Starting upload cleanup cycle.
+2026-12-30T00:02:18.690+05:30  INFO 16204 --- [app-scheduler-8] c.s.a.worker.UploadCleanupWorker         : Upload cleanup cycle finished.
+2026-12-30T00:02:21.511+05:30  INFO 16204 --- [app-scheduler-6] c.s.a.worker.ReplicaVerificationWorker   : Found 15 replicas for integrity verification.
+2026-12-30T00:03:18.703+05:30  INFO 16204 --- [app-scheduler-8] c.s.a.worker.UploadCleanupWorker         : Starting upload cleanup cycle.
+2026-12-30T00:03:18.756+05:30  INFO 16204 --- [app-scheduler-8] c.s.a.worker.UploadCleanupWorker         : Upload cleanup cycle finished.
+2026-12-30T00:04:18.760+05:30  INFO 16204 --- [app-scheduler-2] c.s.a.worker.UploadCleanupWorker         : Starting upload cleanup cycle.
+2026-12-30T00:04:18.834+05:30  INFO 16204 --- [app-scheduler-2] c.s.a.worker.UploadCleanupWorker         : Upload cleanup cycle finished.
+2026-12-30T00:05:18.848+05:30  INFO 16204 --- [app-scheduler-1] c.s.a.worker.UploadCleanupWorker         : Starting upload cleanup cycle.
+2026-12-30T00:05:18.882+05:30  INFO 16204 --- [app-scheduler-1] c.s.a.worker.UploadCleanupWorker         : Upload cleanup cycle finished.
+2026-12-30T00:05:46.829+05:30  INFO 16204 --- [nio-8080-exec-3] c.s.a.s.ObjectDeletionCoordinatorService : Deletion claimed for object cb34b0f4-9dc2-40a8-a293-54588caa0557.
+2026-12-30T00:05:46.885+05:30  INFO 16204 --- [nio-8080-exec-3] c.s.a.s.DistributedObjectDeletionService : Deleted object cb34b0f4-9dc2-40a8-a293-54588caa0557 from storage node storage-node-1.
+2026-12-30T00:05:46.907+05:30  INFO 16204 --- [nio-8080-exec-3] c.s.a.s.DistributedObjectDeletionService : Deleted object cb34b0f4-9dc2-40a8-a293-54588caa0557 from storage node storage-node-2.
+2026-12-30T00:05:46.930+05:30  INFO 16204 --- [nio-8080-exec-3] c.s.a.s.DistributedObjectDeletionService : Deleted object cb34b0f4-9dc2-40a8-a293-54588caa0557 from storage node storage-node-3.
+2026-12-30T00:05:46.930+05:30  INFO 16204 --- [nio-8080-exec-3] c.s.a.s.DistributedObjectDeletionService : Successfully deleted object cb34b0f4-9dc2-40a8-a293-54588caa0557 from all 3 storage nodes.
+2026-12-30T00:05:46.943+05:30  INFO 16204 --- [nio-8080-exec-3] c.s.a.s.ObjectDeletionCoordinatorService : Successfully completed deletion of object cb34b0f4-9dc2-40a8-a293-54588caa0557.
+2026-12-30T00:06:18.887+05:30  INFO 16204 --- [app-scheduler-9] c.s.a.worker.UploadCleanupWorker         : Starting upload cleanup cycle.
+2026-12-30T00:06:18.922+05:30  INFO 16204 --- [app-scheduler-9] c.s.a.worker.UploadCleanupWorker         : Upload cleanup cycle finished.
+2026-12-30T00:07:18.928+05:30  INFO 16204 --- [app-scheduler-3] c.s.a.worker.UploadCleanupWorker         : Starting upload cleanup cycle.
+2026-12-30T00:07:18.972+05:30  INFO 16204 --- [app-scheduler-3] c.s.a.worker.UploadCleanupWorker         : Upload cleanup cycle finished.
+2026-12-30T00:07:23.341+05:30  INFO 16204 --- [app-scheduler-1] c.s.a.worker.ReplicaVerificationWorker   : Found 15 replicas for integrity verification.
+2026-12-30T00:08:18.980+05:30  INFO 16204 --- [app-scheduler-2] c.s.a.worker.UploadCleanupWorker         : Starting upload cleanup cycle.
+2026-12-30T00:08:19.018+05:30  INFO 16204 --- [app-scheduler-2] c.s.a.worker.UploadCleanupWorker         : Upload cleanup cycle finished.
+2026-12-30T00:09:19.021+05:30  INFO 16204 --- [app-scheduler-6] c.s.a.worker.UploadCleanupWorker         : Starting upload cleanup cycle.
+2026-12-30T00:09:19.057+05:30  INFO 16204 --- [app-scheduler-6] c.s.a.worker.UploadCleanupWorker         : Upload cleanup cycle finished.

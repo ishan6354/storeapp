@@ -21,6 +21,7 @@ import com.stranger.application.service.records.ObjectDownload;
 
 // Handles object-management business logic.
 import com.stranger.application.service.ObjectService;
+import com.stranger.application.storage.DownloadResourceCleanup;
 
 import lombok.RequiredArgsConstructor;
 
@@ -36,6 +37,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
+import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.web.bind.annotation.RestController;
 
 import org.springframework.web.multipart.MultipartFile;
@@ -178,7 +180,8 @@ public class ObjectController {
     @GetMapping("/{objectId}")
     public ResponseEntity<Resource> download(
             @PathVariable UUID objectId,
-            @AuthenticationPrincipal StoreAppUserPrincipal principal
+            @AuthenticationPrincipal StoreAppUserPrincipal principal,
+            HttpServletRequest request
     ) throws IOException {
 
         /*
@@ -191,6 +194,9 @@ public class ObjectController {
                 objectId,
                 principal.userId()
         );
+
+        // Register temporary distributed-download cleanup.
+        DownloadResourceCleanup.register(request, download.resource());
 
 
         // Extract the object's metadata separately from its file contents.

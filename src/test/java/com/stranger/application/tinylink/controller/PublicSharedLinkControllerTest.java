@@ -19,6 +19,7 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 
+import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
@@ -130,7 +131,7 @@ class PublicSharedLinkControllerTest {
 
         // Execute the controller method directly.
         ResponseEntity<Resource> response =
-                controller.downloadSharedObject(shortCode);
+                controller.downloadSharedObject(shortCode, new MockHttpServletRequest());
 
         // Verify the HTTP response.
         assertEquals(200, response.getStatusCode().value());
@@ -197,7 +198,7 @@ class PublicSharedLinkControllerTest {
                 .thenReturn(new ObjectDownload(storedObject, resource));
 
         ResponseEntity<Resource> response =
-                controller.downloadSharedObject(shortCode);
+                controller.downloadSharedObject(shortCode, new MockHttpServletRequest());
 
         assertEquals(
                 MediaType.APPLICATION_OCTET_STREAM,
@@ -232,7 +233,7 @@ class PublicSharedLinkControllerTest {
                 .thenReturn(new ObjectDownload(storedObject, resource));
 
         ResponseEntity<Resource> response =
-                controller.downloadSharedObject(shortCode);
+                controller.downloadSharedObject(shortCode, new MockHttpServletRequest());
 
         assertEquals(
                 MediaType.APPLICATION_OCTET_STREAM,
@@ -267,7 +268,7 @@ class PublicSharedLinkControllerTest {
                 .thenReturn(new ObjectDownload(storedObject, resource));
 
         ResponseEntity<Resource> response =
-                controller.downloadSharedObject(shortCode);
+                controller.downloadSharedObject(shortCode, new MockHttpServletRequest());
 
         assertEquals(
                 MediaType.APPLICATION_OCTET_STREAM,

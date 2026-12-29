@@ -57,6 +57,73 @@ class UploadSessionServiceInitializationTest {
     }
 
     @Test
+    void shouldRejectMultipartFilenameLongerThan255Characters() {
+
+        assertThrows(
+                com.stranger.application.exception.InvalidUploadException.class,
+                () -> uploadSessionService.initializeUpload(
+                        "f".repeat(256),
+                        "application/pdf",
+                        1024L,
+                        UUID.randomUUID()
+                )
+        );
+
+        verifyNoInteractions(
+                objectRepository,
+                sessionRepository,
+                applicationEventPublisher
+        );
+    }
+
+    @Test
+    void shouldRejectMultipartContentTypeLongerThan255Characters() {
+
+        assertThrows(
+                com.stranger.application.exception.InvalidUploadException.class,
+                () -> uploadSessionService.initializeUpload(
+                        "document.pdf",
+                        "x".repeat(256),
+                        1024L,
+                        UUID.randomUUID()
+                )
+        );
+
+        verifyNoInteractions(
+                objectRepository,
+                sessionRepository,
+                applicationEventPublisher
+        );
+    }
+
+    @Test
+    void shouldAcceptMultipartMetadataExactlyAt255Characters() {
+
+        when(objectRepository.saveAndFlush(any(StoredObject.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+
+        when(sessionRepository.saveAndFlush(any(UploadSession.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+
+        String filename = "f".repeat(255);
+        String contentType = "x".repeat(255);
+
+        uploadSessionService.initializeUpload(
+                filename,
+                contentType,
+                1024L,
+                UUID.randomUUID()
+        );
+
+        ArgumentCaptor<StoredObject> captor =
+                ArgumentCaptor.forClass(StoredObject.class);
+
+        verify(objectRepository).saveAndFlush(captor.capture());
+
+        assertEquals(filename, captor.getValue().getOriginalFilename());
+        assertEquals(contentType, captor.getValue().getContentType());
+    }
+    @Test
     void shouldCreateDistributedObjectInUploadingState() {
 
         UUID ownerId = UUID.randomUUID();

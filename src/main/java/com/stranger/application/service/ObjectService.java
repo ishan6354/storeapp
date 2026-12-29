@@ -230,7 +230,7 @@ public class ObjectService {
      * @throws IOException if the file cannot be stored or read
      * @throws InvalidUploadException if the uploaded file is empty
      */
-    public StoredObject upload(MultipartFile file,UUID ownerId) throws IOException {
+    public StoredObject upload(MultipartFile file, UUID ownerId) throws IOException {
 
         /*
          * STEP 1: Validate the uploaded file.
@@ -247,13 +247,15 @@ public class ObjectService {
 
 
         // STEP 2: Remove any directory information from the filename.
-        // Enforce the configured maximum before creating object metadata.
+        // The sanitized filename is validated against the database limit.
         String filename = sanitizeFilename(
                 file.getOriginalFilename()
         );
 
+
         // Apply the general file-size limit first.
         uploadSizeValidator.validate(file.getSize());
+
 
         /*
          * Detect the actual file format using its signature.
@@ -272,6 +274,7 @@ public class ObjectService {
                     );
         }
 
+
         /*
          * Validate using the actual signature.
          *
@@ -285,8 +288,12 @@ public class ObjectService {
                 detectedContentType
         );
 
+
         /*
          * Resolve the MIME type before creating database metadata.
+         *
+         * A detected file signature takes precedence over the
+         * client-provided MIME type.
          */
         String resolvedContentType =
                 FileSignatureDetector.resolveContentType(
@@ -295,6 +302,15 @@ public class ObjectService {
                 );
 
 
+        /*
+         * Validate the final MIME type that will actually be persisted.
+         *
+         * This avoids rejecting valid files merely because their
+         * client-declared MIME type is unusually long.
+         */
+        UploadMetadataValidator.validateContentType(
+                resolvedContentType
+        );
 
 
         /*
@@ -621,7 +637,13 @@ public class ObjectService {
 
 
         // Handle filenames consisting entirely of directory separators.
-        return sanitized.isBlank() ? "unnamed" : sanitized;
+        if (sanitized.isBlank()) {
+            return "unnamed";
+        }
+
+        UploadMetadataValidator.validateFilename(sanitized);
+
+        return sanitized;
     }
 
 

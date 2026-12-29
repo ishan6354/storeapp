@@ -1,4 +1,14 @@
 package com.stranger.application.tinylink.controller;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.nio.file.Path;
+import java.nio.file.Files;
+import java.io.InputStream;
+import java.io.IOException;
+import org.springframework.http.HttpHeaders;
+import com.stranger.application.storage.TemporaryDirectoryLease;
+import com.stranger.application.storage.DeleteOnCloseResource;
+import com.stranger.application.config.DownloadResourceCleanupWebMvcConfig;
 
 import com.stranger.application.api.GlobalExceptionHandler;
 import com.stranger.application.authentication.security.SecurityConfig;
@@ -35,6 +45,7 @@ import org.springframework.web.cors.CorsConfigurationSource;
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
 
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.*;
 
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -61,6 +72,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @Import({
         SecurityConfig.class,
         GlobalExceptionHandler.class,
+        DownloadResourceCleanupWebMvcConfig.class,
+        com.stranger.application.web.DownloadResourceCleanupInterceptor.class,
         PublicSharedLinkHttpTest.TestSecurityConfiguration.class
 })
 class PublicSharedLinkHttpTest {
@@ -201,7 +214,112 @@ class PublicSharedLinkHttpTest {
 
 
     // ============================================================
-    // 2. INVALID SHARING LINK
+    // ============================================================
+    // 2. CLEANUP WHEN AN HTTP RANGE REQUEST IS UNSATISFIABLE
+    // ============================================================
+
+    @Test
+    void shouldCleanDistributedDownloadWhenRangeIsUnsatisfiable()
+            throws Exception {
+
+        String shortCode = "range-cleanup";
+        UUID objectId = UUID.randomUUID();
+
+        byte[] fileContent =
+                "shared distributed file".getBytes(StandardCharsets.UTF_8);
+
+        Path temporaryDirectory =
+                Files.createTempDirectory("storapp-download-");
+
+        Path assembledFile =
+                temporaryDirectory.resolve("object.bin");
+
+        Files.write(assembledFile, fileContent);
+
+        Path leaseFile = temporaryDirectory.resolveSibling(
+                temporaryDirectory.getFileName() + ".lease"
+        );
+
+        TemporaryDirectoryLease lease =
+                TemporaryDirectoryLease.acquire(temporaryDirectory);
+
+        AtomicBoolean streamOpened = new AtomicBoolean(false);
+
+        DeleteOnCloseResource resource = new DeleteOnCloseResource(
+                assembledFile,
+                temporaryDirectory,
+                lease
+        ) {
+            @Override
+            public InputStream getInputStream() throws IOException {
+                streamOpened.set(true);
+
+                // Bypass stream-close cleanup so this test specifically
+                // verifies the HTTP request-completion cleanup hook.
+                return Files.newInputStream(assembledFile);
+            }
+        };
+
+        try {
+
+            when(sharedLinkService.getUsableObjectId(shortCode))
+                    .thenReturn(objectId);
+
+            StoredObject metadata = mock(StoredObject.class);
+
+            when(metadata.getContentType())
+                    .thenReturn("application/octet-stream");
+
+            when(metadata.getOriginalFilename())
+                    .thenReturn("distributed-file.bin");
+
+            when(metadata.getSizeBytes())
+                    .thenReturn((long) fileContent.length);
+
+            when(objectService.downloadShared(objectId))
+                    .thenReturn(new ObjectDownload(metadata, resource));
+
+            mockMvc.perform(
+                            get("/s/{shortCode}", shortCode)
+                                    .header(
+                                            HttpHeaders.RANGE,
+                                            "bytes=1000-2000"
+                                    )
+                    )
+                    .andExpect(status().isRequestedRangeNotSatisfiable());
+
+            // Spring opens the resource while processing this response.
+            assertTrue(
+                    streamOpened.get(),
+                    "Spring should open the resource during response processing."
+            );
+
+            // The request-completion interceptor must delete the directory.
+            assertFalse(
+                    Files.exists(temporaryDirectory),
+                    "The temporary download directory should be deleted."
+            );
+
+            assertFalse(
+                    Files.exists(leaseFile),
+                    "The temporary directory lease file should be deleted."
+            );
+
+            verify(objectService).downloadShared(objectId);
+
+        } finally {
+
+            // Ensure the test does not leave temporary files behind.
+            if (Files.exists(temporaryDirectory)
+                    || Files.exists(leaseFile)) {
+                resource.cleanup();
+            }
+        }
+    }
+
+
+    // ============================================================
+    // 3. INVALID SHARING LINK
     // ============================================================
 
     @Test
@@ -235,7 +353,7 @@ class PublicSharedLinkHttpTest {
 
 
     // ============================================================
-    // 3. OBJECT TEMPORARILY UNAVAILABLE
+    // 4. OBJECT TEMPORARILY UNAVAILABLE
     // ============================================================
 
     @Test
@@ -277,7 +395,7 @@ class PublicSharedLinkHttpTest {
 
 
     // ============================================================
-    // 4. OTHER ENDPOINTS MUST REMAIN PROTECTED
+    // 5. OTHER ENDPOINTS MUST REMAIN PROTECTED
     // ============================================================
 
     @Test
