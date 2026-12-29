@@ -7,6 +7,7 @@ import lombok.Getter;
 import lombok.NoArgsConstructor;
 
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.Objects;
 import java.util.UUID;
 
@@ -410,7 +411,8 @@ public class DocumentIndexVersion {
 
         this.qdrantCleanupStatus = QdrantCleanupStatus.PENDING;
 
-        this.qdrantCleanupNextAttemptAt = Instant.now();
+        this.qdrantCleanupNextAttemptAt =
+                Instant.now().truncatedTo(ChronoUnit.MICROS);
 
         this.qdrantCleanupLeaseToken = null;
 
@@ -448,6 +450,9 @@ public class DocumentIndexVersion {
                 leaseUntil,
                 "Cleanup lease expiration cannot be null."
         );
+
+        now = now.truncatedTo(ChronoUnit.MICROS);
+        leaseUntil = leaseUntil.truncatedTo(ChronoUnit.MICROS);
 
         boolean pendingAndAvailable =
                 qdrantCleanupStatus == QdrantCleanupStatus.PENDING
@@ -501,6 +506,8 @@ public class DocumentIndexVersion {
             UUID expectedToken,
             Instant now
     ) {
+
+        now = now.truncatedTo(ChronoUnit.MICROS);
 
         return qdrantCleanupStatus == QdrantCleanupStatus.IN_PROGRESS
                 && expectedToken != null
@@ -559,6 +566,9 @@ public class DocumentIndexVersion {
                 "Next cleanup attempt timestamp cannot be null."
         );
 
+        now = now.truncatedTo(ChronoUnit.MICROS);
+        nextAttemptAt = nextAttemptAt.truncatedTo(ChronoUnit.MICROS);
+
         if (nextAttemptAt.isBefore(now)) {
 
             throw new IllegalArgumentException(
@@ -588,7 +598,7 @@ public class DocumentIndexVersion {
     @PrePersist
     protected void onCreate() {
 
-        Instant now = Instant.now();
+        Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
 
         this.createdAt = now;
 

@@ -20,6 +20,30 @@ server:
 
 storeapp:
 
+  auth:
+    rate-limit:
+      # Shared by every coordinator.
+      # Never commit the actual secret.
+      hmac-secret: ${STOREAPP_AUTH_RATE_LIMIT_HMAC_SECRET:}
+
+      login:
+        ip:
+          max-requests: 60
+          window: 5m
+
+        ip-email:
+          max-requests: 10
+          window: 15m
+
+      registration:
+        ip:
+          max-requests: 10
+          window: 1h
+
+        ip-email:
+          max-requests: 3
+          window: 1h
+
   rag:
     base-url: ${STOREAPP_RAG_BASE_URL:http://localhost:8001}
     shared-token: ${STOREAPP_RAG_SHARED_TOKEN:}

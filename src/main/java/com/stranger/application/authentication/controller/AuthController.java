@@ -3,8 +3,11 @@ package com.stranger.application.authentication.controller;
 import com.stranger.application.authentication.dto.AuthResponse;
 import com.stranger.application.authentication.dto.LoginRequest;
 import com.stranger.application.authentication.dto.RegisterRequest;
+import com.stranger.application.authentication.dto.RegistrationResponse;
 import com.stranger.application.authentication.security.StoreAppUserPrincipal;
 import com.stranger.application.authentication.service.AuthenticationService;
+import com.stranger.application.authentication.service.AuthRateLimitService;
+import com.stranger.application.exception.AuthenticationRateLimitExceededException;
 
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
@@ -31,6 +34,8 @@ import org.springframework.web.server.ResponseStatusException;
 public class AuthController {
 
     private final AuthenticationService authenticationService;
+
+    private final AuthRateLimitService authRateLimitService;
 
     private final SecurityContextRepository securityContextRepository;
 
@@ -62,12 +67,26 @@ public class AuthController {
 
     // Registers a new user.
     @PostMapping("/register")
-    @ResponseStatus(HttpStatus.CREATED)
-    public AuthResponse register(
-            @Valid @RequestBody RegisterRequest request
+    @ResponseStatus(HttpStatus.OK)
+    public RegistrationResponse register(
+            @Valid @RequestBody RegisterRequest request,
+            HttpServletRequest httpRequest
     ) {
 
+        // Check registration limits before performing database operations.
+        long retryAfterSeconds = authRateLimitService.checkRegistration(
+                httpRequest,
+                request.email()
+        );
+
+        if (retryAfterSeconds > 0) {
+            throw new AuthenticationRateLimitExceededException(
+                    retryAfterSeconds
+            );
+        }
+
         // Registration creates the account but does not automatically log in.
+        // The response deliberately does not disclose email existence.
         return authenticationService.register(request);
     }
 
@@ -78,6 +97,18 @@ public class AuthController {
             HttpServletRequest httpRequest,
             HttpServletResponse httpResponse
     ) {
+
+        // Check login limits before invoking BCrypt authentication.
+        long retryAfterSeconds = authRateLimitService.checkLogin(
+                httpRequest,
+                request.email()
+        );
+
+        if (retryAfterSeconds > 0) {
+            throw new AuthenticationRateLimitExceededException(
+                    retryAfterSeconds
+            );
+        }
 
         Authentication authentication;
 

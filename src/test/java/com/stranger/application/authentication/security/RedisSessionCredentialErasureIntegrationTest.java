@@ -86,6 +86,12 @@ class RedisSessionCredentialErasureIntegrationTest {
     private static final String TEST_NODE_TOKEN =
             "storeapp-test-node-token";
 
+    private static final String TEST_AUTH_RATE_LIMIT_HMAC_SECRET =
+            Base64.getEncoder().encodeToString(
+                    "storeapp-auth-rate-limit-test-secret"
+                            .getBytes(StandardCharsets.UTF_8)
+            );
+
 
     // ============================================================
     // TEST CONTAINERS
@@ -196,6 +202,12 @@ class RedisSessionCredentialErasureIntegrationTest {
         registry.add(
                 "STOREAPP_NODE_TOKEN",
                 () -> TEST_NODE_TOKEN
+        );
+
+        // Supply a test-only authentication rate-limit secret.
+        registry.add(
+                "storeapp.auth.rate-limit.hmac-secret",
+                () -> TEST_AUTH_RATE_LIMIT_HMAC_SECRET
         );
 
         // Use isolated storage directories.

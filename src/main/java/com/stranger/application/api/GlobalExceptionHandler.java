@@ -14,6 +14,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 // HTTP status codes and response objects.
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.http.ResponseEntity;
@@ -219,6 +220,43 @@ public class GlobalExceptionHandler {
      * Examples include invalid upload information or invalid
      * upload parameters.
      */
+    // ============================================================
+    // AUTHENTICATION RATE LIMIT EXCEEDED
+    // ============================================================
+
+    /**
+     * Handles excessive login or registration requests.
+     *
+     * HTTP 429 TOO MANY REQUESTS
+     *
+     * Retry-After tells the client how many seconds to wait
+     * before retrying.
+     */
+    @ExceptionHandler(AuthenticationRateLimitExceededException.class)
+    public ResponseEntity<ApiErrorResponse> handleAuthenticationRateLimitExceeded(
+            AuthenticationRateLimitExceededException exception,
+            HttpServletRequest request
+    ) {
+
+        HttpStatus status = HttpStatus.TOO_MANY_REQUESTS;
+
+        ApiErrorResponse response = new ApiErrorResponse(
+                Instant.now(),
+                status.value(),
+                status.getReasonPhrase(),
+                exception.getMessage(),
+                request.getRequestURI()
+        );
+
+        return ResponseEntity
+                .status(status)
+                .header(
+                        HttpHeaders.RETRY_AFTER,
+                        Long.toString(exception.getRetryAfterSeconds())
+                )
+                .body(response);
+    }
+
     @ExceptionHandler(InvalidUploadException.class)
     public ResponseEntity<ApiErrorResponse> handleInvalidUpload(
             InvalidUploadException exception,

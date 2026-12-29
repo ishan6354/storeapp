@@ -1,12 +1,13 @@
 package com.stranger.application.authentication.service;
 
 import com.stranger.application.authentication.domain.User;
-import com.stranger.application.authentication.dto.AuthResponse;
+import com.stranger.application.authentication.dto.RegistrationResponse;
 import com.stranger.application.authentication.dto.LoginRequest;
 import com.stranger.application.authentication.dto.RegisterRequest;
 import com.stranger.application.authentication.repository.UserRepository;
 import lombok.RequiredArgsConstructor;
 
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.authentication.AuthenticationManager;
 import org.springframework.security.authentication.BadCredentialsException;
@@ -30,10 +31,11 @@ public class AuthenticationService {
     private final UserRepository userRepository;
     private final PasswordEncoder passwordEncoder;
     private final AuthenticationManager authenticationManager;
+    private final UserRegistrationWriter userRegistrationWriter;
 
-    // Registers a new StoreApp user.
+    // Registers a new StoreApp user without revealing email existence.
     @Transactional
-    public AuthResponse register(RegisterRequest request) {
+    public RegistrationResponse register(RegisterRequest request) {
 
         // Normalize the email to avoid casing inconsistencies.
         String email = normalizeEmail(request.email());
@@ -41,28 +43,54 @@ public class AuthenticationService {
         // Check the actual UTF-8 byte length, not just character count.
         validateRegistrationPassword(request.password());
 
-        // Prevent registration using an existing email address.
+        /*
+         * Calculate the BCrypt hash before checking whether the email
+         * exists. This reduces the timing difference between the
+         * existing-email and new-email paths.
+         */
+        String passwordHash = passwordEncoder.encode(request.password());
+
+        // Use a generic response for both registration outcomes.
         if (userRepository.existsByEmailIgnoreCase(email)) {
-            throw new ResponseStatusException(
-                    HttpStatus.CONFLICT,
-                    "Email address is already registered"
+
+            return new RegistrationResponse(
+                    "If this email address was available, "
+                            + "registration has been completed."
             );
         }
-
-        // Hash the password before it is stored in PostgreSQL.
-        String passwordHash = passwordEncoder.encode(request.password());
 
         // Create a user with the default USER role.
         User user = new User(email, passwordHash);
 
-        // Persist the new user.
-        User savedUser = userRepository.saveAndFlush(user);
+        /*
+         * Insert the user in an independent transaction.
+         *
+         * Another coordinator might register the same email
+         * after our initial existence check.
+         */
+        try {
 
-        // Return only public user information.
-        // Never expose the password hash.
-        return new AuthResponse(
-                savedUser.getId(),
-                savedUser.getEmail()
+            userRegistrationWriter.create(user);
+
+        } catch (DataIntegrityViolationException exception) {
+
+            /*
+             * The independent transaction has already rolled back.
+             *
+             * Check whether another coordinator successfully registered
+             * this email. If so, return the same generic response.
+             *
+             * Do not hide unrelated database constraint violations.
+             */
+            if (!userRepository.existsByEmailIgnoreCase(email)) {
+                throw exception;
+            }
+        }
+
+        // Never disclose whether the email already existed.
+        return new RegistrationResponse(
+                "If this email address was available, "
+                        + "registration has been completed."
         );
     }
 

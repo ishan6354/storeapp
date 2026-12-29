@@ -10,6 +10,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -42,7 +43,7 @@ public class QdrantCleanupStateService {
             );
         }
 
-        Instant now = Instant.now();
+        Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
 
         List<DocumentIndexVersion> candidates =
                 repository.findQdrantCleanupCandidatesForUpdate(
@@ -92,7 +93,7 @@ public class QdrantCleanupStateService {
             return false;
         }
 
-        Instant now = Instant.now();
+        Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
 
         if (!version.ownsQdrantCleanupLease(
                 task.leaseToken(),
@@ -136,7 +137,7 @@ public class QdrantCleanupStateService {
             return false;
         }
 
-        Instant now = Instant.now();
+        Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
 
         if (!version.ownsQdrantCleanupLease(
                 task.leaseToken(),
