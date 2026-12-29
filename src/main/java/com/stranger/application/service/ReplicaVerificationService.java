@@ -2,6 +2,7 @@ package com.stranger.application.service;
 
 import com.stranger.application.config.StorageNodeProperties;
 import com.stranger.application.exception.ChunkMissingOnNodeException;
+import com.stranger.application.repository.ReplicaVerificationProjection;
 
 import com.stranger.application.storage.StorageNodeClient;
 import lombok.Getter;
@@ -282,6 +283,263 @@ public class ReplicaVerificationService {
      * @return an initialized SHA-256 MessageDigest
      * @throws IllegalStateException if SHA-256 is unavailable
      */
+
+    /**
+     * Physically verifies an alternate replica for corrupt-replica cleanup.
+     *
+     * Unlike ordinary verification, successful verification retains
+     * its lease. The caller must close the returned handle after the
+     * corrupt replica has been removed or cleanup has been abandoned.
+     */
+    public Optional<VerifiedReplicaLease> verifyReplicaForCorruptCleanup(
+            ReplicaVerificationProjection candidate
+    ) throws IOException {
+
+        if (candidate == null
+                || candidate.getObjectId() == null
+                || candidate.getChunkNumber() == null
+                || candidate.getNodeId() == null
+                || candidate.getExpectedSizeBytes() == null
+                || candidate.getExpectedChecksumSha256() == null) {
+
+            throw new IllegalArgumentException(
+                    "Replica verification candidate metadata is incomplete."
+            );
+        }
+
+        UUID objectId = candidate.getObjectId();
+        int chunkNumber = candidate.getChunkNumber();
+        String nodeId = candidate.getNodeId();
+
+        StorageNodeProperties.Node node = nodeProperties.nodes()
+                .stream()
+                .filter(configured -> configured.id().equals(nodeId))
+                .findFirst()
+                .orElseThrow(() ->
+                        new IllegalArgumentException(
+                                "Unknown storage node: " + nodeId
+                        )
+                );
+
+        // Recheck health because the candidate query may be stale.
+        boolean healthy = healthMonitor.getAvailableNodes()
+                .stream()
+                .anyMatch(available -> available.id().equals(nodeId));
+
+        if (!healthy) {
+            return Optional.empty();
+        }
+
+        // Claim exclusive verification ownership.
+        Optional<UUID> leaseResult =
+                metadataService.beginReplicaVerification(
+                        objectId,
+                        chunkNumber,
+                        nodeId
+                );
+
+        if (leaseResult.isEmpty()) {
+            return Optional.empty();
+        }
+
+        UUID leaseToken = leaseResult.get();
+
+        VerificationLeaseHeartbeatService.Lease heartbeatLease = null;
+        boolean retainLease = false;
+
+        try {
+
+            // Keep renewing the verification lease during the operation
+            // and while the caller performs corrupt-replica cleanup.
+            heartbeatLease = heartbeatService.start(
+                    objectId,
+                    chunkNumber,
+                    nodeId,
+                    leaseToken
+            );
+
+            MessageDigest digest = createSha256Digest();
+
+            CountingOutputStream counter = new CountingOutputStream(
+                    OutputStream.nullOutputStream()
+            );
+
+            try (DigestOutputStream output =
+                         new DigestOutputStream(counter, digest)) {
+
+                try {
+                    storageNodeClient.copyChunkTo(
+                            node,
+                            objectId,
+                            chunkNumber,
+                            output
+                    );
+
+                } catch (ChunkMissingOnNodeException exception) {
+
+                    heartbeatLease.assertOwned();
+
+                    metadataService.markReplicaMissing(
+                            objectId,
+                            chunkNumber,
+                            nodeId,
+                            leaseToken
+                    );
+
+                    return Optional.empty();
+                }
+            }
+
+            String actualChecksum = HexFormat.of()
+                    .formatHex(digest.digest());
+
+            long actualSize = counter.getCount();
+
+            boolean sizeMatches =
+                    actualSize == candidate.getExpectedSizeBytes();
+
+            boolean checksumMatches = actualChecksum.equalsIgnoreCase(
+                    candidate.getExpectedChecksumSha256()
+            );
+
+            if (!sizeMatches || !checksumMatches) {
+
+                heartbeatLease.assertOwned();
+
+                metadataService.markReplicaCorrupt(
+                        objectId,
+                        chunkNumber,
+                        nodeId,
+                        leaseToken
+                );
+
+                return Optional.empty();
+            }
+
+            // Confirm that verification ownership has not been lost.
+            heartbeatLease.assertOwned();
+
+            boolean recorded =
+                    metadataService.markReplicaVerifiedForCorruptCleanup(
+                            objectId,
+                            chunkNumber,
+                            nodeId,
+                            leaseToken
+                    );
+
+            if (!recorded) {
+                return Optional.empty();
+            }
+
+            // Transfer lease ownership to the returned handle.
+            retainLease = true;
+
+            return Optional.of(
+                    new VerifiedReplicaLease(
+                            metadataService,
+                            heartbeatLease,
+                            objectId,
+                            chunkNumber,
+                            nodeId,
+                            leaseToken
+                    )
+            );
+
+        } finally {
+
+            // Failed verification must never leave an owned lease behind.
+            if (!retainLease) {
+
+                if (heartbeatLease != null) {
+                    heartbeatLease.close();
+                }
+
+                metadataService.releaseReplicaVerification(
+                        objectId,
+                        chunkNumber,
+                        nodeId,
+                        leaseToken
+                );
+            }
+        }
+    }
+
+
+    /**
+     * Holds a successfully verified replica's lease while another
+     * replica is undergoing physical cleanup.
+     */
+    public static final class VerifiedReplicaLease implements AutoCloseable {
+
+        private final DistributedChunkMetadataService metadataService;
+
+        private final VerificationLeaseHeartbeatService.Lease heartbeatLease;
+
+        private final UUID objectId;
+
+        private final int chunkNumber;
+
+        private final String nodeId;
+
+        private final UUID leaseToken;
+
+        private boolean closed;
+
+        private VerifiedReplicaLease(
+                DistributedChunkMetadataService metadataService,
+                VerificationLeaseHeartbeatService.Lease heartbeatLease,
+                UUID objectId,
+                int chunkNumber,
+                String nodeId,
+                UUID leaseToken
+        ) {
+            this.metadataService = metadataService;
+            this.heartbeatLease = heartbeatLease;
+            this.objectId = objectId;
+            this.chunkNumber = chunkNumber;
+            this.nodeId = nodeId;
+            this.leaseToken = leaseToken;
+        }
+
+        public void assertOwned() {
+            if (closed) {
+                throw new IllegalStateException(
+                        "Verified replica lease has already been closed."
+                );
+            }
+
+            heartbeatLease.assertOwned();
+        }
+
+        public String nodeId() {
+            return nodeId;
+        }
+
+        public UUID leaseToken() {
+            return leaseToken;
+        }
+
+        @Override
+        public void close() {
+
+            if (closed) {
+                return;
+            }
+
+            closed = true;
+
+            // Stop renewing before releasing the database lease.
+            heartbeatLease.close();
+
+            metadataService.releaseReplicaVerification(
+                    objectId,
+                    chunkNumber,
+                    nodeId,
+                    leaseToken
+            );
+        }
+    }
+
 
     private MessageDigest createSha256Digest() {
 

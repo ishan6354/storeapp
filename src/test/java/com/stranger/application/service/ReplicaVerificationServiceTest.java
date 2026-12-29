@@ -2,6 +2,7 @@ package com.stranger.application.service;
 
 import com.stranger.application.config.StorageNodeProperties;
 import com.stranger.application.exception.ChunkMissingOnNodeException;
+import com.stranger.application.repository.ReplicaVerificationProjection;
 import com.stranger.application.storage.StorageNodeClient;
 
 import org.junit.jupiter.api.AfterEach;
@@ -588,6 +589,347 @@ class ReplicaVerificationServiceTest {
     // =========================================================
     // TEST HELPER METHODS.
     // =========================================================
+
+    // =========================================================
+    // CLEANUP-SPECIFIC VERIFICATION TESTS
+    // =========================================================
+
+    @Test
+    void verifyReplicaForCorruptCleanup_shouldRetainLeaseAfterSuccessfulVerification()
+            throws Exception {
+
+        givenHealthyNode();
+        givenVerificationLease();
+        givenSourceData(CHUNK_DATA);
+
+        ReplicaVerificationProjection candidate = givenCandidate();
+
+        when(metadataService.markReplicaVerifiedForCorruptCleanup(
+                OBJECT_ID,
+                CHUNK_NUMBER,
+                NODE_ID,
+                LEASE_TOKEN
+        )).thenReturn(true);
+
+        Optional<ReplicaVerificationService.VerifiedReplicaLease> result =
+                verificationService.verifyReplicaForCorruptCleanup(candidate);
+
+        assertTrue(result.isPresent());
+
+        ReplicaVerificationService.VerifiedReplicaLease lease =
+                result.orElseThrow();
+
+        lease.assertOwned();
+
+        // Successful verification must not release the lease immediately.
+        verify(metadataService).markReplicaVerifiedForCorruptCleanup(
+                OBJECT_ID,
+                CHUNK_NUMBER,
+                NODE_ID,
+                LEASE_TOKEN
+        );
+
+        verify(metadataService, never()).releaseReplicaVerification(
+                OBJECT_ID,
+                CHUNK_NUMBER,
+                NODE_ID,
+                LEASE_TOKEN
+        );
+
+        // Closing the handle releases the protected alternate replica.
+        lease.close();
+
+        assertThrows(
+                IllegalStateException.class,
+                lease::assertOwned
+        );
+
+        verify(metadataService).releaseReplicaVerification(
+                OBJECT_ID,
+                CHUNK_NUMBER,
+                NODE_ID,
+                LEASE_TOKEN
+        );
+    }
+
+    @Test
+    void verifyReplicaForCorruptCleanup_shouldMarkIncorrectChecksumCorrupt()
+            throws Exception {
+
+        givenHealthyNode();
+        givenVerificationLease();
+
+        byte[] corruptedData =
+                "Modified chunk contents".getBytes(StandardCharsets.UTF_8);
+
+        givenSourceData(corruptedData);
+
+        ReplicaVerificationProjection candidate = givenCandidate();
+
+        when(metadataService.markReplicaCorrupt(
+                OBJECT_ID,
+                CHUNK_NUMBER,
+                NODE_ID,
+                LEASE_TOKEN
+        )).thenReturn(true);
+
+        Optional<ReplicaVerificationService.VerifiedReplicaLease> result =
+                verificationService.verifyReplicaForCorruptCleanup(candidate);
+
+        assertTrue(result.isEmpty());
+
+        verify(metadataService).markReplicaCorrupt(
+                OBJECT_ID,
+                CHUNK_NUMBER,
+                NODE_ID,
+                LEASE_TOKEN
+        );
+
+        verify(metadataService, never())
+                .markReplicaVerifiedForCorruptCleanup(
+                        any(),
+                        anyInt(),
+                        any(),
+                        any()
+                );
+
+        verify(metadataService).releaseReplicaVerification(
+                OBJECT_ID,
+                CHUNK_NUMBER,
+                NODE_ID,
+                LEASE_TOKEN
+        );
+    }
+
+    @Test
+    void verifyReplicaForCorruptCleanup_shouldRejectIncorrectSize()
+            throws Exception {
+
+        givenHealthyNode();
+        givenVerificationLease();
+
+        byte[] incorrectSizeData = new byte[CHUNK_DATA.length + 1];
+
+        System.arraycopy(
+                CHUNK_DATA,
+                0,
+                incorrectSizeData,
+                0,
+                CHUNK_DATA.length
+        );
+
+        incorrectSizeData[CHUNK_DATA.length] = 1;
+
+        givenSourceData(incorrectSizeData);
+
+        ReplicaVerificationProjection candidate = givenCandidate();
+
+        when(metadataService.markReplicaCorrupt(
+                OBJECT_ID,
+                CHUNK_NUMBER,
+                NODE_ID,
+                LEASE_TOKEN
+        )).thenReturn(true);
+
+        Optional<ReplicaVerificationService.VerifiedReplicaLease> result =
+                verificationService.verifyReplicaForCorruptCleanup(candidate);
+
+        assertTrue(result.isEmpty());
+
+        verify(metadataService).markReplicaCorrupt(
+                OBJECT_ID,
+                CHUNK_NUMBER,
+                NODE_ID,
+                LEASE_TOKEN
+        );
+
+        verify(metadataService).releaseReplicaVerification(
+                OBJECT_ID,
+                CHUNK_NUMBER,
+                NODE_ID,
+                LEASE_TOKEN
+        );
+    }
+
+    @Test
+    void verifyReplicaForCorruptCleanup_shouldMarkMissingWhenPhysicalChunkIsMissing()
+            throws Exception {
+
+        givenHealthyNode();
+        givenVerificationLease();
+
+        ReplicaVerificationProjection candidate = givenCandidate();
+
+        doThrow(new ChunkMissingOnNodeException(
+                NODE_ID,
+                OBJECT_ID,
+                CHUNK_NUMBER
+        )).when(storageNodeClient).copyChunkTo(
+                eq(NODE),
+                eq(OBJECT_ID),
+                eq(CHUNK_NUMBER),
+                any(OutputStream.class)
+        );
+
+        when(metadataService.markReplicaMissing(
+                OBJECT_ID,
+                CHUNK_NUMBER,
+                NODE_ID,
+                LEASE_TOKEN
+        )).thenReturn(true);
+
+        Optional<ReplicaVerificationService.VerifiedReplicaLease> result =
+                verificationService.verifyReplicaForCorruptCleanup(candidate);
+
+        assertTrue(result.isEmpty());
+
+        verify(metadataService).markReplicaMissing(
+                OBJECT_ID,
+                CHUNK_NUMBER,
+                NODE_ID,
+                LEASE_TOKEN
+        );
+
+        verify(metadataService).releaseReplicaVerification(
+                OBJECT_ID,
+                CHUNK_NUMBER,
+                NODE_ID,
+                LEASE_TOKEN
+        );
+    }
+
+    @Test
+    void verifyReplicaForCorruptCleanup_shouldReleaseLeaseWhenStorageRequestFails()
+            throws Exception {
+
+        givenHealthyNode();
+        givenVerificationLease();
+
+        ReplicaVerificationProjection candidate = givenCandidate();
+
+        doThrow(new IOException("Storage node temporarily unavailable"))
+                .when(storageNodeClient).copyChunkTo(
+                        eq(NODE),
+                        eq(OBJECT_ID),
+                        eq(CHUNK_NUMBER),
+                        any(OutputStream.class)
+                );
+
+        assertThrows(
+                IOException.class,
+                () -> verificationService.verifyReplicaForCorruptCleanup(candidate)
+        );
+
+        verify(metadataService, never())
+                .markReplicaVerifiedForCorruptCleanup(
+                        any(),
+                        anyInt(),
+                        any(),
+                        any()
+                );
+
+        verify(metadataService).releaseReplicaVerification(
+                OBJECT_ID,
+                CHUNK_NUMBER,
+                NODE_ID,
+                LEASE_TOKEN
+        );
+    }
+
+    @Test
+    void verifyReplicaForCorruptCleanup_shouldSkipWhenLeaseCannotBeClaimed()
+            throws Exception {
+
+        givenHealthyNode();
+
+        ReplicaVerificationProjection candidate = givenCandidate();
+
+        when(metadataService.beginReplicaVerification(
+                OBJECT_ID,
+                CHUNK_NUMBER,
+                NODE_ID
+        )).thenReturn(Optional.empty());
+
+        Optional<ReplicaVerificationService.VerifiedReplicaLease> result =
+                verificationService.verifyReplicaForCorruptCleanup(candidate);
+
+        assertTrue(result.isEmpty());
+
+        verifyNoInteractions(storageNodeClient);
+
+        verify(metadataService, never()).releaseReplicaVerification(
+                any(),
+                anyInt(),
+                any(),
+                any()
+        );
+    }
+
+    @Test
+    void verifyReplicaForCorruptCleanup_shouldReleaseLeaseWhenMetadataRejectsVerification()
+            throws Exception {
+
+        givenHealthyNode();
+        givenVerificationLease();
+        givenSourceData(CHUNK_DATA);
+
+        ReplicaVerificationProjection candidate = givenCandidate();
+
+        when(metadataService.markReplicaVerifiedForCorruptCleanup(
+                OBJECT_ID,
+                CHUNK_NUMBER,
+                NODE_ID,
+                LEASE_TOKEN
+        )).thenReturn(false);
+
+        Optional<ReplicaVerificationService.VerifiedReplicaLease> result =
+                verificationService.verifyReplicaForCorruptCleanup(candidate);
+
+        assertTrue(result.isEmpty());
+
+        verify(metadataService).releaseReplicaVerification(
+                OBJECT_ID,
+                CHUNK_NUMBER,
+                NODE_ID,
+                LEASE_TOKEN
+        );
+    }
+
+    @Test
+    void verifyReplicaForCorruptCleanup_shouldSkipUnhealthyAlternate()
+            throws Exception {
+
+        when(healthMonitor.getAvailableNodes()).thenReturn(List.of());
+
+        ReplicaVerificationProjection candidate = givenCandidate();
+
+        Optional<ReplicaVerificationService.VerifiedReplicaLease> result =
+                verificationService.verifyReplicaForCorruptCleanup(candidate);
+
+        assertTrue(result.isEmpty());
+
+        verifyNoInteractions(metadataService);
+        verifyNoInteractions(storageNodeClient);
+    }
+
+
+    private ReplicaVerificationProjection givenCandidate() {
+
+        ReplicaVerificationProjection candidate =
+                mock(ReplicaVerificationProjection.class);
+
+        when(candidate.getObjectId()).thenReturn(OBJECT_ID);
+        when(candidate.getChunkNumber()).thenReturn(CHUNK_NUMBER);
+        when(candidate.getNodeId()).thenReturn(NODE_ID);
+
+        when(candidate.getExpectedSizeBytes())
+                .thenReturn((long) CHUNK_DATA.length);
+
+        when(candidate.getExpectedChecksumSha256())
+                .thenReturn(EXPECTED_CHECKSUM);
+
+        return candidate;
+    }
 
     private void givenHealthyNode() {
 

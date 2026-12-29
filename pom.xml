@@ -140,6 +140,7 @@
 
 					<!-- Keep Java 17 as the compilation target. -->
 					<release>${java.version}</release>
+					<proc>full</proc>
 
 					<!-- Explicitly register Lombok as an annotation processor.
                          This is important when Maven runs on Java 23 or newer. -->

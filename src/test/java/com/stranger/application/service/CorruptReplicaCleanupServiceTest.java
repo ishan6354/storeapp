@@ -2,6 +2,7 @@ package com.stranger.application.service;
 
 import com.stranger.application.config.StorageNodeProperties;
 import com.stranger.application.repository.CorruptReplicaProjection;
+import com.stranger.application.repository.ReplicaVerificationProjection;
 import com.stranger.application.storage.StorageNodeClient;
 
 import org.junit.jupiter.api.BeforeEach;
@@ -15,6 +16,7 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.web.client.RestClientException;
 
+import java.io.IOException;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
@@ -34,12 +36,22 @@ class CorruptReplicaCleanupServiceTest {
 
     private static final String NODE_ID = "storage-node-3";
 
-    private static final UUID LEASE_TOKEN = UUID.randomUUID();
+    private static final String VERIFIED_NODE_ID = "storage-node-1";
+
+    private static final UUID CLEANUP_LEASE_TOKEN = UUID.randomUUID();
+
+    private static final UUID VERIFICATION_LEASE_TOKEN = UUID.randomUUID();
 
     private static final StorageNodeProperties.Node NODE =
             new StorageNodeProperties.Node(
                     NODE_ID,
                     "http://localhost:8083"
+            );
+
+    private static final StorageNodeProperties.Node VERIFIED_NODE =
+            new StorageNodeProperties.Node(
+                    VERIFIED_NODE_ID,
+                    "http://localhost:8081"
             );
 
     @Mock
@@ -52,21 +64,26 @@ class CorruptReplicaCleanupServiceTest {
     private DistributedChunkMetadataService metadataService;
 
     @Mock
+    private ReplicaVerificationService replicaVerificationService;
+
+    @Mock
     private CorruptReplicaProjection replicaProjection;
+
+    @Mock
+    private ReplicaVerificationProjection candidateProjection;
+
+    @Mock
+    private ReplicaVerificationService.VerifiedReplicaLease verifiedLease;
 
     private CorruptReplicaCleanupService cleanupService;
 
     @BeforeEach
     void setUp() {
 
-        // Configure the three-node StoreApp cluster.
         StorageNodeProperties nodeProperties =
                 new StorageNodeProperties(
                         List.of(
-                                new StorageNodeProperties.Node(
-                                        "storage-node-1",
-                                        "http://localhost:8081"
-                                ),
+                                VERIFIED_NODE,
                                 new StorageNodeProperties.Node(
                                         "storage-node-2",
                                         "http://localhost:8082"
@@ -76,60 +93,66 @@ class CorruptReplicaCleanupServiceTest {
                         2
                 );
 
-        // Construct the actual cleanup service using mocked dependencies.
         cleanupService = new CorruptReplicaCleanupService(
                 nodeProperties,
                 healthMonitor,
                 storageNodeClient,
-                metadataService
+                metadataService,
+                replicaVerificationService
         );
 
-        // Set the cleanup lease duration normally injected by Spring.
         ReflectionTestUtils.setField(
                 cleanupService,
                 "cleanupLeaseMinutes",
                 10L
         );
-
-        // Configure the replica projection returned by the repository.
-        when(replicaProjection.getObjectId())
-                .thenReturn(OBJECT_ID);
-
-        when(replicaProjection.getChunkNumber())
-                .thenReturn(CHUNK_NUMBER);
-
-        when(replicaProjection.getNodeId())
-                .thenReturn(NODE_ID);
     }
 
+    // =========================================================
+    // SUCCESSFUL CLEANUP
+    // =========================================================
+
     @Test
-    void cleanupCorruptReplica_shouldDeletePhysicalChunkAndUpdateMetadata()
+    void cleanupCorruptReplica_shouldVerifyAlternateBeforeDeletion()
             throws Exception {
 
-        // Arrange: make the target storage node healthy.
-        givenHealthyNode();
-
-        // Arrange: allow the metadata service to grant the cleanup lease.
+        givenTargetProjection();
+        givenHealthyNodes();
+        givenCandidate();
+        givenSuccessfulVerification();
         givenCleanupLease();
 
-        // Simulate successful metadata transition after physical deletion.
         when(metadataService.markCorruptReplicaCleaned(
                 OBJECT_ID,
                 CHUNK_NUMBER,
                 NODE_ID,
-                LEASE_TOKEN
+                CLEANUP_LEASE_TOKEN
         )).thenReturn(true);
 
-        // Act: execute corrupt replica cleanup.
         boolean cleaned = cleanupService.cleanupCorruptReplica(
                 replicaProjection
         );
 
-        // Assert: cleanup completed successfully.
         assertTrue(cleaned);
 
-        // Verify physical deletion happens before the metadata transition.
-        InOrder order = inOrder(storageNodeClient, metadataService);
+        // The alternate must be physically verified before cleanup.
+        InOrder order = inOrder(
+                replicaVerificationService,
+                metadataService,
+                storageNodeClient
+        );
+
+        order.verify(replicaVerificationService)
+                .verifyReplicaForCorruptCleanup(candidateProjection);
+
+        order.verify(metadataService).claimCorruptReplicaCleanup(
+                eq(OBJECT_ID),
+                eq(CHUNK_NUMBER),
+                eq(NODE_ID),
+                eq(VERIFIED_NODE_ID),
+                eq(VERIFICATION_LEASE_TOKEN),
+                any(Instant.class)
+        );
 
         order.verify(storageNodeClient).deleteChunk(
                 NODE,
@@ -141,99 +164,204 @@ class CorruptReplicaCleanupServiceTest {
                 OBJECT_ID,
                 CHUNK_NUMBER,
                 NODE_ID,
-                LEASE_TOKEN
+                CLEANUP_LEASE_TOKEN
         );
 
-        // Verify that the cleanup lease is released.
-        order.verify(metadataService).releaseCorruptReplicaCleanup(
+        // Both operation leases must be released.
+        verify(metadataService).releaseCorruptReplicaCleanup(
                 OBJECT_ID,
                 CHUNK_NUMBER,
                 NODE_ID,
-                LEASE_TOKEN
-        );
-    }
-
-    @Test
-    void cleanupCorruptReplica_shouldRejectUnhealthyNode() throws Exception {
-
-        // Arrange: the target node is not healthy.
-        when(healthMonitor.getAvailableNodes())
-                .thenReturn(List.of());
-
-        // Act: attempt corrupt replica cleanup.
-        boolean cleaned = cleanupService.cleanupCorruptReplica(
-                replicaProjection
+                CLEANUP_LEASE_TOKEN
         );
 
-        // Assert: cleanup is rejected.
-        assertFalse(cleaned);
-
-        // No physical deletion or metadata operation should occur.
-        verifyNoInteractions(metadataService);
-        verifyNoInteractions(storageNodeClient);
+        verify(verifiedLease).close();
     }
 
+    // =========================================================
+    // ALTERNATE COPY SAFETY
+    // =========================================================
+
     @Test
-    void cleanupCorruptReplica_shouldStopWhenLeaseCannotBeClaimed()
+    void cleanupCorruptReplica_shouldPreserveFileWhenNoAlternateExists()
             throws Exception {
 
-        // Arrange: the node is healthy.
-        givenHealthyNode();
+        givenTargetProjection();
+        givenHealthyNodes();
 
-        // Another coordinator already owns the cleanup operation.
-        when(metadataService.claimCorruptReplicaCleanup(
+        when(metadataService.findAvailableReplicasForCorruptCleanup(
                 eq(OBJECT_ID),
                 eq(CHUNK_NUMBER),
                 eq(NODE_ID),
-                any(Instant.class)
-        )).thenReturn(Optional.empty());
+                anyList()
+        )).thenReturn(List.of());
 
-        // Act: attempt cleanup.
         boolean cleaned = cleanupService.cleanupCorruptReplica(
                 replicaProjection
         );
 
-        // Assert: cleanup must not proceed without a lease.
+        assertFalse(cleaned);
+
+        verifyNoInteractions(replicaVerificationService);
+        verify(storageNodeClient, never())
+                .deleteChunk(any(), any(), anyInt());
+
+        verify(metadataService, never()).claimCorruptReplicaCleanup(
+                any(),
+                anyInt(),
+                any(),
+                any(),
+                any(),
+                any()
+        );
+    }
+
+    @Test
+    void cleanupCorruptReplica_shouldPreserveFileWhenAlternateFailsVerification()
+            throws Exception {
+
+        givenTargetProjection();
+        givenHealthyNodes();
+        givenCandidate();
+
+        // The physical copy does not pass verification.
+        when(replicaVerificationService.verifyReplicaForCorruptCleanup(
+                candidateProjection
+        )).thenReturn(Optional.empty());
+
+        boolean cleaned = cleanupService.cleanupCorruptReplica(
+                replicaProjection
+        );
+
         assertFalse(cleaned);
 
         verify(storageNodeClient, never())
                 .deleteChunk(any(), any(), anyInt());
 
-        verify(metadataService, never())
-                .markCorruptReplicaCleaned(
-                        any(),
-                        anyInt(),
-                        any(),
-                        any()
-                );
-
-        verify(metadataService, never())
-                .releaseCorruptReplicaCleanup(
-                        any(),
-                        anyInt(),
-                        any(),
-                        any()
-                );
+        verify(metadataService, never()).claimCorruptReplicaCleanup(
+                any(),
+                anyInt(),
+                any(),
+                any(),
+                any(),
+                any()
+        );
     }
+
+    @Test
+    void cleanupCorruptReplica_shouldTryAnotherCandidateAfterIoFailure()
+            throws Exception {
+
+        ReplicaVerificationProjection secondCandidate =
+                mock(ReplicaVerificationProjection.class);
+
+        givenTargetProjection();
+        givenHealthyNodes();
+
+        when(metadataService.findAvailableReplicasForCorruptCleanup(
+                eq(OBJECT_ID),
+                eq(CHUNK_NUMBER),
+                eq(NODE_ID),
+                anyList()
+        )).thenReturn(List.of(candidateProjection, secondCandidate));
+
+        when(replicaVerificationService.verifyReplicaForCorruptCleanup(
+                candidateProjection
+        )).thenThrow(new IOException("Temporary node failure"));
+
+        when(replicaVerificationService.verifyReplicaForCorruptCleanup(
+                secondCandidate
+        )).thenReturn(Optional.of(verifiedLease));
+
+        when(verifiedLease.nodeId())
+                .thenReturn(VERIFIED_NODE_ID);
+
+        when(verifiedLease.leaseToken())
+                .thenReturn(VERIFICATION_LEASE_TOKEN);
+
+        givenCleanupLease();
+
+        when(metadataService.markCorruptReplicaCleaned(
+                OBJECT_ID,
+                CHUNK_NUMBER,
+                NODE_ID,
+                CLEANUP_LEASE_TOKEN
+        )).thenReturn(true);
+
+        boolean cleaned = cleanupService.cleanupCorruptReplica(
+                replicaProjection
+        );
+
+        assertTrue(cleaned);
+
+        verify(replicaVerificationService)
+                .verifyReplicaForCorruptCleanup(candidateProjection);
+
+        verify(replicaVerificationService)
+                .verifyReplicaForCorruptCleanup(secondCandidate);
+
+        verify(storageNodeClient).deleteChunk(
+                NODE,
+                OBJECT_ID,
+                CHUNK_NUMBER
+        );
+
+        verify(verifiedLease).close();
+    }
+
+    // =========================================================
+    // CLEANUP LEASE OWNERSHIP
+    // =========================================================
+
+    @Test
+    void cleanupCorruptReplica_shouldStopWhenCleanupLeaseCannotBeClaimed()
+            throws Exception {
+
+        givenTargetProjection();
+        givenHealthyNodes();
+        givenCandidate();
+        givenSuccessfulVerification();
+
+        when(metadataService.claimCorruptReplicaCleanup(
+                eq(OBJECT_ID),
+                eq(CHUNK_NUMBER),
+                eq(NODE_ID),
+                eq(VERIFIED_NODE_ID),
+                eq(VERIFICATION_LEASE_TOKEN),
+                any(Instant.class)
+        )).thenReturn(Optional.empty());
+
+        boolean cleaned = cleanupService.cleanupCorruptReplica(
+                replicaProjection
+        );
+
+        assertFalse(cleaned);
+
+        verify(storageNodeClient, never())
+                .deleteChunk(any(), any(), anyInt());
+
+        // The successfully verified alternate must still be released.
+        verify(verifiedLease).close();
+    }
+
+    // =========================================================
+    // PHYSICAL DELETION FAILURE
+    // =========================================================
 
     @Test
     void cleanupCorruptReplica_shouldPreserveMetadataWhenPhysicalDeletionFails()
             throws Exception {
 
-        // Arrange: node is healthy and cleanup lease is acquired.
-        givenHealthyNode();
+        givenTargetProjection();
+        givenHealthyNodes();
+        givenCandidate();
+        givenSuccessfulVerification();
         givenCleanupLease();
 
-        // Simulate an HTTP failure from the storage node.
         doThrow(new RestClientException("Storage node deletion failed"))
                 .when(storageNodeClient)
-                .deleteChunk(
-                        NODE,
-                        OBJECT_ID,
-                        CHUNK_NUMBER
-                );
+                .deleteChunk(NODE, OBJECT_ID, CHUNK_NUMBER);
 
-        // Act and assert: the storage exception propagates.
         assertThrows(
                 RestClientException.class,
                 () -> cleanupService.cleanupCorruptReplica(
@@ -241,72 +369,97 @@ class CorruptReplicaCleanupServiceTest {
                 )
         );
 
-        // Metadata must not be updated after physical deletion fails.
-        verify(metadataService, never())
-                .markCorruptReplicaCleaned(
-                        any(),
-                        anyInt(),
-                        any(),
-                        any()
-                );
+        verify(metadataService, never()).markCorruptReplicaCleaned(
+                any(),
+                anyInt(),
+                any(),
+                any()
+        );
 
-        // The finally block must still release the cleanup lease.
         verify(metadataService).releaseCorruptReplicaCleanup(
                 OBJECT_ID,
                 CHUNK_NUMBER,
                 NODE_ID,
-                LEASE_TOKEN
+                CLEANUP_LEASE_TOKEN
         );
+
+        verify(verifiedLease).close();
     }
+
+    // =========================================================
+    // METADATA TRANSITION FAILURE
+    // =========================================================
 
     @Test
     void cleanupCorruptReplica_shouldReturnFalseWhenMetadataTransitionFails()
             throws Exception {
 
-        // Arrange: node is healthy and cleanup lease is acquired.
-        givenHealthyNode();
+        givenTargetProjection();
+        givenHealthyNodes();
+        givenCandidate();
+        givenSuccessfulVerification();
         givenCleanupLease();
 
-        // Physical deletion succeeds, but metadata rejects the transition.
         when(metadataService.markCorruptReplicaCleaned(
                 OBJECT_ID,
                 CHUNK_NUMBER,
                 NODE_ID,
-                LEASE_TOKEN
+                CLEANUP_LEASE_TOKEN
         )).thenReturn(false);
 
-        // Act: execute cleanup.
         boolean cleaned = cleanupService.cleanupCorruptReplica(
                 replicaProjection
         );
 
-        // Assert: the service reports an unsuccessful metadata transition.
         assertFalse(cleaned);
 
-        // Physical deletion was still attempted.
         verify(storageNodeClient).deleteChunk(
                 NODE,
                 OBJECT_ID,
                 CHUNK_NUMBER
         );
 
-        // Lease must still be released.
         verify(metadataService).releaseCorruptReplicaCleanup(
                 OBJECT_ID,
                 CHUNK_NUMBER,
                 NODE_ID,
-                LEASE_TOKEN
+                CLEANUP_LEASE_TOKEN
         );
+
+        verify(verifiedLease).close();
+    }
+
+    // =========================================================
+    // STORAGE-NODE VALIDATION
+    // =========================================================
+
+    @Test
+    void cleanupCorruptReplica_shouldRejectUnhealthyTargetNode()
+            throws Exception {
+
+        givenTargetProjection();
+
+        when(healthMonitor.getAvailableNodes())
+                .thenReturn(List.of());
+
+        boolean cleaned = cleanupService.cleanupCorruptReplica(
+                replicaProjection
+        );
+
+        assertFalse(cleaned);
+
+        verifyNoInteractions(metadataService);
+        verifyNoInteractions(storageNodeClient);
+        verifyNoInteractions(replicaVerificationService);
     }
 
     @Test
     void cleanupCorruptReplica_shouldRejectUnknownStorageNode() {
 
-        // Arrange: provide a node ID that doesn't exist in configuration.
-        when(replicaProjection.getNodeId())
-                .thenReturn("unknown-node");
+        when(replicaProjection.getObjectId()).thenReturn(OBJECT_ID);
+        when(replicaProjection.getChunkNumber()).thenReturn(CHUNK_NUMBER);
+        when(replicaProjection.getNodeId()).thenReturn("unknown-node");
 
-        // Act and assert: unknown nodes cannot receive cleanup requests.
         assertThrows(
                 IllegalArgumentException.class,
                 () -> cleanupService.cleanupCorruptReplica(
@@ -315,24 +468,24 @@ class CorruptReplicaCleanupServiceTest {
         );
 
         verifyNoInteractions(healthMonitor);
-        verifyNoInteractions(storageNodeClient);
         verifyNoInteractions(metadataService);
+        verifyNoInteractions(storageNodeClient);
+        verifyNoInteractions(replicaVerificationService);
     }
 
     @Test
-    void cleanupCorruptReplica_shouldRejectNonPositiveLeaseDuration() {
+    void cleanupCorruptReplica_shouldRejectNonPositiveLeaseDuration()
+            throws Exception {
 
-        // Arrange: node is healthy.
-        givenHealthyNode();
+        givenTargetProjection();
+        givenHealthyNodes();
 
-        // Simulate an invalid cleanup lease configuration.
         ReflectionTestUtils.setField(
                 cleanupService,
                 "cleanupLeaseMinutes",
                 0L
         );
 
-        // Act and assert: invalid configuration must be rejected.
         assertThrows(
                 IllegalStateException.class,
                 () -> cleanupService.cleanupCorruptReplica(
@@ -340,30 +493,65 @@ class CorruptReplicaCleanupServiceTest {
                 )
         );
 
-        // No cleanup operation should begin.
-        verifyNoInteractions(storageNodeClient);
         verifyNoInteractions(metadataService);
+        verifyNoInteractions(storageNodeClient);
+        verifyNoInteractions(replicaVerificationService);
     }
 
-    // ---------------------------------------------------------
-    // Test helper methods
-    // ---------------------------------------------------------
+    // =========================================================
+    // TEST HELPERS
+    // =========================================================
 
-    private void givenHealthyNode() {
+    private void givenTargetProjection() {
 
-        // Make the target storage node available.
+        when(replicaProjection.getObjectId())
+                .thenReturn(OBJECT_ID);
+
+        when(replicaProjection.getChunkNumber())
+                .thenReturn(CHUNK_NUMBER);
+
+        when(replicaProjection.getNodeId())
+                .thenReturn(NODE_ID);
+    }
+
+    private void givenHealthyNodes() {
+
         when(healthMonitor.getAvailableNodes())
-                .thenReturn(List.of(NODE));
+                .thenReturn(List.of(VERIFIED_NODE, NODE));
+    }
+
+    private void givenCandidate() {
+
+        when(metadataService.findAvailableReplicasForCorruptCleanup(
+                eq(OBJECT_ID),
+                eq(CHUNK_NUMBER),
+                eq(NODE_ID),
+                anyList()
+        )).thenReturn(List.of(candidateProjection));
+    }
+
+    private void givenSuccessfulVerification() throws IOException {
+
+        when(replicaVerificationService.verifyReplicaForCorruptCleanup(
+                candidateProjection
+        )).thenReturn(Optional.of(verifiedLease));
+
+        when(verifiedLease.nodeId())
+                .thenReturn(VERIFIED_NODE_ID);
+
+        when(verifiedLease.leaseToken())
+                .thenReturn(VERIFICATION_LEASE_TOKEN);
     }
 
     private void givenCleanupLease() {
 
-        // Simulate successful cleanup lease acquisition.
         when(metadataService.claimCorruptReplicaCleanup(
                 eq(OBJECT_ID),
                 eq(CHUNK_NUMBER),
                 eq(NODE_ID),
+                eq(VERIFIED_NODE_ID),
+                eq(VERIFICATION_LEASE_TOKEN),
                 any(Instant.class)
-        )).thenReturn(Optional.of(LEASE_TOKEN));
+        )).thenReturn(Optional.of(CLEANUP_LEASE_TOKEN));
     }
 }

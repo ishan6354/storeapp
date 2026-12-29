@@ -164,11 +164,36 @@ public class ObjectChunkReplica {
         this.lastVerificationAttemptAt = Instant.now();
     }
 
-    // Record only successful integrity verification.
+    // Record successful verification and release the verification lease.
     public void markVerified() {
         this.lastVerifiedAt = Instant.now();
 
         releaseVerificationLease();
+    }
+
+    /*
+     * Record successful verification while retaining the lease.
+     *
+     * Corrupt-replica cleanup uses this method because it must
+     * protect the verified copy until the damaged copy is deleted.
+     */
+    public void markVerifiedAndRetainLease() {
+        this.lastVerifiedAt = Instant.now();
+    }
+
+    /*
+     * Confirms that the supplied coordinator owns an active
+     * verification lease and successfully verified this replica
+     * during the current verification attempt.
+     */
+    public boolean ownsVerifiedVerificationLease(
+            UUID leaseToken,
+            Instant now
+    ) {
+        return ownsVerificationLease(leaseToken, now)
+                && lastVerificationAttemptAt != null
+                && lastVerifiedAt != null
+                && !lastVerifiedAt.isBefore(lastVerificationAttemptAt);
     }
 
     // Claim this replica for verification.

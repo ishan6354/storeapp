@@ -2,17 +2,20 @@ package com.stranger.application.service;
 
 import com.stranger.application.config.StorageNodeProperties;
 import com.stranger.application.repository.CorruptReplicaProjection;
+import com.stranger.application.repository.ReplicaVerificationProjection;
 import com.stranger.application.storage.StorageNodeClient;
 import lombok.RequiredArgsConstructor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import org.springframework.web.client.RestClientException;
 
 import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Optional;
+import java.util.List;
 import java.util.UUID;
 
 
@@ -86,6 +89,9 @@ public class CorruptReplicaCleanupService {
 
     private final DistributedChunkMetadataService metadataService;
 
+    // Verifies alternate replicas before corrupt-file cleanup.
+    private final ReplicaVerificationService replicaVerificationService;
+
     // How long a coordinator can own a cleanup operation.
     @Value("${storeapp.replica-cleanup.lease-minutes:10}")
     private long cleanupLeaseMinutes;
@@ -144,12 +150,10 @@ public class CorruptReplicaCleanupService {
     ) throws IOException {
 
         UUID objectId = replica.getObjectId();
-
         int chunkNumber = replica.getChunkNumber();
-
         String nodeId = replica.getNodeId();
 
-        // Find the storage node configuration.
+        // Find the configured storage node.
         StorageNodeProperties.Node node = nodeProperties.nodes()
                 .stream()
                 .filter(candidate -> candidate.id().equals(nodeId))
@@ -160,14 +164,13 @@ public class CorruptReplicaCleanupService {
                         )
                 );
 
-        // Never attempt physical cleanup on an unhealthy node.
-        boolean nodeHealthy = healthMonitor.getAvailableNodes()
-                .stream()
-                .anyMatch(availableNode ->
-                        availableNode.id().equals(nodeId)
-                );
+        // Read the currently healthy storage nodes.
+        var healthyNodes = healthMonitor.getAvailableNodes();
 
-        if (!nodeHealthy) {
+        boolean targetHealthy = healthyNodes.stream()
+                .anyMatch(candidate -> candidate.id().equals(nodeId));
+
+        if (!targetHealthy) {
             return false;
         }
 
@@ -177,76 +180,196 @@ public class CorruptReplicaCleanupService {
             );
         }
 
-        // Calculate the cleanup lease expiration.
-        Instant leaseUntil = Instant.now()
-                .plus(Duration.ofMinutes(cleanupLeaseMinutes));
+        // Supply only healthy node IDs to the candidate query.
+        List<String> healthyNodeIds = healthyNodes.stream()
+                .map(StorageNodeProperties.Node::id)
+                .distinct()
+                .toList();
 
-        // Claim this corrupted replica before performing network I/O.
-        Optional<UUID> leaseTokenResult =
-                metadataService.claimCorruptReplicaCleanup(
+        // Discover alternative AVAILABLE copies on other nodes.
+        List<ReplicaVerificationProjection> candidates =
+                metadataService.findAvailableReplicasForCorruptCleanup(
                         objectId,
                         chunkNumber,
                         nodeId,
-                        leaseUntil
+                        healthyNodeIds
                 );
 
-        // Another coordinator may already own the cleanup operation.
-        if (leaseTokenResult.isEmpty()) {
-            return false;
-        }
+        if (candidates.isEmpty()) {
 
-        UUID leaseToken = leaseTokenResult.get();
-
-        try {
-
-            // Delete the corrupted physical chunk from the storage node.
-            storageNodeClient.deleteChunk(
-                    node,
-                    objectId,
-                    chunkNumber
-            );
-
-            // Update PostgreSQL only after physical deletion succeeds.
-            boolean cleaned = metadataService.markCorruptReplicaCleaned(
-                    objectId,
-                    chunkNumber,
-                    nodeId,
-                    leaseToken
-            );
-
-            if (!cleaned) {
-
-                log.warn(
-                        "Physical cleanup succeeded, but metadata transition "
-                                + "was rejected for object {}, chunk {}, node {}.",
-                        objectId,
-                        chunkNumber,
-                        nodeId
-                );
-
-                return false;
-            }
-
-            log.info(
-                    "Successfully cleaned corrupted replica: "
+            log.warn(
+                    "Preserving corrupt replica: no healthy alternate "
+                            + "replica is available for verification. "
                             + "object={}, chunk={}, node={}",
                     objectId,
                     chunkNumber,
                     nodeId
             );
 
-            return true;
-
-        } finally {
-
-            // Release the lease after success or failure.
-            // Token validation prevents releasing another coordinator's lease.
-            metadataService.releaseCorruptReplicaCleanup(
-                    objectId,
-                    chunkNumber,
-                    nodeId,
-                    leaseToken
-            );
+            return false;
         }
+
+        /*
+         * Try each alternate replica independently.
+         *
+         * AVAILABLE metadata alone is not sufficient. The physical
+         * bytes must pass size and SHA-256 verification.
+         */
+        for (ReplicaVerificationProjection candidate : candidates) {
+
+            Optional<ReplicaVerificationService.VerifiedReplicaLease>
+                    verificationResult;
+
+            try {
+
+                verificationResult =
+                        replicaVerificationService.verifyReplicaForCorruptCleanup(
+                                candidate
+                        );
+
+            } catch (IOException | RestClientException exception) {
+
+                // A temporary failure on one node must not prevent
+                // trying another healthy alternate replica.
+                log.warn(
+                        "Could not verify alternate replica. "
+                                + "object={}, chunk={}, candidateNode={}. "
+                                + "Trying another candidate.",
+                        objectId,
+                        chunkNumber,
+                        candidate.getNodeId(),
+                        exception
+                );
+
+                continue;
+            }
+
+            if (verificationResult.isEmpty()) {
+                continue;
+            }
+
+            /*
+             * The verified lease remains active throughout this block.
+             *
+             * Closing the handle stops its heartbeat and releases
+             * its verification lease.
+             */
+            try (ReplicaVerificationService.VerifiedReplicaLease
+                         verifiedLease = verificationResult.get()) {
+
+                // Abort if the heartbeat has already detected lost ownership.
+                try {
+                    verifiedLease.assertOwned();
+                } catch (IllegalStateException exception) {
+
+                    log.warn(
+                            "Verified alternate replica lost its lease. "
+                                    + "Preserving corrupt replica. "
+                                    + "object={}, chunk={}, candidateNode={}",
+                            objectId,
+                            chunkNumber,
+                            candidate.getNodeId(),
+                            exception
+                    );
+
+                    continue;
+                }
+
+                Instant cleanupLeaseUntil = Instant.now()
+                        .plus(Duration.ofMinutes(cleanupLeaseMinutes));
+
+                /*
+                 * PostgreSQL validates both replicas under database locks:
+                 *
+                 * - The alternate must still own its verified lease.
+                 * - The target must still be CORRUPT and claimable.
+                 */
+                Optional<UUID> cleanupLeaseResult =
+                        metadataService.claimCorruptReplicaCleanup(
+                                objectId,
+                                chunkNumber,
+                                nodeId,
+                                verifiedLease.nodeId(),
+                                verifiedLease.leaseToken(),
+                                cleanupLeaseUntil
+                        );
+
+                if (cleanupLeaseResult.isEmpty()) {
+                    continue;
+                }
+
+                UUID cleanupLeaseToken = cleanupLeaseResult.get();
+
+                try {
+
+                    // Recheck the alternate lease immediately before deletion.
+                    verifiedLease.assertOwned();
+
+                    // Delete only after an alternate physical copy was verified.
+                    storageNodeClient.deleteChunk(
+                            node,
+                            objectId,
+                            chunkNumber
+                    );
+
+                    // Update PostgreSQL after physical deletion succeeds.
+                    boolean cleaned = metadataService.markCorruptReplicaCleaned(
+                            objectId,
+                            chunkNumber,
+                            nodeId,
+                            cleanupLeaseToken
+                    );
+
+                    if (!cleaned) {
+
+                        log.warn(
+                                "Physical cleanup succeeded, but metadata "
+                                        + "transition was rejected. "
+                                        + "object={}, chunk={}, node={}",
+                                objectId,
+                                chunkNumber,
+                                nodeId
+                        );
+
+                        return false;
+                    }
+
+                    log.info(
+                            "Successfully cleaned corrupted replica using "
+                                    + "verified alternate node {}: "
+                                    + "object={}, chunk={}, removedNode={}",
+                            verifiedLease.nodeId(),
+                            objectId,
+                            chunkNumber,
+                            nodeId
+                    );
+
+                    return true;
+
+                } finally {
+
+                    // Always release the target cleanup lease.
+                    metadataService.releaseCorruptReplicaCleanup(
+                            objectId,
+                            chunkNumber,
+                            nodeId,
+                            cleanupLeaseToken
+                    );
+                }
+            }
+        }
+
+        // Every candidate failed verification or could not be claimed.
+        // Keep the corrupt physical bytes for possible manual recovery.
+        log.warn(
+                "Preserving corrupt replica: no independently verified "
+                        + "alternate copy could be secured. "
+                        + "object={}, chunk={}, node={}",
+                objectId,
+                chunkNumber,
+                nodeId
+        );
+
+        return false;
     }
 }

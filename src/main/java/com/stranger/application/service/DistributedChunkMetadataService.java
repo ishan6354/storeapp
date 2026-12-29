@@ -6,6 +6,7 @@ import com.stranger.application.exception.ObjectIntegrityException;
 import com.stranger.application.exception.ObjectStateConflictException;
 import com.stranger.application.repository.ObjectChunkReplicaRepository;
 import com.stranger.application.repository.ObjectChunkRepository;
+import com.stranger.application.repository.ReplicaVerificationProjection;
 import com.stranger.application.repository.StoredObjectRepository;
 import com.stranger.application.repository.UploadSessionRepository;
 import com.stranger.application.websocket.dto.UploadProgressEventType;
@@ -223,6 +224,55 @@ public class DistributedChunkMetadataService {
         }
 
         replica.markVerified();
+
+        replicaRepository.saveAndFlush(replica);
+
+        return true;
+    }
+
+
+    /**
+     * Records successful physical verification without releasing
+     * the verification lease.
+     *
+     * This is used by corrupt-replica cleanup. The lease must remain
+     * active until the damaged replica has been physically removed.
+     */
+    @Transactional
+    public boolean markReplicaVerifiedForCorruptCleanup(
+            UUID objectId,
+            int chunkNumber,
+            String nodeId,
+            UUID leaseToken
+    ) {
+
+        // Lock the parent object.
+        if (lockObjectForReplicaFinalization(objectId) == null) {
+            return false;
+        }
+
+        // Lock the logical chunk.
+        if (chunkRepository.findForRepair(objectId, chunkNumber).isEmpty()) {
+            return false;
+        }
+
+        // Lock the replica being verified.
+        ObjectChunkReplica replica = replicaRepository
+                .findForRepairUpdate(objectId, chunkNumber, nodeId)
+                .orElse(null);
+
+        if (replica == null
+                || replica.getStatus() != ChunkReplicaStatus.AVAILABLE) {
+            return false;
+        }
+
+        // Verify current lease ownership.
+        if (!replica.ownsVerificationLease(leaseToken, Instant.now())) {
+            return false;
+        }
+
+        // Record verification without releasing its protection lease.
+        replica.markVerifiedAndRetainLease();
 
         replicaRepository.saveAndFlush(replica);
 
@@ -737,11 +787,43 @@ public class DistributedChunkMetadataService {
     }
 
 
+    /**
+     * Finds healthy AVAILABLE replicas that could protect a corrupt
+     * replica from being the final recoverable physical copy.
+     *
+     * This query only discovers candidates. Each candidate must still
+     * acquire a verification lease and pass physical checksum and
+     * size verification before cleanup is allowed.
+     */
+    @Transactional(readOnly = true)
+    public List<ReplicaVerificationProjection>
+    findAvailableReplicasForCorruptCleanup(
+            UUID objectId,
+            int chunkNumber,
+            String excludedNodeId,
+            List<String> healthyNodeIds
+    ) {
+
+        if (healthyNodeIds == null || healthyNodeIds.isEmpty()) {
+            return List.of();
+        }
+
+        return replicaRepository.findAvailableReplicasForCorruptCleanup(
+                objectId,
+                chunkNumber,
+                excludedNodeId,
+                healthyNodeIds
+        );
+    }
+
+
     @Transactional
     public Optional<UUID> claimCorruptReplicaCleanup(
             UUID objectId,
             int chunkNumber,
             String nodeId,
+            String verifiedNodeId,
+            UUID verifiedLeaseToken,
             Instant leaseUntil
     ) {
 
@@ -764,7 +846,43 @@ public class DistributedChunkMetadataService {
             );
         }
 
-        // Lock the replica before attempting cleanup.
+        // The verified copy must be a different physical replica.
+        if (verifiedNodeId == null
+                || verifiedNodeId.isBlank()
+                || verifiedNodeId.equals(nodeId)
+                || verifiedLeaseToken == null) {
+            return Optional.empty();
+        }
+
+        // Lock the logical chunk before either replica.
+        if (chunkRepository.findForRepair(objectId, chunkNumber).isEmpty()) {
+            return Optional.empty();
+        }
+
+        /*
+         * Lock the verified alternate replica first.
+         *
+         * Its verification lease protects the physical data while
+         * the corrupt replica is being removed.
+         */
+        ObjectChunkReplica verifiedReplica = replicaRepository
+                .findForRepairUpdate(
+                        objectId,
+                        chunkNumber,
+                        verifiedNodeId
+                )
+                .orElse(null);
+
+        if (verifiedReplica == null
+                || verifiedReplica.getStatus() != ChunkReplicaStatus.AVAILABLE
+                || !verifiedReplica.ownsVerifiedVerificationLease(
+                        verifiedLeaseToken,
+                        Instant.now()
+                )) {
+            return Optional.empty();
+        }
+
+        // Lock the corrupt replica before attempting physical cleanup.
         ObjectChunkReplica replica = replicaRepository
                 .findForRepairUpdate(objectId, chunkNumber, nodeId)
                 .orElse(null);

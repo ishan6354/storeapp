@@ -282,7 +282,8 @@ class ReplicaCorruptionRecoveryIntegrationTest {
                         nodeProperties,
                         healthMonitor,
                         storageNodeClient,
-                        metadataService
+                        metadataService,
+                        verificationService
                 );
 
         // Configure the cleanup lease normally injected by Spring.

@@ -159,6 +159,53 @@ public interface ObjectChunkReplicaRepository
             @Param("batchSize") int batchSize
     );
 
+    /*
+     * Finds healthy AVAILABLE replicas that can serve as recovery
+     * copies while a corrupted replica is being cleaned.
+     *
+     * The corrupt node is excluded explicitly.
+     * Expected size and checksum come from logical chunk metadata.
+     */
+    @Query(value = """
+        SELECT
+            r.object_id AS "objectId",
+            r.chunk_number AS "chunkNumber",
+            r.node_id AS "nodeId",
+            c.size_bytes AS "expectedSizeBytes",
+            c.checksum_sha256 AS "expectedChecksumSha256"
+
+        FROM object_chunk_replicas r
+
+        JOIN object_chunks c
+            ON c.object_id = r.object_id
+            AND c.chunk_number = r.chunk_number
+
+        JOIN objects o
+            ON o.id = r.object_id
+
+        WHERE r.object_id = :objectId
+          AND r.chunk_number = :chunkNumber
+          AND r.status = 'AVAILABLE'
+          AND r.node_id <> :excludedNodeId
+          AND r.node_id IN (:healthyNodeIds)
+          AND o.status = 'ACTIVE'
+          AND o.storage_mode = 'DISTRIBUTED'
+
+        ORDER BY
+            r.last_verified_at DESC NULLS LAST,
+            r.updated_at ASC,
+            r.node_id ASC
+        """, nativeQuery = true)
+    List<ReplicaVerificationProjection> findAvailableReplicasForCorruptCleanup(
+            @Param("objectId") UUID objectId,
+            @Param("chunkNumber") int chunkNumber,
+            @Param("excludedNodeId") String excludedNodeId,
+            @Param("healthyNodeIds") List<String> healthyNodeIds
+    );
+
+
+
+
     @Query(value = """
         SELECT EXISTS (
             SELECT 1

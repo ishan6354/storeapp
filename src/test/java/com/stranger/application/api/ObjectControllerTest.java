@@ -5,6 +5,7 @@ import com.stranger.application.authentication.security.StoreAppUserPrincipal;
 import com.stranger.application.exception.ObjectDeletionPendingException;
 import com.stranger.application.service.ObjectService;
 
+import com.stranger.application.web.DownloadResourceCleanupInterceptor;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -23,12 +24,27 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import java.io.IOException;
 import java.util.UUID;
 
-import static org.mockito.Mockito.doThrow;
-import static org.mockito.Mockito.verify;
-
+import static org.mockito.Mockito.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+import com.stranger.application.domain.StoredObject;
+import com.stranger.application.service.records.ObjectDownload;
+import com.stranger.application.storage.DeleteOnCloseResource;
+import com.stranger.application.storage.TemporaryDirectoryLease;
+
+import org.springframework.http.HttpHeaders;
+
+import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 
 @ExtendWith(MockitoExtension.class)
 class ObjectControllerTest {
@@ -76,6 +92,10 @@ class ObjectControllerTest {
                 .standaloneSetup(new ObjectController(objectService))
                 .setCustomArgumentResolvers(
                         new AuthenticationPrincipalArgumentResolver()
+                )
+                // Register the real request-completion cleanup interceptor.
+                .addInterceptors(
+                        new DownloadResourceCleanupInterceptor()
                 )
                 .build();
     }
@@ -131,5 +151,97 @@ class ObjectControllerTest {
                 .andExpect(content().string(""));
 
         verify(objectService).delete(objectId, ownerId);
+    }
+
+    @Test
+    void shouldCleanAuthenticatedDistributedDownloadWhenRangeIsUnsatisfiable()
+            throws Exception {
+
+        byte[] fileContent =
+                "authenticated distributed file".getBytes(StandardCharsets.UTF_8);
+
+        Path temporaryDirectory =
+                Files.createTempDirectory("storapp-download-");
+
+        Path assembledFile =
+                temporaryDirectory.resolve("object.bin");
+
+        Files.write(assembledFile, fileContent);
+
+        Path leaseFile = temporaryDirectory.resolveSibling(
+                temporaryDirectory.getFileName() + ".lease"
+        );
+
+        TemporaryDirectoryLease lease =
+                TemporaryDirectoryLease.acquire(temporaryDirectory);
+
+        AtomicBoolean streamOpened = new AtomicBoolean(false);
+
+        DeleteOnCloseResource resource = new DeleteOnCloseResource(
+                assembledFile,
+                temporaryDirectory,
+                lease
+        ) {
+            @Override
+            public InputStream getInputStream() throws IOException {
+
+                streamOpened.set(true);
+
+                // Let the request-completion interceptor perform cleanup.
+                return Files.newInputStream(assembledFile);
+            }
+        };
+
+        try {
+
+            StoredObject metadata = mock(StoredObject.class);
+
+            when(metadata.getContentType())
+                    .thenReturn("application/octet-stream");
+
+            when(metadata.getOriginalFilename())
+                    .thenReturn("distributed-file.bin");
+
+            when(metadata.getSizeBytes())
+                    .thenReturn((long) fileContent.length);
+
+            when(objectService.download(objectId, ownerId))
+                    .thenReturn(new ObjectDownload(metadata, resource));
+
+            mockMvc.perform(
+                            get("/api/objects/{objectId}", objectId)
+                                    .header(
+                                            HttpHeaders.RANGE,
+                                            "bytes=1000-2000"
+                                    )
+                    )
+                    .andExpect(status().isRequestedRangeNotSatisfiable());
+
+            assertTrue(
+                    streamOpened.get(),
+                    "Spring should open the resource during response processing."
+            );
+
+            assertFalse(
+                    Files.exists(temporaryDirectory),
+                    "The temporary download directory should be deleted."
+            );
+
+            assertFalse(
+                    Files.exists(leaseFile),
+                    "The temporary directory lease file should be deleted."
+            );
+
+            verify(objectService).download(objectId, ownerId);
+
+        } finally {
+
+            // Prevent temporary test data from remaining after a failed assertion.
+            if (Files.exists(temporaryDirectory)
+                    || Files.exists(leaseFile)) {
+
+                resource.cleanup();
+            }
+        }
     }
 }
