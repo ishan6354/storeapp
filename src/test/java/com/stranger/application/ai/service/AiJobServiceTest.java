@@ -265,6 +265,37 @@ class AiJobServiceTest {
         verify(objectRepository, times(1))
                 .findForAiJobCreation(objectId, ownerId);
     }
+    @Test
+    void shouldNotQueueAnalysisForCsvStartingWithBm() {
+
+        StoredObject csv = new StoredObject(
+                "report.csv",
+                "text/csv",
+                1024,
+                ownerId
+        );
+
+        when(objectRepository.findForAiJobCreation(objectId, ownerId))
+                .thenReturn(Optional.of(csv));
+
+        when(objectRepository.saveAndFlush(any(StoredObject.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+
+        StoredObject result =
+                aiJobService.activateLocalUploadAndQueueImageAnalysis(
+                        ownerId,
+                        objectId,
+                        "f".repeat(64)
+                );
+
+        assertEquals(ObjectStatus.ACTIVE, result.getStatus());
+        assertEquals("text/csv", result.getContentType());
+
+        verify(aiJobRepository, never()).save(any(AiJob.class));
+
+        verify(objectRepository, times(1))
+                .findForAiJobCreation(objectId, ownerId);
+    }
 
     @Test
     void shouldRejectActivationWhenObjectIsNotUploading() {

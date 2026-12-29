@@ -1310,4 +1310,52 @@ class ObjectServiceTest {
         );
     }
 
+    @Test
+    void shouldPersistCsvMimeTypeWhenContentStartsWithBm()
+            throws Exception {
+
+        MultipartFile file = mock(MultipartFile.class);
+
+        byte[] csv = (
+                "BMI,account,total\r\n" +
+                        "Body Mass Index,account-1,100\r\n"
+        ).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+
+        when(file.isEmpty()).thenReturn(false);
+        when(file.getSize()).thenReturn((long) csv.length);
+        when(file.getOriginalFilename()).thenReturn("report.csv");
+        when(file.getContentType()).thenReturn("text/csv");
+
+        when(file.getInputStream()).thenAnswer(
+                invocation -> new ByteArrayInputStream(csv)
+        );
+
+        when(objectRepository.save(any(StoredObject.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+
+        String checksum = "e".repeat(64);
+
+        when(storageService.store(
+                any(UUID.class),
+                any(java.io.InputStream.class)
+        )).thenReturn(checksum);
+
+        objectService.upload(file, ownerId);
+
+        ArgumentCaptor<StoredObject> objectCaptor =
+                ArgumentCaptor.forClass(StoredObject.class);
+
+        verify(objectRepository).save(objectCaptor.capture());
+
+        StoredObject savedObject = objectCaptor.getValue();
+
+        assertEquals("text/csv", savedObject.getContentType());
+
+        verify(aiJobService).activateLocalUploadAndQueueImageAnalysis(
+                ownerId,
+                savedObject.getId(),
+                checksum
+        );
+    }
+
 }

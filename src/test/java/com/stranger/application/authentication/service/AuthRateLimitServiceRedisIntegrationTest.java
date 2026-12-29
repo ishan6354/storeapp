@@ -10,6 +10,7 @@ import org.springframework.data.redis.connection.RedisStandaloneConfiguration;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.mock.web.MockHttpServletRequest;
 
 import org.testcontainers.containers.GenericContainer;
@@ -56,6 +57,16 @@ class AuthRateLimitServiceRedisIntegrationTest {
      */
     private static final String TEST_HMAC_SECRET =
             Base64.getEncoder().encodeToString(new byte[32]);
+
+    private static final DefaultRedisScript<Long> REDIS_TIME_SCRIPT =
+            new DefaultRedisScript<>(
+                    """
+                    local t = redis.call('TIME')
+                    return tonumber(t[1]) * 1000
+                        + math.floor(tonumber(t[2]) / 1000)
+                    """,
+                    Long.class
+            );
 
     @Container
     static final GenericContainer<?> REDIS =
@@ -194,6 +205,102 @@ class AuthRateLimitServiceRedisIntegrationTest {
     // ============================================================
     // IP + EMAIL LOGIN LIMIT
     // ============================================================
+
+    @Test
+    void shouldNotResetLimitAtFixedWindowBoundary()
+            throws InterruptedException {
+
+        long windowMillis = 10_000;
+
+        AuthRateLimitService service = createService(
+                2,
+                Duration.ofMillis(windowMillis),
+
+                100,
+                Duration.ofSeconds(30),
+
+                10,
+                Duration.ofHours(1),
+
+                100,
+                Duration.ofHours(1)
+        );
+
+        HttpServletRequest request =
+                request("203.0.113.80");
+
+        /*
+         * Wait until approximately 4–6 seconds before the next
+         * fixed-window boundary according to Redis server time.
+         */
+        long deadline = System.nanoTime()
+                + TimeUnit.SECONDS.toNanos(15);
+
+        while (true) {
+
+            long now = redisTimeMillis();
+
+            long remaining =
+                    windowMillis - (now % windowMillis);
+
+            if (remaining >= 4_000 && remaining <= 6_000) {
+                break;
+            }
+
+            assertTrue(
+                    System.nanoTime() < deadline,
+                    "Could not reach the required Redis time window."
+            );
+
+            Thread.sleep(25);
+        }
+
+        long originalWindowId =
+                redisTimeMillis() / windowMillis;
+
+        // Fill the IP limit immediately before the boundary.
+        assertEquals(
+                0,
+                service.checkLogin(request, "first@example.com")
+        );
+
+        assertEquals(
+                0,
+                service.checkLogin(request, "second@example.com")
+        );
+
+        assertEquals(
+                originalWindowId,
+                redisTimeMillis() / windowMillis,
+                "Initial requests must occur before the boundary."
+        );
+
+        // Wait until Redis confirms that the boundary has passed.
+        while (redisTimeMillis() / windowMillis == originalWindowId) {
+
+            assertTrue(
+                    System.nanoTime() < deadline,
+                    "Timed out waiting for the Redis window boundary."
+            );
+
+            Thread.sleep(10);
+        }
+
+        /*
+         * A fixed-window implementation would allow this request
+         * because its counter would have reset.
+         *
+         * A sliding-window implementation must reject it because
+         * the two previous requests are still within ten seconds.
+         */
+        assertTrue(
+                service.checkLogin(
+                        request,
+                        "third@example.com"
+                ) > 0,
+                "Crossing a window boundary must not reset the sliding-window limit."
+        );
+    }
 
     @Test
     void shouldEnforceLoginIpEmailLimitIndependently() {
@@ -548,5 +655,16 @@ class AuthRateLimitServiceRedisIntegrationTest {
                 keys.stream().noneMatch(key -> key.contains(email)),
                 "Redis keys must not expose raw email addresses."
         );
+    }
+    private long redisTimeMillis() {
+
+        Long time = redisTemplate.execute(
+                REDIS_TIME_SCRIPT,
+                List.of()
+        );
+
+        assertNotNull(time, "Redis did not return its server time.");
+
+        return time;
     }
 }

@@ -67,9 +67,7 @@ class FileSignatureDetectorTest {
     @Test
     void shouldDetectBmp() throws Exception {
 
-        assertTrue(isImage(
-                "BM".getBytes(StandardCharsets.US_ASCII)
-        ));
+        assertTrue(isImage(createMinimalBmp()));
     }
 
     @Test
@@ -185,6 +183,65 @@ class FileSignatureDetectorTest {
         assertFalse(input.closed);
     }
 
+    @Test
+    void shouldNotDetectTextStartingWithBmAsImage() throws Exception {
+
+        byte[] csv = "BMI,account,total\r\n"
+                .getBytes(StandardCharsets.US_ASCII);
+
+        assertFalse(isImage(csv));
+
+        String detected = detectContentType(csv);
+
+        assertNull(detected);
+
+        assertEquals(
+                "text/csv",
+                FileSignatureDetector.resolveContentType(
+                        detected,
+                        "text/csv"
+                )
+        );
+    }
+
+    @Test
+    void shouldNotDetectTruncatedBmpHeader() throws Exception {
+
+        assertFalse(isImage(
+                "BM".getBytes(StandardCharsets.US_ASCII)
+        ));
+    }
+
+    @Test
+    void shouldNotDetectBmpWithNonZeroReservedFields() throws Exception {
+
+        byte[] bmp = createMinimalBmp();
+
+        bmp[6] = 1;
+
+        assertFalse(isImage(bmp));
+    }
+
+    @Test
+    void shouldNotDetectBmpWithInvalidDibHeaderSize() throws Exception {
+
+        byte[] bmp = createMinimalBmp();
+
+        bmp[14] = 3;
+
+        assertFalse(isImage(bmp));
+    }
+
+    @Test
+    void shouldNotDetectBmpWithInvalidPixelOffset() throws Exception {
+
+        byte[] bmp = createMinimalBmp();
+
+        bmp[10] = 20;
+
+        assertFalse(isImage(bmp));
+    }
+
     private boolean isImage(byte[] content) throws Exception {
 
         try (InputStream input = new ByteArrayInputStream(content)) {
@@ -204,6 +261,51 @@ class FileSignatureDetectorTest {
         @Override
         public void close() {
             closed = true;
+        }
+    }
+
+    private static byte[] createMinimalBmp() {
+
+        // 14-byte BMP file header.
+        // 40-byte BITMAPINFOHEADER.
+        // 4-byte pixel row for a 1x1, 24-bit image.
+        byte[] bmp = new byte[58];
+
+        bmp[0] = (byte) 'B';
+        bmp[1] = (byte) 'M';
+
+        // Total file size: 58 bytes.
+        bmp[2] = 58;
+
+        // Pixel data begins at byte 54.
+        bmp[10] = 54;
+
+        // DIB header size: 40 bytes.
+        bmp[14] = 40;
+
+        // Width: 1 pixel.
+        bmp[18] = 1;
+
+        // Height: 1 pixel.
+        bmp[22] = 1;
+
+        // Color planes: 1.
+        bmp[26] = 1;
+
+        // Bits per pixel: 24.
+        bmp[28] = 24;
+
+        // Image data size: 4 bytes.
+        bmp[34] = 4;
+
+        return bmp;
+    }
+
+    private String detectContentType(byte[] content) throws Exception {
+
+        try (InputStream input = new ByteArrayInputStream(content)) {
+
+            return FileSignatureDetector.detectContentType(input);
         }
     }
 }

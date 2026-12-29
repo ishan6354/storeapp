@@ -11,6 +11,7 @@ import org.springframework.boot.test.web.server.LocalServerPort;
 
 import org.springframework.data.redis.core.StringRedisTemplate;
 
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 
@@ -36,6 +37,8 @@ import java.util.Base64;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -77,6 +80,9 @@ class AuthenticationRateLimitHttpIntegrationTest {
 
     private static final String TEST_NODE_TOKEN =
             "storeapp-test-node-token";
+
+    @Autowired
+    private JdbcTemplate jdbcTemplate;
 
     /*
      * This secret is used only by integration tests.
@@ -528,6 +534,117 @@ class AuthenticationRateLimitHttpIntegrationTest {
                 403,
                 response.statusCode(),
                 "Registration must still require a valid CSRF token."
+        );
+    }
+
+    // ============================================================
+// CONCURRENT REGISTRATION
+// ============================================================
+
+    @Test
+    void shouldHandleConcurrentRegistrationForSameEmail()
+            throws Exception {
+
+        TestHttpClient client = createHttpClient();
+
+        String email = "concurrent-registration-"
+                + UUID.randomUUID()
+                + "@example.test";
+
+        String jsonBody = objectMapper.writeValueAsString(
+                Map.of(
+                        "email", email,
+                        "password", TEST_PASSWORD
+                )
+        );
+
+        /*
+         * Both requests use the same email, HTTP client,
+         * CSRF token, and session.
+         *
+         * The registration IP/email limit is configured to allow
+         * exactly two requests in this integration test.
+         */
+
+        HttpRequest firstRequest = HttpRequest.newBuilder(
+                        client.baseUri().resolve("/api/auth/register")
+                )
+                .header("Content-Type", "application/json")
+                .header(
+                        client.csrfHeaderName(),
+                        client.csrfToken()
+                )
+                .POST(
+                        HttpRequest.BodyPublishers.ofString(jsonBody)
+                )
+                .build();
+
+        HttpRequest secondRequest = HttpRequest.newBuilder(
+                        client.baseUri().resolve("/api/auth/register")
+                )
+                .header("Content-Type", "application/json")
+                .header(
+                        client.csrfHeaderName(),
+                        client.csrfToken()
+                )
+                .POST(
+                        HttpRequest.BodyPublishers.ofString(jsonBody)
+                )
+                .build();
+
+        // Submit both requests without waiting for either response.
+        CompletableFuture<HttpResponse<String>> firstFuture =
+                client.httpClient().sendAsync(
+                        firstRequest,
+                        HttpResponse.BodyHandlers.ofString()
+                );
+
+        CompletableFuture<HttpResponse<String>> secondFuture =
+                client.httpClient().sendAsync(
+                        secondRequest,
+                        HttpResponse.BodyHandlers.ofString()
+                );
+
+        HttpResponse<String> firstResponse =
+                firstFuture.get(30, TimeUnit.SECONDS);
+
+        HttpResponse<String> secondResponse =
+                secondFuture.get(30, TimeUnit.SECONDS);
+
+        // Neither request should produce a database error.
+        assertEquals(
+                200,
+                firstResponse.statusCode(),
+                firstResponse.body()
+        );
+
+        assertEquals(
+                200,
+                secondResponse.statusCode(),
+                secondResponse.body()
+        );
+
+        // Both responses must be indistinguishable.
+        assertEquals(
+                firstResponse.body(),
+                secondResponse.body()
+        );
+
+        // PostgreSQL must contain exactly one account for this email.
+        Integer userCount = jdbcTemplate.queryForObject(
+                """
+                SELECT COUNT(*)
+                FROM users
+                WHERE LOWER(email) = LOWER(?)
+                """,
+                Integer.class,
+                email
+        );
+
+        assertEquals(
+                1,
+                userCount,
+                "Concurrent registration must create exactly one user."
         );
     }
 

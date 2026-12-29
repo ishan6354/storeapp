@@ -25,6 +25,7 @@ import java.util.Base64;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
+import java.util.UUID;
 
 /**
  * Provides distributed rate limiting for authentication endpoints.
@@ -49,14 +50,15 @@ public class AuthRateLimitService {
             "storeapp:auth-rate-limit:v1:{auth}";
 
     /*
-     * Redis performs the entire check-and-increment operation atomically.
+     * Implements exact sliding-window request limits.
      *
-     * Redis TIME is used instead of the coordinator's local clock.
-     * This avoids clock differences between coordinators.
+     * Redis sorted sets store timestamps of accepted requests.
      *
-     * All buckets are checked before any counter is incremented.
-     * Therefore, a request rejected by one bucket does not consume
-     * capacity in the other buckets.
+     * Redis TIME is used instead of coordinator clocks.
+     *
+     * Every bucket is checked and updated in one atomic Lua execution.
+     *
+     * Rejected requests do not consume capacity in other buckets.
      */
     private static final String RATE_LIMIT_LUA = """
             local redisTime = redis.call('TIME')
@@ -65,10 +67,16 @@ public class AuthRateLimitService {
                 tonumber(redisTime[1]) * 1000
                 + math.floor(tonumber(redisTime[2]) / 1000)
 
-            local bucketKeys = {}
             local maxRetryAfterMs = 0
 
-            -- First check every configured limit.
+            -- One unique request identifier is shared across all buckets.
+            local requestId = ARGV[(#KEYS * 2) + 1]
+
+            if not requestId or requestId == '' then
+                return redis.error_reply('Missing request identifier')
+            end
+
+            -- First clean expired records and check every bucket.
             for i = 1, #KEYS do
 
                 local limit = tonumber(ARGV[(i - 1) * 2 + 1])
@@ -82,21 +90,37 @@ public class AuthRateLimitService {
                     )
                 end
 
-                -- Each window is anchored to Redis server time.
-                local windowId = math.floor(nowMs / windowMs)
-
-                local bucketKey =
-                    KEYS[i] .. ':' .. tostring(windowId)
-
-                bucketKeys[i] = bucketKey
+                -- Remove requests outside this bucket's sliding window.
+                redis.call(
+                    'ZREMRANGEBYSCORE',
+                    KEYS[i],
+                    '-inf',
+                    nowMs - windowMs
+                )
 
                 local currentCount =
-                    tonumber(redis.call('GET', bucketKey) or '0')
+                    tonumber(redis.call('ZCARD', KEYS[i]))
 
                 if currentCount >= limit then
 
+                    -- The oldest accepted request determines when
+                    -- the next request can be accepted.
+                    local oldest = redis.call(
+                        'ZRANGE',
+                        KEYS[i],
+                        0,
+                        0,
+                        'WITHSCORES'
+                    )
+
+                    if #oldest < 2 then
+                        return redis.error_reply(
+                            'Invalid authentication rate-limit bucket'
+                        )
+                    end
+
                     local retryAfterMs =
-                        windowMs - (nowMs % windowMs)
+                        tonumber(oldest[2]) + windowMs - nowMs
 
                     if retryAfterMs > maxRetryAfterMs then
                         maxRetryAfterMs = retryAfterMs
@@ -104,32 +128,29 @@ public class AuthRateLimitService {
                 end
             end
 
-            -- Reject without incrementing any bucket.
+            -- Reject without adding an entry to any bucket.
             if maxRetryAfterMs > 0 then
                 return {0, maxRetryAfterMs}
             end
 
-            -- Every bucket allows the request. Increment atomically.
+            -- Every bucket allows the request. Record it atomically.
             for i = 1, #KEYS do
 
                 local windowMs =
                     tonumber(ARGV[(i - 1) * 2 + 2])
 
-                local currentCount =
-                    redis.call('INCR', bucketKeys[i])
+                redis.call(
+                    'ZADD',
+                    KEYS[i],
+                    nowMs,
+                    requestId
+                )
 
-                -- Set expiration when creating a new counter.
-                if currentCount == 1 then
-
-                    local ttl =
-                        windowMs - (nowMs % windowMs)
-
-                    redis.call(
-                        'PEXPIRE',
-                        bucketKeys[i],
-                        ttl
-                    )
-                end
+                redis.call(
+                    'PEXPIRE',
+                    KEYS[i],
+                    windowMs
+                )
             end
 
             return {1, 0}
@@ -305,6 +326,9 @@ public class AuthRateLimitService {
                     )
             );
         }
+
+        // Distinguish requests arriving during the same millisecond.
+        arguments.add(UUID.randomUUID().toString());
 
         List<?> result;
 

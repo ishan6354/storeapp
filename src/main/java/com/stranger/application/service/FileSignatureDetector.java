@@ -16,6 +16,16 @@ public final class FileSignatureDetector {
 
     private static final int MAX_HEADER_BYTES = 512;
 
+    private static final Set<Long> BMP_DIB_HEADER_SIZES = Set.of(
+            12L,   // BITMAPCOREHEADER
+            40L,   // BITMAPINFOHEADER
+            52L,   // BITMAPV2INFOHEADER
+            56L,   // BITMAPV3INFOHEADER
+            64L,   // OS22XBITMAPHEADER
+            108L,  // BITMAPV4HEADER
+            124L   // BITMAPV5HEADER
+    );
+
     /*
      * These are the image formats confirmed to be supported
      * by the current StoreApp VLM Pillow environment.
@@ -193,9 +203,49 @@ public final class FileSignatureDetector {
 
     private static boolean isBmp(byte[] header) {
 
-        return startsWithAscii(header, 0, "BM");
-    }
+        // A BMP file must begin with the BM signature
+        // and contain enough bytes for the file header and DIB size.
+        if (!startsWithAscii(header, 0, "BM")
+                || header.length < 18) {
+            return false;
+        }
 
+        // Both reserved fields must be zero.
+        if (unsigned(header[6]) != 0
+                || unsigned(header[7]) != 0
+                || unsigned(header[8]) != 0
+                || unsigned(header[9]) != 0) {
+            return false;
+        }
+
+        // Read the BMP file-header fields.
+        long declaredFileSize =
+                readUnsignedIntLittleEndian(header, 2);
+
+        long pixelDataOffset =
+                readUnsignedIntLittleEndian(header, 10);
+
+        // Read the DIB header size.
+        long dibHeaderSize =
+                readUnsignedIntLittleEndian(header, 14);
+
+        // Accept only recognized DIB header formats.
+        if (!BMP_DIB_HEADER_SIZES.contains(dibHeaderSize)) {
+            return false;
+        }
+
+        long dibHeaderEnd = 14L + dibHeaderSize;
+
+        // The complete DIB header must be present.
+        if (header.length < dibHeaderEnd) {
+            return false;
+        }
+
+        // Validate the declared file size and pixel-data offset.
+        return declaredFileSize >= dibHeaderEnd
+                && pixelDataOffset >= dibHeaderEnd
+                && pixelDataOffset < declaredFileSize;
+    }
     private static boolean isTiff(byte[] header) {
 
         boolean littleEndian =
@@ -438,5 +488,16 @@ public final class FileSignatureDetector {
     private static int unsigned(byte value) {
 
         return value & 0xFF;
+    }
+
+    private static long readUnsignedIntLittleEndian(
+            byte[] data,
+            int offset
+    ) {
+
+        return (long) unsigned(data[offset])
+                | ((long) unsigned(data[offset + 1]) << 8)
+                | ((long) unsigned(data[offset + 2]) << 16)
+                | ((long) unsigned(data[offset + 3]) << 24);
     }
 }
