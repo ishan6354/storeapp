@@ -11,7 +11,7 @@ server:
         http-only: true
 
         # Secure by default. Override only for local HTTP development.
-        secure: ${STOREAPP_SESSION_COOKIE_SECURE:true}
+        secure: ${STOREAPP_SESSION_COOKIE_SECURE:false}
 
         # Allows normal same-site browser navigation and requests.
         same-site: lax
