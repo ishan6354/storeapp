@@ -6,6 +6,7 @@ import com.stranger.application.ai.dto.request.ImageSearchRequest;
 import com.stranger.application.ai.rag.client.RagRetrievalResponse;
 import com.stranger.application.ai.dto.response.ImageSearchResponse;
 
+import com.stranger.application.ai.rag.service.RagRetrievalAdmissionService;
 import com.stranger.application.ai.rag.service.RagRetrievalService;
 import com.stranger.application.ai.rag.service.ImageSearchService;
 
@@ -42,6 +43,8 @@ public class RagRetrievalController {
 
     private final ImageSearchService imageSearchService;
 
+    private final RagRetrievalAdmissionService admissionService;
+
     /**
      * POST /api/ai/rag/retrieve
      */
@@ -61,16 +64,20 @@ public class RagRetrievalController {
             );
         }
 
-        // Never accept the owner ID from the request body.
-        RagRetrievalResponse response = retrievalService.retrieve(
+        return admissionService.execute(
                 principal.userId(),
-                request.query(),
-                request.objectIds(),
-                request.effectiveTopK(),
-                request.sourceType()
-        );
+                () -> {
+                    RagRetrievalResponse response = retrievalService.retrieve(
+                            principal.userId(),
+                            request.query(),
+                            request.objectIds(),
+                            request.effectiveTopK(),
+                            request.sourceType()
+                    );
 
-        return ResponseEntity.ok(response);
+                    return ResponseEntity.ok(response);
+                }
+        );
     }
 
     /**
@@ -97,12 +104,17 @@ public class RagRetrievalController {
             );
         }
 
-        ImageSearchResponse response = imageSearchService.search(
+        return admissionService.execute(
                 principal.userId(),
-                request.query(),
-                request.effectiveTopK()
-        );
+                () -> {
+                    ImageSearchResponse response = imageSearchService.search(
+                            principal.userId(),
+                            request.query(),
+                            request.effectiveTopK()
+                    );
 
-        return ResponseEntity.ok(response);
+                    return ResponseEntity.ok(response);
+                }
+        );
     }
 }

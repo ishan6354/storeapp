@@ -74,6 +74,27 @@ public interface AiJobRepository extends JpaRepository<AiJob, UUID> {
             AiJobStatus status
     );
 
+    /**
+     * Counts a user's active AI jobs for the specified job types.
+     *
+     * Active jobs include QUEUED, RUNNING and CANCELLING.
+     *
+     * The caller supplies the public job types so automatic
+     * internal image-processing jobs are not counted here.
+     */
+    @Query("""
+        SELECT COUNT(job)
+        FROM AiJob job
+        WHERE job.ownerId = :ownerId
+          AND job.jobType IN :jobTypes
+          AND job.status IN :statuses
+        """)
+    long countActiveJobsByOwnerId(
+            @Param("ownerId") UUID ownerId,
+            @Param("jobTypes") List<AiJobType> jobTypes,
+            @Param("statuses") List<AiJobStatus> statuses
+    );
+
 
     // ============================================================
     // 5. FIND NEXT QUEUED JOB BY TYPE

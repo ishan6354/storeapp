@@ -4,6 +4,7 @@ import com.stranger.application.ai.domain.AiJob;
 import com.stranger.application.ai.domain.AiJobStatus;
 import com.stranger.application.ai.domain.AiJobType;
 import com.stranger.application.ai.service.AiJobService;
+import com.stranger.application.authentication.repository.UserRepository;
 import com.stranger.application.domain.ObjectStatus;
 import com.stranger.application.domain.StoredObject;
 import com.stranger.application.exception.ObjectNotFoundException;
@@ -31,6 +32,7 @@ import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import org.springframework.web.server.ResponseStatusException;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
@@ -138,11 +140,14 @@ class AiJobRepositoryClaimIntegrationTest {
 
     @Autowired
     private DocumentIndexVersionRepository documentIndexVersionRepository;
-@Autowired
+    @Autowired
     private JdbcTemplate jdbcTemplate;
 
     @Autowired
     private PlatformTransactionManager transactionManager;
+
+    @Autowired
+    private UserRepository userRepository;
 
     private AiJobService aiJobService;
 
@@ -161,7 +166,10 @@ class AiJobRepositoryClaimIntegrationTest {
                 storedObjectRepository,
                 documentIndexVersionRepository,
                 mock(ApplicationEventPublisher.class),
-                new DocumentIndexingValidator()
+                new DocumentIndexingValidator(),
+                userRepository
+
+
         );
 
         // Allows tests to create independent database transactions.
@@ -308,6 +316,155 @@ class AiJobRepositoryClaimIntegrationTest {
                         )
                 )
         );
+    }
+
+    @Test
+    void shouldSerializeConcurrentPublicJobAdmissionsForSameUser()
+            throws Exception {
+
+        UUID ownerId = insertUser();
+
+        // Start with four active public jobs.
+        Instant now = Instant.now();
+
+        for (int i = 0; i < 4; i++) {
+            insertJobForObject(
+                    ownerId,
+                    null,
+                    AiJobType.RAG_QUESTION,
+                    now.plusMillis(i),
+                    now.plusMillis(i),
+                    0,
+                    3
+            );
+        }
+
+        CountDownLatch firstJobCreated = new CountDownLatch(1);
+        CountDownLatch releaseFirstTransaction = new CountDownLatch(1);
+        CountDownLatch secondAdmissionStarted = new CountDownLatch(1);
+
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+
+        try {
+
+            // Transaction A acquires the user lock, counts four jobs,
+            // creates the fifth job, and deliberately holds its lock.
+            Future<UUID> firstFuture = executor.submit(() ->
+                    transactionTemplate.execute(transaction -> {
+
+                        AiJob job = aiJobService.createJob(
+                                ownerId,
+                                AiJobType.RAG_QUESTION,
+                                null,
+                                "{}"
+                        );
+
+                        firstJobCreated.countDown();
+
+                        try {
+                            if (!releaseFirstTransaction.await(
+                                    10,
+                                    TimeUnit.SECONDS
+                            )) {
+                                throw new IllegalStateException(
+                                        "Timed out waiting to release the first transaction."
+                                );
+                            }
+                        } catch (InterruptedException exception) {
+                            Thread.currentThread().interrupt();
+
+                            throw new IllegalStateException(
+                                    "First transaction was interrupted.",
+                                    exception
+                            );
+                        }
+
+                        return job.getId();
+                    })
+            );
+
+            assertTrue(
+                    firstJobCreated.await(10, TimeUnit.SECONDS),
+                    "First transaction did not create its AI job."
+            );
+
+            // Transaction B attempts admission while A still holds
+            // the user's PostgreSQL row lock.
+            Future<Integer> secondFuture = executor.submit(() -> {
+
+                try {
+                    UUID jobId = transactionTemplate.execute(transaction -> {
+
+                        secondAdmissionStarted.countDown();
+
+                        return aiJobService.createJob(
+                                ownerId,
+                                AiJobType.RAG_QUESTION,
+                                null,
+                                "{}"
+                        ).getId();
+                    });
+
+                    return jobId != null ? 201 : 500;
+
+                } catch (ResponseStatusException exception) {
+                    return exception.getStatusCode().value();
+                }
+            });
+
+            assertTrue(
+                    secondAdmissionStarted.await(10, TimeUnit.SECONDS),
+                    "Second admission request did not start."
+            );
+
+            // The second request must wait for transaction A.
+            assertFalse(
+                    secondFuture.isDone(),
+                    "Second admission completed while the first transaction held the user lock."
+            );
+
+            // Commit transaction A. Transaction B can now acquire
+            // the lock and must observe five active jobs.
+            releaseFirstTransaction.countDown();
+
+            assertNotNull(firstFuture.get(10, TimeUnit.SECONDS));
+
+            assertEquals(
+                    429,
+                    secondFuture.get(10, TimeUnit.SECONDS),
+                    "Second request should be rejected with HTTP 429."
+            );
+
+        } finally {
+
+            releaseFirstTransaction.countDown();
+
+            executor.shutdownNow();
+            executor.awaitTermination(5, TimeUnit.SECONDS);
+        }
+
+        // Verify the database contains exactly five active public jobs.
+        Long activeJobs = jdbcTemplate.queryForObject(
+                """
+                SELECT COUNT(*)
+                FROM ai_jobs
+                WHERE owner_id = ?
+                  AND job_type IN (
+                      'DOCUMENT_INDEXING',
+                      'RAG_QUESTION',
+                      'IMAGE_GENERATION'
+                  )
+                  AND status IN (
+                      'QUEUED',
+                      'RUNNING',
+                      'CANCELLING'
+                  )
+                """,
+                Long.class,
+                ownerId
+        );
+
+        assertEquals(5L, activeJobs);
     }
 
     // TEST 1: CLAIM AN AVAILABLE JOB
@@ -892,7 +1049,8 @@ void shouldRollbackAiJobWhenManifestPersistenceFails() {
             storedObjectRepository,
             failingRepository,
             mock(ApplicationEventPublisher.class),
-            new DocumentIndexingValidator()
+            new DocumentIndexingValidator(),
+            userRepository
     );
 
     assertThrows(

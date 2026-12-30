@@ -1,28 +1,87 @@
+import torch
+
 from clip import CLIP
-from encoder import VAE_Encoder
 from decoder import VAE_Decoder
 from diffusion import Diffusion
+
 import model_converter
 
 
-def preload_models_from_standard_weights(ckpt_path, device):
-    state_dict = model_converter.load_from_standard_weights(ckpt_path, device)
+def preload_models_from_standard_weights(
+    checkpoint_path: str,
+    dtype: torch.dtype = torch.float16,
+) -> dict:
+    """
+    Load Stable Diffusion models without allocating duplicate
+    parameter storage.
 
-    encoder = VAE_Encoder().to(device)
-    encoder.load_state_dict(state_dict['encoder'], strict=True)
+    Models are constructed on the meta device. Checkpoint
+    tensors are loaded individually and assigned directly
+    to the corresponding model parameters.
 
-    decoder = VAE_Decoder().to(device)
-    decoder.load_state_dict(state_dict['decoder'], strict=True)
+    All components initially reside in system RAM.
+    The inference pipeline moves them individually to GPU.
+    """
 
-    diffusion = Diffusion().to(device)
-    diffusion.load_state_dict(state_dict['diffusion'], strict=True)
+    if not checkpoint_path:
+        raise ValueError("A model checkpoint path is required.")
 
-    clip = CLIP().to(device)
-    clip.load_state_dict(state_dict['clip'], strict=True)
+    if dtype not in (torch.float16, torch.float32):
+        raise ValueError(
+            "Model dtype must be float16 or float32."
+        )
 
-    return {
-        'clip': clip,
-        'encoder': encoder,
-        'decoder': decoder,
-        'diffusion': diffusion,
-    }
+    # Construct architecture without allocating parameter storage.
+    with torch.device("meta"):
+        models = {
+            "clip": CLIP(),
+            "diffusion": Diffusion(),
+            "decoder": VAE_Decoder(),
+        }
+
+    # Read checkpoint tensors individually and convert precision.
+    state_dict = model_converter.load_from_standard_weights(
+        checkpoint_path,
+        "cpu",
+        dtype=dtype,
+    )
+
+    required_components = (
+        "clip",
+        "diffusion",
+        "decoder",
+    )
+
+    try:
+
+        for name in required_components:
+
+            if name not in state_dict:
+                raise ValueError(
+                    f"Checkpoint is missing component: {name}"
+                )
+
+            # assign=True attaches the checkpoint tensors directly
+            # instead of copying them into newly allocated parameters.
+            models[name].load_state_dict(
+                state_dict[name],
+                strict=True,
+                assign=True,
+            )
+
+            models[name].eval()
+
+            # Verify that the component has no uninitialized
+            # meta-device parameters or buffers remaining.
+            for key, tensor in models[name].state_dict().items():
+
+                if tensor.device.type == "meta":
+                    raise RuntimeError(
+                        f"Uninitialized tensor: {name}.{key}"
+                    )
+
+    finally:
+        # The models retain references to their assigned tensors.
+        del state_dict
+
+    return models

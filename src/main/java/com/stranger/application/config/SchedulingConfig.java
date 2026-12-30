@@ -133,4 +133,22 @@ public class SchedulingConfig {
 
         return scheduler;
     }
+
+    @Bean(name = "ragAdmissionTaskScheduler")
+    public ThreadPoolTaskScheduler ragAdmissionTaskScheduler() {
+
+        ThreadPoolTaskScheduler scheduler =
+                new ThreadPoolTaskScheduler();
+
+        scheduler.setPoolSize(8);
+
+        scheduler.setThreadNamePrefix(
+                "storeapp-rag-admission-"
+        );
+
+        scheduler.setWaitForTasksToCompleteOnShutdown(true);
+        scheduler.setAwaitTerminationSeconds(60);
+
+        return scheduler;
+    }
 }

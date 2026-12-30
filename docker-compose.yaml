@@ -179,6 +179,36 @@ services:
 
     networks:
       - default
+  # Optional Stable Diffusion 1.5 text-to-image service.
+  # Start explicitly using: docker compose --profile ai up -d stable-diffusion
+  stable-diffusion:
+    profiles:
+      - ai
+    build:
+      context: ./ai/stable-diffusion
+      dockerfile: Dockerfile
+    container_name: storeapp-stable-diffusion
+    restart: unless-stopped
+    environment:
+      SD_MODEL_DIR: /models/stable-diffusion
+      SD_DEVICE: cuda
+    ports:
+      - "127.0.0.1:8002:8002"
+    volumes:
+      # Reuse the existing host checkpoint; never copy it into the image.
+      - type: bind
+        source: ./ai/stable-diffusion/data
+        target: /models/stable-diffusion
+        read_only: true
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    networks:
+      - default
   # Persistent vector database for StoreApp RAG.
   qdrant:
     image: qdrant/qdrant:v1.21.0

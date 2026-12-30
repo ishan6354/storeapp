@@ -10,6 +10,8 @@ import com.stranger.application.ai.repository.AiJobRepository;
 import com.stranger.application.ai.rag.repository.DocumentIndexVersionRepository;
 
 import com.stranger.application.ai.validation.DocumentIndexingValidator;
+import com.stranger.application.authentication.domain.User;
+import com.stranger.application.authentication.repository.UserRepository;
 import com.stranger.application.domain.ObjectStatus;
 import com.stranger.application.domain.StoredObject;
 
@@ -25,6 +27,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageImpl;
@@ -33,6 +36,7 @@ import org.springframework.data.domain.PageRequest;
 import org.mockito.ArgumentMatchers;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.time.Instant;
 
@@ -82,6 +86,9 @@ class AiJobServiceTest {
     @Mock
     private ApplicationEventPublisher eventPublisher;
 
+    @Mock
+    private UserRepository userRepository;
+
 
     // Service being tested.
     private AiJobService aiJobService;
@@ -98,13 +105,24 @@ class AiJobServiceTest {
     @BeforeEach
     void setUp() {
 
+        // Allow ordinary public-job creation in existing unit tests.
+        lenient().when(userRepository.findByIdForUpdate(any(UUID.class)))
+                .thenReturn(Optional.of(mock(User.class)));
+
+        lenient().when(aiJobRepository.countActiveJobsByOwnerId(
+                any(UUID.class),
+                anyList(),
+                anyList()
+        )).thenReturn(0L);
+
         // Construct the service with its dependencies.
         aiJobService = new AiJobService(
                 aiJobRepository,
                 objectRepository,
                 documentIndexVersionRepository,
                 mock(ApplicationEventPublisher.class),
-                new DocumentIndexingValidator()
+                new DocumentIndexingValidator(),
+                userRepository
         );
     }
 
@@ -183,6 +201,14 @@ class AiJobServiceTest {
         // Verify that the job was persisted.
         verify(aiJobRepository).save(
                 ArgumentMatchers.any(AiJob.class)
+        );
+
+        verifyNoInteractions(userRepository);
+
+        verify(aiJobRepository, never()).countActiveJobsByOwnerId(
+                any(UUID.class),
+                anyList(),
+                anyList()
         );
     }
 
@@ -400,6 +426,91 @@ class AiJobServiceTest {
                 aiJobRepository,
                 objectRepository
         );
+    }
+
+
+    @Test
+    void shouldAdmitPublicJobWhenBelowActiveJobLimit() {
+
+        List<AiJobType> publicTypes = List.of(
+                AiJobType.DOCUMENT_INDEXING,
+                AiJobType.RAG_QUESTION,
+                AiJobType.IMAGE_GENERATION
+        );
+
+        List<AiJobStatus> activeStatuses = List.of(
+                AiJobStatus.QUEUED,
+                AiJobStatus.RUNNING,
+                AiJobStatus.CANCELLING
+        );
+
+        when(aiJobRepository.countActiveJobsByOwnerId(
+                ownerId,
+                publicTypes,
+                activeStatuses
+        )).thenReturn(4L);
+
+        when(aiJobRepository.save(any(AiJob.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+
+        AiJob createdJob = aiJobService.createJob(
+                ownerId,
+                AiJobType.RAG_QUESTION,
+                null,
+                "{}"
+        );
+
+        assertNotNull(createdJob);
+        assertEquals(AiJobType.RAG_QUESTION, createdJob.getJobType());
+        assertEquals(AiJobStatus.QUEUED, createdJob.getStatus());
+
+        // Verify locking happens before counting and saving.
+        InOrder order = inOrder(userRepository, aiJobRepository);
+
+        order.verify(userRepository).findByIdForUpdate(ownerId);
+
+        order.verify(aiJobRepository).countActiveJobsByOwnerId(
+                ownerId,
+                publicTypes,
+                activeStatuses
+        );
+
+        order.verify(aiJobRepository).save(any(AiJob.class));
+    }
+
+    @Test
+    void shouldRejectPublicJobWhenActiveJobLimitReached() {
+
+        when(aiJobRepository.countActiveJobsByOwnerId(
+                eq(ownerId),
+                anyList(),
+                anyList()
+        )).thenReturn(5L);
+
+        ResponseStatusException exception = assertThrows(
+                ResponseStatusException.class,
+                () -> aiJobService.createJob(
+                        ownerId,
+                        AiJobType.RAG_QUESTION,
+                        null,
+                        "{}"
+                )
+        );
+
+        assertEquals(429, exception.getStatusCode().value());
+
+        verify(userRepository).findByIdForUpdate(ownerId);
+
+        verify(aiJobRepository).countActiveJobsByOwnerId(
+                eq(ownerId),
+                anyList(),
+                anyList()
+        );
+
+        // A rejected request must never create a job.
+        verify(aiJobRepository, never()).save(any(AiJob.class));
+
+        verifyNoInteractions(documentIndexVersionRepository);
     }
 
 

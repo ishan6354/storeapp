@@ -51,6 +51,18 @@ storeapp:
   rag:
     base-url: ${STOREAPP_RAG_BASE_URL:http://localhost:8001}
     shared-token: ${STOREAPP_RAG_SHARED_TOKEN:}
+    admission:
+      # One active synchronous retrieval per user.
+      per-user-concurrency: 1
+
+      # Shared across all StoreApp coordinators.
+      global-concurrency: 8
+
+      # Abandoned leases are automatically recovered.
+      lease-duration: 90s
+
+      # Active requests periodically renew their leases.
+      renewal-interval: 20s
 
     cleanup:
       # Enable when the Python RAG API and shared token are configured.
@@ -68,6 +80,9 @@ storeapp:
   ai:
 
     jobs:
+
+      admission:
+        max-active-public-jobs: 5
       # A worker must renew its lease before this duration expires.
       lease-duration-seconds: 120
       lease-renewal-interval-seconds: 30

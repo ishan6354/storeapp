@@ -5,6 +5,7 @@ import com.stranger.application.ai.dto.response.ImageSearchResult;
 import com.stranger.application.ai.rag.client.RagRetrievedChunk;
 import com.stranger.application.ai.rag.client.RagRetrievalResponse;
 import com.stranger.application.ai.rag.domain.DocumentSourceType;
+import com.stranger.application.ai.rag.service.RagRetrievalAdmissionService;
 import com.stranger.application.ai.rag.service.RagRetrievalService;
 
 import com.stranger.application.api.GlobalExceptionHandler;
@@ -13,6 +14,7 @@ import com.stranger.application.authentication.domain.UserRole;
 import com.stranger.application.authentication.security.SecurityConfig;
 import com.stranger.application.authentication.security.StoreAppUserPrincipal;
 
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import org.springframework.beans.factory.annotation.Autowired;
@@ -21,6 +23,7 @@ import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.mock.web.MockHttpSession;
@@ -43,9 +46,11 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.request.RequestPostProcessor;
 
 import org.springframework.web.cors.CorsConfigurationSource;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.util.List;
 import java.util.UUID;
+import java.util.function.Supplier;
 
 import static org.mockito.Mockito.*;
 
@@ -94,6 +99,9 @@ class RagRetrievalControllerTest {
     @MockitoBean
     private com.stranger.application.ai.rag.service.ImageSearchService imageSearchService;
 
+    @MockitoBean
+    private RagRetrievalAdmissionService admissionService;
+
     // ============================================================
     // TEST SECURITY DEPENDENCIES
     // ============================================================
@@ -120,6 +128,20 @@ class RagRetrievalControllerTest {
     // ============================================================
     // TEST FIXTURES
     // ============================================================
+
+    @BeforeEach
+    void configureAdmissionService() {
+
+        // Execute the controller operation directly in ordinary HTTP tests.
+        // Dedicated tests will simulate admission rejection.
+        doAnswer(invocation -> {
+            Supplier<?> operation = invocation.getArgument(1);
+            return operation.get();
+        }).when(admissionService).execute(
+                any(UUID.class),
+                any(Supplier.class)
+        );
+    }
 
     private RagRetrievalResponse createResponse() {
 
@@ -722,5 +744,66 @@ class RagRetrievalControllerTest {
 
             return request;
         };
+    }
+    @Test
+    void shouldRejectDocumentRetrievalWhenAdmissionIsFull()
+            throws Exception {
+
+        MockHttpSession session = authenticatedSession();
+
+        doAnswer(invocation -> {
+            throw new ResponseStatusException(
+                    HttpStatus.TOO_MANY_REQUESTS,
+                    "RAG retrieval capacity is full."
+            );
+        }).when(admissionService).execute(
+                eq(OWNER_ID),
+                any(Supplier.class)
+        );
+
+        mockMvc.perform(
+                        post("/api/ai/rag/retrieve")
+                                .session(session)
+                                .with(withCsrf(session))
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content(validRequestBody())
+                )
+                .andExpect(status().isTooManyRequests());
+
+        verifyNoInteractions(retrievalService);
+    }
+    @Test
+    void shouldRejectImageSearchWhenAdmissionIsFull()
+            throws Exception {
+
+        MockHttpSession session = authenticatedSession();
+
+        doAnswer(invocation -> {
+            throw new ResponseStatusException(
+                    HttpStatus.TOO_MANY_REQUESTS,
+                    "RAG retrieval capacity is full."
+            );
+        }).when(admissionService).execute(
+                eq(OWNER_ID),
+                any(Supplier.class)
+        );
+
+        String requestBody = """
+            {
+                "query": "cats near windows",
+                "topK": 4
+            }
+            """;
+
+        mockMvc.perform(
+                        post("/api/ai/rag/images/search")
+                                .session(session)
+                                .with(withCsrf(session))
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content(requestBody)
+                )
+                .andExpect(status().isTooManyRequests());
+
+        verifyNoInteractions(imageSearchService);
     }
 }

@@ -1,170 +1,369 @@
-import torch
+﻿import torch
 import numpy as np
+
 from tqdm import tqdm
 from ddpm import DDPMSampler
 
+
+# Stable Diffusion 1.5 generates 512x512 images.
 WIDTH = 512
 HEIGHT = 512
+
 LATENTS_WIDTH = WIDTH // 8
 LATENTS_HEIGHT = HEIGHT // 8
 
+MAX_INFERENCE_STEPS = 1000
+
+
 def generate(
     prompt,
-    uncond_prompt=None,
-    input_image=None,
-    strength=0.8,
+    uncond_prompt="",
     do_cfg=True,
     cfg_scale=7.5,
     sampler_name="ddpm",
     n_inference_steps=50,
-    models={},
+    models=None,
     seed=None,
     device="cpu",
     idle_device="cpu",
     tokenizer=None,
+    show_progress=False,
 ):
-    with torch.no_grad():
-        if not 0 < strength <= 1:
-            raise ValueError("strength must be between 0 and 1")
+    """
+    Generates an image exclusively from a text prompt.
 
-        if idle_device:
-            to_idle = lambda x: x.to(idle_device)
-        else:
-            to_idle = lambda x: x
+    Pipeline:
 
-        # Initialize random number generator according to the seed specified
+        Text prompt
+            |
+            v
+        CLIP text encoder
+            |
+            v
+        Random latent noise
+            |
+            v
+        Diffusion U-Net
+            |
+            v
+        DDPM reverse sampling
+            |
+            v
+        VAE decoder
+            |
+            v
+        Generated RGB image
+
+    No existing image is accepted or modified.
+
+    Models are moved individually between the execution device
+    and idle device to reduce peak GPU memory usage.
+    """
+
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise ValueError("A non-empty text prompt is required.")
+
+    if models is None:
+        raise ValueError("Model components are required.")
+
+    if tokenizer is None:
+        raise ValueError("A CLIP tokenizer is required.")
+
+    if n_inference_steps < 1 or n_inference_steps > MAX_INFERENCE_STEPS:
+        raise ValueError(
+            f"Inference steps must be between 1 and {MAX_INFERENCE_STEPS}."
+        )
+
+    if cfg_scale < 0:
+        raise ValueError("CFG scale cannot be negative.")
+
+    if sampler_name.lower() != "ddpm":
+        raise ValueError(f"Unknown sampler: {sampler_name}")
+
+    device = torch.device(device)
+
+    if device.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA was requested but is unavailable.")
+
+    required_models = ("clip", "diffusion", "decoder")
+
+    for name in required_models:
+        if name not in models:
+            raise ValueError(f"Missing model component: {name}")
+
+    def offload_model(model):
+        if idle_device is not None:
+            model.to(idle_device)
+
+            # Release unused CUDA allocations before loading
+            # the next large model component.
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+
+    with torch.inference_mode():
+
+        # --------------------------------------------------
+        # STEP 1: CREATE A REPRODUCIBLE RANDOM GENERATOR
+        # --------------------------------------------------
+
         generator = torch.Generator(device=device)
+
         if seed is None:
             generator.seed()
         else:
             generator.manual_seed(seed)
 
+        # --------------------------------------------------
+        # STEP 2: ENCODE THE TEXT PROMPT USING CLIP
+        # --------------------------------------------------
+
         clip = models["clip"]
-        clip.to(device)
-        
-        if do_cfg:
-            # Convert into a list of length Seq_Len=77
-            cond_tokens = tokenizer(
-                [prompt], padding="max_length", max_length=77
-            ).input_ids
-            # (Batch_Size, Seq_Len)
-            cond_tokens = torch.tensor(cond_tokens, dtype=torch.long, device=device)
-            # (Batch_Size, Seq_Len) -> (Batch_Size, Seq_Len, Dim)
-            cond_context = clip(cond_tokens)
-            # Convert into a list of length Seq_Len=77
-            uncond_tokens = tokenizer(
-                [uncond_prompt], padding="max_length", max_length=77
-            ).input_ids
-            # (Batch_Size, Seq_Len)
-            uncond_tokens = torch.tensor(uncond_tokens, dtype=torch.long, device=device)
-            # (Batch_Size, Seq_Len) -> (Batch_Size, Seq_Len, Dim)
-            uncond_context = clip(uncond_tokens)
-            # (Batch_Size, Seq_Len, Dim) + (Batch_Size, Seq_Len, Dim) -> (2 * Batch_Size, Seq_Len, Dim)
-            context = torch.cat([cond_context, uncond_context])
-        else:
-            # Convert into a list of length Seq_Len=77
-            tokens = tokenizer(
-                [prompt], padding="max_length", max_length=77
-            ).input_ids
-            # (Batch_Size, Seq_Len)
-            tokens = torch.tensor(tokens, dtype=torch.long, device=device)
-            # (Batch_Size, Seq_Len) -> (Batch_Size, Seq_Len, Dim)
-            context = clip(tokens)
-        to_idle(clip)
 
-        if sampler_name == "ddpm":
-            sampler = DDPMSampler(generator)
-            sampler.set_inference_timesteps(n_inference_steps)
-        else:
-            raise ValueError("Unknown sampler value %s. ")
+        try:
+            clip.to(device)
+            clip.eval()
 
-        latents_shape = (1, 4, LATENTS_HEIGHT, LATENTS_WIDTH)
+            if do_cfg:
 
-        if input_image:
-            encoder = models["encoder"]
-            encoder.to(device)
+                conditional_tokens = tokenizer(
+                    [prompt],
+                    padding="max_length",
+                    max_length=77,
+                    truncation=True,
+                ).input_ids
 
-            input_image_tensor = input_image.resize((WIDTH, HEIGHT))
-            # (Height, Width, Channel)
-            input_image_tensor = np.array(input_image_tensor)
-            # (Height, Width, Channel) -> (Height, Width, Channel)
-            input_image_tensor = torch.tensor(input_image_tensor, dtype=torch.float32, device=device)
-            # (Height, Width, Channel) -> (Height, Width, Channel)
-            input_image_tensor = rescale(input_image_tensor, (0, 255), (-1, 1))
-            # (Height, Width, Channel) -> (Batch_Size, Height, Width, Channel)
-            input_image_tensor = input_image_tensor.unsqueeze(0)
-            # (Batch_Size, Height, Width, Channel) -> (Batch_Size, Channel, Height, Width)
-            input_image_tensor = input_image_tensor.permute(0, 3, 1, 2)
+                unconditional_tokens = tokenizer(
+                    [uncond_prompt or ""],
+                    padding="max_length",
+                    max_length=77,
+                    truncation=True,
+                ).input_ids
 
-            # (Batch_Size, 4, Latents_Height, Latents_Width)
-            encoder_noise = torch.randn(latents_shape, generator=generator, device=device)
-            # (Batch_Size, 4, Latents_Height, Latents_Width)
-            latents = encoder(input_image_tensor, encoder_noise)
+                conditional_tokens = torch.tensor(
+                    conditional_tokens,
+                    dtype=torch.long,
+                    device=device,
+                )
 
-            # Add noise to the latents (the encoded input image)
-            # (Batch_Size, 4, Latents_Height, Latents_Width)
-            sampler.set_strength(strength=strength)
-            latents = sampler.add_noise(latents, sampler.timesteps[0])
+                unconditional_tokens = torch.tensor(
+                    unconditional_tokens,
+                    dtype=torch.long,
+                    device=device,
+                )
 
-            to_idle(encoder)
-        else:
-            # (Batch_Size, 4, Latents_Height, Latents_Width)
-            latents = torch.randn(latents_shape, generator=generator, device=device)
+                conditional_context = clip(conditional_tokens)
+
+                unconditional_context = clip(unconditional_tokens)
+
+                # Keep contexts separate so CFG does not double
+                # the U-Net batch size and activation memory.
+
+            else:
+
+                tokens = tokenizer(
+                    [prompt],
+                    padding="max_length",
+                    max_length=77,
+                    truncation=True,
+                ).input_ids
+
+                tokens = torch.tensor(
+                    tokens,
+                    dtype=torch.long,
+                    device=device,
+                )
+
+                context = clip(tokens)
+
+        finally:
+            offload_model(clip)
+
+        # --------------------------------------------------
+        # STEP 3: INITIALIZE THE DDPM SAMPLER
+        # --------------------------------------------------
+
+        sampler = DDPMSampler(generator)
+
+        sampler.set_inference_timesteps(n_inference_steps)
+
+        # --------------------------------------------------
+        # STEP 4: INITIALIZE PURE RANDOM LATENT NOISE
+        # --------------------------------------------------
 
         diffusion = models["diffusion"]
-        diffusion.to(device)
 
-        timesteps = tqdm(sampler.timesteps)
-        for i, timestep in enumerate(timesteps):
-            # (1, 320)
-            time_embedding = get_time_embedding(timestep).to(device)
+        model_dtype = next(diffusion.parameters()).dtype
 
-            # (Batch_Size, 4, Latents_Height, Latents_Width)
-            model_input = latents
+        latents_shape = (
+            1,
+            4,
+            LATENTS_HEIGHT,
+            LATENTS_WIDTH,
+        )
 
-            if do_cfg:
-                # (Batch_Size, 4, Latents_Height, Latents_Width) -> (2 * Batch_Size, 4, Latents_Height, Latents_Width)
-                model_input = model_input.repeat(2, 1, 1, 1)
+        latents = torch.randn(
+            latents_shape,
+            generator=generator,
+            device=device,
+            dtype=model_dtype,
+        )
 
-            # model_output is the predicted noise
-            # (Batch_Size, 4, Latents_Height, Latents_Width) -> (Batch_Size, 4, Latents_Height, Latents_Width)
-            model_output = diffusion(model_input, context, time_embedding)
+        if do_cfg:
+            conditional_context = conditional_context.to(dtype=model_dtype)
+            unconditional_context = unconditional_context.to(dtype=model_dtype)
+        else:
+            context = context.to(dtype=model_dtype)
 
-            if do_cfg:
-                output_cond, output_uncond = model_output.chunk(2)
-                model_output = cfg_scale * (output_cond - output_uncond) + output_uncond
+        # --------------------------------------------------
+        # STEP 5: RUN THE REVERSE DIFFUSION PROCESS
+        # --------------------------------------------------
 
-            # (Batch_Size, 4, Latents_Height, Latents_Width) -> (Batch_Size, 4, Latents_Height, Latents_Width)
-            latents = sampler.step(timestep, latents, model_output)
+        try:
+            diffusion.to(device)
+            diffusion.eval()
 
-        to_idle(diffusion)
+            timesteps = sampler.timesteps
+
+            if show_progress:
+                timesteps = tqdm(
+                    timesteps,
+                    desc="Generating image",
+                    unit="step",
+                )
+
+            for timestep in timesteps:
+
+                # Generate the timestep embedding.
+                time_embedding = get_time_embedding(
+                    timestep,
+                    device,
+                    model_dtype,
+                )
+
+                # Classifier-free guidance without doubling the batch.
+                if do_cfg:
+
+                    # Predict noise conditioned on the requested prompt.
+                    output_cond = diffusion(
+                        latents,
+                        conditional_context,
+                        time_embedding,
+                    )
+
+                    # Predict noise conditioned on the empty prompt.
+                    output_uncond = diffusion(
+                        latents,
+                        unconditional_context,
+                        time_embedding,
+                    )
+
+                    # Combine both predictions using classifier-free guidance.
+                    model_output = (
+                        cfg_scale * (output_cond - output_uncond)
+                        + output_uncond
+                    )
+
+                else:
+
+                    # Without CFG, only one U-Net prediction is necessary.
+                    model_output = diffusion(
+                        latents,
+                        context,
+                        time_embedding,
+                    )
+
+                # Perform one reverse diffusion step.
+                latents = sampler.step(
+                    timestep,
+                    latents,
+                    model_output,
+                )
+
+        finally:
+            offload_model(diffusion)
+
+        # --------------------------------------------------
+        # STEP 6: DECODE LATENTS INTO AN RGB IMAGE
+        # --------------------------------------------------
 
         decoder = models["decoder"]
-        decoder.to(device)
-        # (Batch_Size, 4, Latents_Height, Latents_Width) -> (Batch_Size, 3, Height, Width)
-        images = decoder(latents)
-        to_idle(decoder)
 
-        images = rescale(images, (-1, 1), (0, 255), clamp=True)
-        # (Batch_Size, Channel, Height, Width) -> (Batch_Size, Height, Width, Channel)
+        try:
+            decoder.to(device)
+            decoder.eval()
+
+            images = decoder(latents)
+
+        finally:
+            offload_model(decoder)
+
+        # --------------------------------------------------
+        # STEP 7: CONVERT THE IMAGE TO UINT8 RGB
+        # --------------------------------------------------
+
+        images = rescale(
+            images,
+            old_range=(-1, 1),
+            new_range=(0, 255),
+            clamp=True,
+        )
+
         images = images.permute(0, 2, 3, 1)
-        images = images.to("cpu", torch.uint8).numpy()
+
+        images = images.to(
+            device="cpu",
+            dtype=torch.uint8,
+        ).numpy()
+
         return images[0]
-    
+
+
 def rescale(x, old_range, new_range, clamp=False):
+
     old_min, old_max = old_range
     new_min, new_max = new_range
-    x -= old_min
-    x *= (new_max - new_min) / (old_max - old_min)
-    x += new_min
+
+    x = x - old_min
+
+    x = x * (
+        (new_max - new_min) / (old_max - old_min)
+    )
+
+    x = x + new_min
+
     if clamp:
         x = x.clamp(new_min, new_max)
+
     return x
 
-def get_time_embedding(timestep):
-    # Shape: (160,)
-    freqs = torch.pow(10000, -torch.arange(start=0, end=160, dtype=torch.float32) / 160) 
-    # Shape: (1, 160)
-    x = torch.tensor([timestep], dtype=torch.float32)[:, None] * freqs[None]
-    # Shape: (1, 160 * 2)
-    return torch.cat([torch.cos(x), torch.sin(x)], dim=-1)
+
+def get_time_embedding(timestep, device, dtype):
+
+    # Create frequencies for the sinusoidal timestep embedding.
+    freqs = torch.pow(
+        10000,
+        -torch.arange(
+            start=0,
+            end=160,
+            dtype=torch.float32,
+            device=device,
+        ) / 160,
+    )
+
+    timestep = torch.as_tensor(
+        timestep,
+        dtype=torch.float32,
+        device=device,
+    ).reshape(1)
+
+    x = timestep[:, None] * freqs[None]
+
+    embedding = torch.cat(
+        [
+            torch.cos(x),
+            torch.sin(x),
+        ],
+        dim=-1,
+    )
+
+    return embedding.to(dtype=dtype)

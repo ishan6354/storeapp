@@ -105,22 +105,6 @@ class DDPMSampler:
         return variance
 
     # -----------------------------
-    # Strength (for image editing / inpainting workflows)
-    # -----------------------------
-    def set_strength(self, strength=1):
-        """
-        Adjust how many early timesteps to skip when starting from a real image.
-        - strength = 1.0 -> use full noise schedule (start from pure noise)
-        - strength = 0.0 -> skip all noise (output stays identical to input)
-        Practically, we compute a start_step and slice the timesteps array.
-        """
-        # start_step: number of timesteps to skip at the beginning of the inference schedule
-        start_step = self.num_inference_steps - int(self.num_inference_steps * strength)
-
-        # Keep only the later timesteps (closer to 0) so the image is less corrupted.
-        self.timesteps = self.timesteps[start_step:]
-        self.start_step = start_step
-
     # -----------------------------
     # Single reverse step (x_t -> x_{t-1})
     # -----------------------------
@@ -197,41 +181,3 @@ class DDPMSampler:
         return pred_prev_sample
 
     # -----------------------------
-    # Forward noising: sample x_t from x_0
-    # -----------------------------
-    def add_noise(
-        self,
-        original_samples: torch.FloatTensor,
-        timesteps: torch.IntTensor,
-    ) -> torch.FloatTensor:
-        """
-        Given clean images x_0 and a vector of timesteps t, return noisy images x_t
-        sampled from q(x_t | x_0) using the closed-form:
-            x_t = sqrt(\bar{α}_t) * x_0 + sqrt(1 - \bar{α}_t) * ε
-        This is used during training to create noisy inputs for the model.
-        """
-
-        # Move precomputed alphas_cumprod to the same device and dtype as inputs
-        alphas_cumprod = self.alphas_cumprod.to(device=original_samples.device, dtype=original_samples.dtype)
-        timesteps = timesteps.to(original_samples.device)
-
-        # sqrt_alpha_prod is sqrt(\bar{α}_t) for each sample's timestep
-        sqrt_alpha_prod = alphas_cumprod[timesteps] ** 0.5
-        sqrt_alpha_prod = sqrt_alpha_prod.flatten()
-
-        # Expand dims so sqrt_alpha_prod can broadcast to original_samples shape
-        while len(sqrt_alpha_prod.shape) < len(original_samples.shape):
-            sqrt_alpha_prod = sqrt_alpha_prod.unsqueeze(-1)
-
-        # sqrt_one_minus_alpha_prod is sqrt(1 - \bar{α}_t)
-        sqrt_one_minus_alpha_prod = (1 - alphas_cumprod[timesteps]) ** 0.5
-        sqrt_one_minus_alpha_prod = sqrt_one_minus_alpha_prod.flatten()
-        while len(sqrt_one_minus_alpha_prod.shape) < len(original_samples.shape):
-            sqrt_one_minus_alpha_prod = sqrt_one_minus_alpha_prod.unsqueeze(-1)
-
-        # Sample standard normal noise ε
-        noise = torch.randn(original_samples.shape, generator=self.generator, device=original_samples.device, dtype=original_samples.dtype)
-
-        # Compose the noisy sample using the closed-form equation
-        noisy_samples = sqrt_alpha_prod * original_samples + sqrt_one_minus_alpha_prod * noise
-        return noisy_samples

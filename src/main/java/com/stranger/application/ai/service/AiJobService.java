@@ -1,5 +1,6 @@
 package com.stranger.application.ai.service;
 
+import com.stranger.application.authentication.repository.UserRepository;
 import com.stranger.application.service.FileSignatureDetector;
 import com.stranger.application.ai.domain.AiJob;
 import com.stranger.application.ai.domain.AiJobStatus;
@@ -31,8 +32,10 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.time.Instant;
 import java.util.List;
@@ -84,6 +87,20 @@ public class AiJobService {
     // Prevent excessively large job-history queries.
     private static final int MAX_PAGE_SIZE = 100;
 
+    // Public operations subject to per-user admission control.
+    private static final List<AiJobType> PUBLIC_JOB_TYPES = List.of(
+            AiJobType.DOCUMENT_INDEXING,
+            AiJobType.RAG_QUESTION,
+            AiJobType.IMAGE_GENERATION
+    );
+
+    // Jobs occupying a user's active-job capacity.
+    private static final List<AiJobStatus> ACTIVE_JOB_STATUSES = List.of(
+            AiJobStatus.QUEUED,
+            AiJobStatus.RUNNING,
+            AiJobStatus.CANCELLING
+    );
+
 
     // ============================================================
     // DEPENDENCIES
@@ -104,6 +121,9 @@ public class AiJobService {
     // Validates document-specific requirements before indexing jobs are created.
     private final DocumentIndexingValidator documentIndexingValidator;
 
+    // Locks user rows to serialize AI job admission across coordinators.
+    private final UserRepository userRepository;
+
     /**
      * Maximum time a worker can hold a job without renewing its lease.
      */
@@ -115,6 +135,9 @@ public class AiJobService {
      */
     @Value("${storeapp.ai.jobs.lease-duration-seconds:120}")
     private long aiJobLeaseDurationSeconds = 120L;
+
+    @Value("${storeapp.ai.jobs.admission.max-active-public-jobs:5}")
+    private int maxActivePublicJobs = 5;
 
     // Maximum number of abandoned jobs recovered in one transaction.
     private static final int MAX_AI_JOB_RECOVERY_BATCH_SIZE = 100;
@@ -403,6 +426,44 @@ public class AiJobService {
                 documentIndexingValidator.validate(inputObject);
             }
 
+        }
+
+
+        // --------------------------------------------------------
+        // STEP 2.5: ENFORCE PER-USER PUBLIC JOB ADMISSION
+        // --------------------------------------------------------
+
+        if (!internalPipeline) {
+
+            /*
+             * Serialize admissions for this user across all coordinators.
+             *
+             * The lock remains held until the surrounding transaction
+             * commits or rolls back.
+             */
+            userRepository.findByIdForUpdate(ownerId)
+                    .orElseThrow(() ->
+                            new InvalidRequestException(
+                                    "AI job owner does not exist."
+                            )
+                    );
+
+            long activePublicJobs =
+                    aiJobRepository.countActiveJobsByOwnerId(
+                            ownerId,
+                            PUBLIC_JOB_TYPES,
+                            ACTIVE_JOB_STATUSES
+                    );
+
+            if (activePublicJobs >= maxActivePublicJobs) {
+
+                throw new ResponseStatusException(
+                        HttpStatus.TOO_MANY_REQUESTS,
+                        "You have reached the maximum number of active AI jobs. "
+                                + "Wait for an existing job to finish before "
+                                + "submitting another."
+                );
+            }
         }
 
 

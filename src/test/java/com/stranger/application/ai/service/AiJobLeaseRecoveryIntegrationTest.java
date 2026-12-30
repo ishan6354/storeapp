@@ -9,6 +9,7 @@ import com.stranger.application.ai.rag.domain.DocumentIndexVersion;
 import com.stranger.application.ai.rag.domain.DocumentSourceType;
 import com.stranger.application.ai.rag.domain.QdrantCleanupStatus;
 import com.stranger.application.ai.repository.AiJobRepository;
+import com.stranger.application.authentication.repository.UserRepository;
 import com.stranger.application.domain.StoredObject;
 
 import com.stranger.application.ai.validation.DocumentIndexingValidator;
@@ -150,6 +151,9 @@ class AiJobLeaseRecoveryIntegrationTest {
     @Autowired
     private PlatformTransactionManager transactionManager;
 
+    @Autowired
+    private UserRepository userRepository;
+
     private AiJobService aiJobService;
 
     private TransactionTemplate transactionTemplate;
@@ -217,7 +221,8 @@ class AiJobLeaseRecoveryIntegrationTest {
                 storedObjectRepository,
                 documentIndexVersionRepository,
                 mock(ApplicationEventPublisher.class),
-                new DocumentIndexingValidator()
+                new DocumentIndexingValidator(),
+                userRepository
         );
 
         // Allows tests to create independent database transactions.
