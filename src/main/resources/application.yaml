@@ -122,6 +122,13 @@ storeapp:
       worker:
         enabled: true
         poll-delay-ms: 2000
+
+      # Retryable cleanup for expired previews and abandoned files.
+      cleanup:
+        poll-delay-ms: 60000
+        batch-size: 100
+        orphan-grace: 2h
+
   tinylink:
     short-code-length: 10
 

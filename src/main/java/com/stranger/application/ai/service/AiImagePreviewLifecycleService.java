@@ -1,5 +1,11 @@
 package com.stranger.application.ai.service;
 
+import org.springframework.stereotype.Service;
+import org.springframework.core.io.Resource;
+
+import java.time.Instant;
+import java.util.UUID;
+
 import com.stranger.application.ai.domain.AiImagePreview;
 import com.stranger.application.ai.domain.AiImagePreviewStatus;
 import com.stranger.application.ai.repository.AiImagePreviewRepository;
@@ -10,9 +16,9 @@ import com.stranger.application.storage.AiImagePreviewStorageService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 
-import org.springframework.core.io.Resource;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
-import org.springframework.stereotype.Service;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -25,10 +31,10 @@ import java.security.DigestInputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 
-import java.time.Instant;
+import java.time.Duration;
 
 import java.util.HexFormat;
-import java.util.UUID;
+import java.util.List;
 
 /**
  * Handles preview retrieval and explicit discard operations.
@@ -43,6 +49,13 @@ public class AiImagePreviewLifecycleService {
     private final AiImagePreviewRepository previewRepository;
 
     private final AiImagePreviewStorageService previewStorage;
+    // Maximum number of preview rows processed in one cleanup cycle.
+    @Value("${storeapp.ai.stable-diffusion.cleanup.batch-size:100}")
+    private int cleanupBatchSize = 100;
+
+    // Protect files that may still belong to an in-progress operation.
+    @Value("${storeapp.ai.stable-diffusion.cleanup.orphan-grace:2h}")
+    private Duration orphanGrace = Duration.ofHours(2);
 
 
     /**
@@ -151,6 +164,162 @@ public class AiImagePreviewLifecycleService {
         deleteAfterCommit(previewId);
     }
 
+
+    /**
+     * Expires previews and retries physical file cleanup.
+     *
+     * PostgreSQL row locks with SKIP LOCKED allow both coordinators
+     * to execute this maintenance operation safely.
+     */
+    @Scheduled(
+            fixedDelayString =
+                    "${storeapp.ai.stable-diffusion.cleanup.poll-delay-ms:60000}",
+            scheduler = "taskScheduler"
+    )
+    @Transactional
+    public void cleanupExpiredAndTerminalPreviews() {
+
+        if (cleanupBatchSize <= 0
+                || orphanGrace == null
+                || orphanGrace.isZero()
+                || orphanGrace.isNegative()) {
+
+            log.error("Invalid Stable Diffusion preview cleanup configuration.");
+            return;
+        }
+
+        Instant now = Instant.now();
+
+        // Expire READY previews whose TTL has elapsed.
+        List<AiImagePreview> expiredPreviews =
+                previewRepository.findExpiredReadyPreviewsForUpdate(
+                        now,
+                        cleanupBatchSize
+                );
+
+        for (AiImagePreview preview : expiredPreviews) {
+
+            if (preview.isExpiredAt(now)) {
+                preview.markExpired(now);
+            }
+        }
+
+        // Make expiration transitions visible to the next query.
+        if (!expiredPreviews.isEmpty()) {
+            previewRepository.saveAllAndFlush(expiredPreviews);
+        }
+
+        // Retry physical deletion for terminal previews.
+        List<AiImagePreview> pendingCleanup =
+                previewRepository.findTerminalPreviewsPendingFileCleanupForUpdate(
+                        cleanupBatchSize
+                );
+
+        int deletedPreviewFiles = 0;
+
+        for (AiImagePreview preview : pendingCleanup) {
+
+            try {
+
+                // Missing files are treated as already deleted.
+                previewStorage.delete(preview.getId());
+
+                preview.markFileDeleted(now);
+
+                deletedPreviewFiles++;
+
+            } catch (IOException exception) {
+
+                // Keep file_deleted_at NULL so a later cycle retries.
+                log.error(
+                        "Could not clean up terminal preview file {}.",
+                        preview.getId(),
+                        exception
+                );
+            }
+        }
+
+        if (!pendingCleanup.isEmpty()) {
+            previewRepository.saveAll(pendingCleanup);
+        }
+
+        Instant staleFileCutoff = now.minus(orphanGrace);
+
+        // Remove abandoned worker staging files.
+        try {
+
+            int deletedStagingFiles =
+                    previewStorage.deleteStaleStagingFiles(staleFileCutoff);
+
+            if (deletedStagingFiles > 0) {
+                log.info(
+                        "Removed {} abandoned Stable Diffusion staging files.",
+                        deletedStagingFiles
+                );
+            }
+
+        } catch (IOException exception) {
+
+            log.error(
+                    "Could not scan abandoned Stable Diffusion staging files.",
+                    exception
+            );
+        }
+
+        // Remove old published PNG files only when PostgreSQL
+        // confirms that no preview metadata references them.
+        try {
+
+            List<UUID> possibleOrphans =
+                    previewStorage.findStalePublishedPreviewIds(staleFileCutoff);
+
+            int deletedOrphanFiles = 0;
+
+            for (UUID previewId : possibleOrphans) {
+
+                if (previewRepository.existsById(previewId)) {
+                    continue;
+                }
+
+                try {
+
+                    previewStorage.delete(previewId);
+                    deletedOrphanFiles++;
+
+                } catch (IOException exception) {
+
+                    log.error(
+                            "Could not delete orphan preview file {}.",
+                            previewId,
+                            exception
+                    );
+                }
+            }
+
+            if (deletedOrphanFiles > 0) {
+                log.info(
+                        "Removed {} orphan Stable Diffusion preview files.",
+                        deletedOrphanFiles
+                );
+            }
+
+        } catch (IOException exception) {
+
+            log.error(
+                    "Could not scan orphan Stable Diffusion preview files.",
+                    exception
+            );
+        }
+
+        if (!expiredPreviews.isEmpty() || deletedPreviewFiles > 0) {
+            log.info(
+                    "Stable Diffusion preview cleanup completed. "
+                            + "Expired: {}, terminal files deleted: {}.",
+                    expiredPreviews.size(),
+                    deletedPreviewFiles
+            );
+        }
+    }
 
     /**
      * Verifies the physical preview against authoritative metadata.

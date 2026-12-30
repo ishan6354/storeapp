@@ -16,6 +16,7 @@ import com.stranger.application.ai.service.AiJobLeaseHeartbeatService.Lease;
 import com.stranger.application.service.ObjectService;
 import com.stranger.application.service.records.ObjectDownload;
 
+import com.stranger.application.storage.RequestCompletionCleanup;
 import lombok.extern.slf4j.Slf4j;
 
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -265,28 +266,52 @@ public class VlmImageAnalysisWorker {
                     job.getOwnerId()
             );
 
-            if (!updateProgress(
-                    job,
-                    lease,
-                    20,
-                    "Retrieved input image."
-            )) {
-                return;
-            }
-
-
-            // STEP 3: Read the stored image.
-
             Resource resource = download.resource();
 
             byte[] imageBytes;
 
-            try (InputStream inputStream =
-                         resource.getInputStream()) {
+            try {
 
-                imageBytes = inputStream.readNBytes(
-                        MAX_IMAGE_SIZE_BYTES + 1
-                );
+                // Update progress after downloading the object.
+                // If cancellation or lease loss prevents further processing,
+                // the finally block still cleans up the downloaded resource.
+                if (!updateProgress(
+                        job,
+                        lease,
+                        20,
+                        "Retrieved input image."
+                )) {
+                    return;
+                }
+
+                // Read the stored image.
+                try (InputStream inputStream =
+                             resource.getInputStream()) {
+
+                    imageBytes = inputStream.readNBytes(
+                            MAX_IMAGE_SIZE_BYTES + 1
+                    );
+                }
+
+            } finally {
+
+                // Delete temporary distributed-download files even when
+                // the stream was never opened.
+                if (resource instanceof RequestCompletionCleanup cleanup) {
+
+                    try {
+
+                        cleanup.cleanup();
+
+                    } catch (IOException cleanupException) {
+
+                        log.warn(
+                                "Unable to clean downloaded resource for VLM job {}.",
+                                jobId,
+                                cleanupException
+                        );
+                    }
+                }
             }
 
             if (imageBytes.length == 0) {

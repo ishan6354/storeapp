@@ -333,18 +333,25 @@ public class ExcessReplicaCleanupWorker {
 
             try {
 
-                /*
-                 * Delegate the actual cleanup operation.
-                 *
-                 * The service performs the final safety checks:
-                 *
-                 * - Preferred replicas must be available.
-                 * - The candidate must not be a preferred replica.
-                 * - The healthy replica count must remain sufficient.
-                 * - Cleanup ownership must be acquired successfully.
-                 *
-                 * Only then is the physical chunk deleted.
-                 */
+                // Record this examination before evaluating cleanup eligibility.
+// Temporarily blocked candidates must not monopolize every batch.
+                int updatedRows = replicaRepository.markExcessReplicaCleanupChecked(
+                        candidate.getObjectId(),
+                        candidate.getChunkNumber()
+                );
+
+// The logical chunk might have been deleted after the query ran.
+                if (updatedRows == 0) {
+                    log.debug(
+                            "Skipping excess-replica cleanup for object {} chunk {}. "
+                                    + "The logical chunk no longer exists.",
+                            candidate.getObjectId(),
+                            candidate.getChunkNumber()
+                    );
+
+                    continue;
+                }
+
                 boolean cleaned =
                         cleanupService.cleanupExcessReplica(candidate);
 

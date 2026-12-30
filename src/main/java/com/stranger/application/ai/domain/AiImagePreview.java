@@ -73,6 +73,10 @@ public class AiImagePreview {
     @Column(name = "expires_at", nullable = false, updatable = false)
     private Instant expiresAt;
 
+    // Timestamp indicating successful deletion of the temporary PNG.
+    // NULL means physical cleanup is still pending.
+    @Column(name = "file_deleted_at")
+    private Instant fileDeletedAt;
     @Column(name = "saved_at")
     private Instant savedAt;
 
@@ -237,6 +241,28 @@ public class AiImagePreview {
                 && !expiresAt.isAfter(now);
     }
 
+    /**
+     * Records successful deletion of the temporary PNG.
+     *
+     * This operation is allowed only after the preview becomes terminal.
+     */
+    public void markFileDeleted(Instant now) {
+
+        if (status == null
+                || status == AiImagePreviewStatus.READY) {
+
+            throw new IllegalStateException(
+                    "A READY preview file cannot be marked as deleted."
+            );
+        }
+
+        if (fileDeletedAt == null) {
+            fileDeletedAt = Objects.requireNonNull(
+                    now,
+                    "File deletion timestamp cannot be null."
+            );
+        }
+    }
     private void requireReady() {
 
         if (status != AiImagePreviewStatus.READY) {

@@ -69,3 +69,10 @@ databaseChangeLog:
   - include:
       file: changes/018-create-ai-image-previews.sql
       relativeToChangelogFile: true
+  - include:
+      file: changes/019-add-preview-file-cleanup-tracking.sql
+      relativeToChangelogFile: true
+
+  - include:
+      file: changes/020-add-excess-replica-cleanup-check-timestamp.sql
+      relativeToChangelogFile: true

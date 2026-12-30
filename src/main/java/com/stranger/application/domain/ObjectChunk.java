@@ -31,6 +31,11 @@ public class ObjectChunk {
     @Column(name = "last_repair_checked_at")
     private Instant lastRepairCheckedAt;
 
+    // Last time excess-replica cleanup examined this logical chunk.
+    // Kept separate from repair scheduling.
+    @Column(name = "last_excess_replica_cleanup_checked_at")
+    private Instant lastExcessReplicaCleanupCheckedAt;
+
     public ObjectChunk(
             UUID objectId,
             int chunkNumber,

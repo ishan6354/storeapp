@@ -9,17 +9,14 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
+import java.nio.file.*;
 
 import java.security.DigestInputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 
-import java.util.HexFormat;
-import java.util.Objects;
-import java.util.UUID;
+import java.time.Instant;
+import java.util.*;
 
 /**
  * Stores temporary generated image previews in shared filesystem storage.
@@ -289,6 +286,102 @@ public class AiImagePreviewStorageService {
         }
 
         Files.deleteIfExists(stagingFile);
+    }
+
+    /**
+     * Removes abandoned staging files older than the supplied cutoff.
+     *
+     * A staging file is unique to one worker attempt. The caller must
+     * provide a conservative cutoff so active attempts are not removed.
+     */
+    public int deleteStaleStagingFiles(Instant cutoff) throws IOException {
+
+        Objects.requireNonNull(cutoff, "Cleanup cutoff cannot be null.");
+
+        int deletedCount = 0;
+
+        try (DirectoryStream<Path> files =
+                     Files.newDirectoryStream(rootDirectory, "*.part")) {
+
+            for (Path file : files) {
+
+                try {
+
+                    if (!Files.isRegularFile(file)) {
+                        continue;
+                    }
+
+                    Instant lastModified =
+                            Files.getLastModifiedTime(file).toInstant();
+
+                    if (lastModified.isBefore(cutoff)
+                            && Files.deleteIfExists(file)) {
+
+                        deletedCount++;
+                    }
+
+                } catch (NoSuchFileException ignored) {
+                    // Another coordinator may have removed this file.
+                }
+            }
+        }
+
+        return deletedCount;
+    }
+
+
+    /**
+     * Finds old published PNG files whose database records may be missing.
+     *
+     * This method only identifies candidates. The lifecycle service must
+     * check PostgreSQL before deleting any returned preview.
+     */
+    public List<UUID> findStalePublishedPreviewIds(Instant cutoff)
+            throws IOException {
+
+        Objects.requireNonNull(cutoff, "Cleanup cutoff cannot be null.");
+
+        List<UUID> previewIds = new ArrayList<>();
+
+        try (DirectoryStream<Path> files =
+                     Files.newDirectoryStream(rootDirectory, "*.png")) {
+
+            for (Path file : files) {
+
+                try {
+
+                    if (!Files.isRegularFile(file)) {
+                        continue;
+                    }
+
+                    Instant lastModified =
+                            Files.getLastModifiedTime(file).toInstant();
+
+                    if (!lastModified.isBefore(cutoff)) {
+                        continue;
+                    }
+
+                    String filename = file.getFileName().toString();
+
+                    String idWithoutExtension = filename.substring(
+                            0,
+                            filename.length() - ".png".length()
+                    );
+
+                    try {
+                        previewIds.add(UUID.fromString(idWithoutExtension));
+
+                    } catch (IllegalArgumentException ignored) {
+                        // Ignore PNG files that are not named with a preview UUID.
+                    }
+
+                } catch (NoSuchFileException ignored) {
+                    // Another coordinator may have removed this file.
+                }
+            }
+        }
+
+        return previewIds;
     }
 
     /**

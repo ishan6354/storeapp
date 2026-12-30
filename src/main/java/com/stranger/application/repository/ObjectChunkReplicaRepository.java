@@ -7,8 +7,10 @@ import jakarta.persistence.LockModeType;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Lock;
+import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
 import java.util.Collection;
@@ -238,25 +240,65 @@ public interface ObjectChunkReplicaRepository
     );
 
     @Query(value = """
-        SELECT
-            r.object_id AS "objectId",
-            r.chunk_number AS "chunkNumber"
-        FROM object_chunk_replicas r
-        JOIN objects o
-            ON o.id = r.object_id
-        WHERE o.status = 'ACTIVE'
-          AND o.storage_mode = 'DISTRIBUTED'
-          AND r.status = 'AVAILABLE'
-          AND r.node_id IN (:healthyNodeIds)
-        GROUP BY r.object_id, r.chunk_number
-        HAVING COUNT(DISTINCT r.node_id) > :replicationFactor
-        ORDER BY r.object_id, r.chunk_number
-        LIMIT :batchSize
-        """, nativeQuery = true)
+    SELECT
+        r.object_id AS "objectId",
+        r.chunk_number AS "chunkNumber"
+
+    FROM object_chunk_replicas r
+
+    JOIN objects o
+        ON o.id = r.object_id
+
+    JOIN object_chunks c
+        ON c.object_id = r.object_id
+        AND c.chunk_number = r.chunk_number
+
+    WHERE o.status = 'ACTIVE'
+      AND o.storage_mode = 'DISTRIBUTED'
+      AND r.status = 'AVAILABLE'
+      AND r.node_id IN (:healthyNodeIds)
+
+    GROUP BY
+        r.object_id,
+        r.chunk_number,
+        c.last_excess_replica_cleanup_checked_at,
+        c.created_at
+
+    HAVING COUNT(DISTINCT r.node_id) > :replicationFactor
+
+    ORDER BY
+        c.last_excess_replica_cleanup_checked_at ASC NULLS FIRST,
+        c.created_at ASC,
+        r.object_id ASC,
+        r.chunk_number ASC
+
+    LIMIT :batchSize
+    """, nativeQuery = true)
     List<OverReplicatedChunkProjection> findOverReplicatedChunksOnHealthyNodes(
             @Param("healthyNodeIds") Collection<String> healthyNodeIds,
             @Param("replicationFactor") int replicationFactor,
             @Param("batchSize") int batchSize
+    );
+    /**
+     * Records that excess-replica cleanup examined a logical chunk.
+     *
+     * PostgreSQL stores this scheduling history so all coordinators
+     * observe the same cleanup ordering.
+     */
+    @Transactional
+    @Modifying(
+            clearAutomatically = true,
+            flushAutomatically = true
+    )
+    @Query(value = """
+    UPDATE object_chunks
+    SET last_excess_replica_cleanup_checked_at = CURRENT_TIMESTAMP
+    WHERE object_id = :objectId
+      AND chunk_number = :chunkNumber
+    """, nativeQuery = true)
+    int markExcessReplicaCleanupChecked(
+            @Param("objectId") UUID objectId,
+            @Param("chunkNumber") int chunkNumber
     );
 
 

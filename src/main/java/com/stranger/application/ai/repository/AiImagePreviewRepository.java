@@ -77,4 +77,26 @@ public interface AiImagePreviewRepository
             @Param("now") Instant now,
             @Param("batchSize") int batchSize
     );
-}
+
+    /**
+     * Retrieves terminal previews whose physical PNG files
+     * have not yet been confirmed deleted.
+     *
+     * Multiple coordinators can execute cleanup concurrently.
+     * PostgreSQL row locks and SKIP LOCKED prevent duplicate work.
+     */
+    @Query(
+            value = """
+                SELECT *
+                FROM ai_image_previews
+                WHERE status IN ('SAVED', 'DISCARDED', 'EXPIRED')
+                  AND file_deleted_at IS NULL
+                ORDER BY created_at ASC, id ASC
+                LIMIT :batchSize
+                FOR UPDATE SKIP LOCKED
+                """,
+            nativeQuery = true
+    )
+    List<AiImagePreview> findTerminalPreviewsPendingFileCleanupForUpdate(
+            @Param("batchSize") int batchSize
+    );}

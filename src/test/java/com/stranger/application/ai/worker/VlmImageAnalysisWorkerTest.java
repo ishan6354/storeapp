@@ -1,4 +1,5 @@
 package com.stranger.application.ai.worker;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import com.stranger.application.ai.client.VlmClient;
 import com.stranger.application.ai.client.VlmClientException;
@@ -17,6 +18,7 @@ import com.stranger.application.domain.StoredObject;
 import com.stranger.application.service.ObjectService;
 import com.stranger.application.service.records.ObjectDownload;
 
+import com.stranger.application.storage.RequestCompletionCleanup;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -27,6 +29,7 @@ import org.mockito.junit.jupiter.MockitoExtension;
 
 import org.springframework.core.io.ByteArrayResource;
 
+import org.springframework.core.io.Resource;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -512,6 +515,72 @@ class VlmImageAnalysisWorkerTest {
                 any(UUID.class),
                 any(Instant.class)
         );
+    }
+
+
+    @Test
+    void processNextJob_shouldCleanupDownloadedResourceWhenCancelledAfterDownload() throws IOException {
+
+        AiJob job = createRunningJob("{}");
+
+        UUID jobId = job.getId();
+        UUID leaseToken = job.getLeaseToken();
+
+        AiJob cancellingJob = mock(AiJob.class);
+
+        when(cancellingJob.getStatus())
+                .thenReturn(AiJobStatus.CANCELLING);
+
+        when(aiJobService.claimNextQueuedJob(
+                AiJobType.IMAGE_ANALYSIS
+        )).thenReturn(Optional.of(job));
+
+        // First status check: RUNNING.
+        // Second status check: CANCELLING, immediately after download.
+        AtomicBoolean downloadCompleted = new AtomicBoolean(false);
+
+when(aiJobService.getJobForWorker(jobId, OWNER_ID))
+        .thenAnswer(invocation ->
+                downloadCompleted.get() ? cancellingJob : job
+        );
+
+        Resource resource = mock(
+                Resource.class,
+                withSettings().extraInterfaces(RequestCompletionCleanup.class)
+        );
+
+        RequestCompletionCleanup cleanup =
+                (RequestCompletionCleanup) resource;
+
+        when(objectService.download(OBJECT_ID, OWNER_ID))
+        .thenAnswer(invocation -> {
+            downloadCompleted.set(true);
+            return new ObjectDownload(storedObject, resource);
+        });
+
+        worker.processNextJob();
+
+        // Cleanup must happen despite the early return.
+        verify(objectService).download(OBJECT_ID, OWNER_ID);
+        verify(cleanup).cleanup();
+
+        // The stream was never opened.
+        verify(resource, never()).getInputStream();
+
+        // Inference must not run after cancellation.
+        verifyNoInteractions(vlmClient);
+
+        verify(aiJobService).acknowledgeCancellation(
+                jobId,
+                leaseToken
+        );
+
+        verify(aiJobService, never())
+                .completeImageAnalysisAndQueueIndexing(
+                        any(UUID.class),
+                        any(UUID.class),
+                        anyString()
+                );
     }
 
 

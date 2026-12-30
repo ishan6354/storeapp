@@ -244,6 +244,54 @@ class ObjectChunkReplicaRepositoryIntegrationTest {
         assertEquals(1, results.get(0).getChunkNumber());
     }
 
+    @Test
+    void shouldPrioritizeChunksThatHaveNotBeenCheckedForCleanup() {
+
+        UUID objectId = newObjectId(8);
+
+        insertObject(objectId, "ACTIVE", "DISTRIBUTED");
+
+        for (int chunkNumber = 1; chunkNumber <= 2; chunkNumber++) {
+
+            insertChunk(objectId, chunkNumber);
+
+            insertReplica(objectId, chunkNumber, NODE_1, "AVAILABLE");
+            insertReplica(objectId, chunkNumber, NODE_2, "AVAILABLE");
+            insertReplica(objectId, chunkNumber, NODE_3, "AVAILABLE");
+        }
+
+        // First query selects chunk 1.
+        List<OverReplicatedChunkProjection> firstBatch =
+                replicaRepository.findOverReplicatedChunksOnHealthyNodes(
+                        Set.of(NODE_1, NODE_2, NODE_3),
+                        REPLICATION_FACTOR,
+                        1
+                );
+
+        assertEquals(1, firstBatch.size());
+        assertEquals(1, firstBatch.get(0).getChunkNumber());
+
+        // Record that chunk 1 was examined.
+        assertEquals(
+                1,
+                replicaRepository.markExcessReplicaCleanupChecked(
+                        objectId,
+                        1
+                )
+        );
+
+        // Chunk 2 should now get priority because it has never been checked.
+        List<OverReplicatedChunkProjection> secondBatch =
+                replicaRepository.findOverReplicatedChunksOnHealthyNodes(
+                        Set.of(NODE_1, NODE_2, NODE_3),
+                        REPLICATION_FACTOR,
+                        1
+                );
+
+        assertEquals(1, secondBatch.size());
+        assertEquals(2, secondBatch.get(0).getChunkNumber());
+    }
+
     // =========================================================
     // TEST 7: Recover PENDING replica with an expired lease.
     // =========================================================
