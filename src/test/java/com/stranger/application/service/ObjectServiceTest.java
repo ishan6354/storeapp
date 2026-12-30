@@ -135,7 +135,26 @@ class ObjectServiceTest {
                 storeAppMetrics,
                 ragObjectDeletionService,
                 new UploadSizeValidator(1073741824L),
-                aiJobService
+                aiJobService,
+                mock(
+                        LocalObjectUploadCompletionService.class,
+                        invocation -> {
+                            UUID uploadOwnerId = invocation.getArgument(0);
+                            UUID uploadObjectId = invocation.getArgument(1);
+                            java.io.InputStream input = invocation.getArgument(2);
+
+                            String checksum = storageService.store(
+                                    uploadObjectId,
+                                    input
+                            );
+
+                            return aiJobService.activateLocalUploadAndQueueImageAnalysis(
+                                    uploadOwnerId,
+                                    uploadObjectId,
+                                    checksum
+                            );
+                        }
+                )
         );
 
 

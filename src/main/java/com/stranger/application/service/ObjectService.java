@@ -196,6 +196,8 @@ public class ObjectService {
     // Activates uploaded objects and atomically queues internal VLM analysis.
     private final AiJobService aiJobService;
 
+    private final LocalObjectUploadCompletionService localObjectUploadCompletionService;
+
 
     // ============================================================
     // 1. UPLOAD LOCAL OBJECT
@@ -329,38 +331,13 @@ public class ObjectService {
         );
 
 
-        try {
+        try (InputStream input = file.getInputStream()) {
 
-            /*
-             * STEP 4: Stream the uploaded contents into local storage.
-             *
-             * InputStream allows the file to be read progressively
-             * instead of loading the entire file into application memory.
-             */
-            String checksum;
-
-            try (InputStream input = file.getInputStream()) {
-
-                checksum = storageService.store(
-                        savedObject.getId(),
-                        input
-                );
-            }
-
-
-            /*
-             * STEP 5: Activate the object and queue internal VLM analysis
-             * when the uploaded file is an image.
-             *
-             * AiJobService performs both database operations atomically.
-             * Non-image uploads are simply activated.
-             */
-            return aiJobService.activateLocalUploadAndQueueImageAnalysis(
+            return localObjectUploadCompletionService.storeAndActivate(
                     ownerId,
                     savedObject.getId(),
-                    checksum
+                    input
             );
-
 
         } catch (IOException | RuntimeException exception) {
 
@@ -394,9 +371,9 @@ public class ObjectService {
              */
             try {
 
-                savedObject.markFailed();
-
-                objectRepository.saveAndFlush(savedObject);
+                objectRepository.markFailedIfStillUploading(
+                        savedObject.getId()
+                );
 
             } catch (RuntimeException statusException) {
 

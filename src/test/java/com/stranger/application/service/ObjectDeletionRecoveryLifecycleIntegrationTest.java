@@ -270,7 +270,8 @@ class ObjectDeletionRecoveryLifecycleIntegrationTest {
                 mock(StoreAppMetrics.class),
                 ragObjectDeletionService,
                 new UploadSizeValidator(1073741824L),
-                mock(AiJobService.class)
+                mock(AiJobService.class),
+                mock(LocalObjectUploadCompletionService.class)
         );
 
 

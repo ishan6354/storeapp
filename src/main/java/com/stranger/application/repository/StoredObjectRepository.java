@@ -1,4 +1,7 @@
 package com.stranger.application.repository;
+import java.time.Instant;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.data.jpa.repository.Modifying;
 
 import com.stranger.application.domain.ObjectStatus;
 import com.stranger.application.domain.StoredObject;
@@ -182,6 +185,69 @@ public interface StoredObjectRepository
             @Param("objectId") UUID objectId
     );
 
+    /**
+     * Finds abandoned LOCAL uploads while locking their database rows.
+     *
+     * SKIP LOCKED ensures that an active uploader holding the same
+     * row lock cannot be claimed by recovery.
+     */
+    @Query(value = """
+        SELECT o.id
+        FROM objects o
+        WHERE o.status = 'UPLOADING'
+          AND o.storage_mode = 'LOCAL'
+          AND o.created_at <= :cutoff
+        ORDER BY o.created_at ASC, o.id ASC
+        LIMIT :batchSize
+        FOR UPDATE OF o SKIP LOCKED
+        """, nativeQuery = true)
+    List<UUID> findStaleLocalUploadingObjectsForUpdate(
+            @Param("cutoff") Instant cutoff,
+            @Param("batchSize") int batchSize
+    );
+
+    /**
+     * Transfers an abandoned LOCAL upload into the existing
+     * deletion-recovery lifecycle.
+     */
+    @Transactional
+    @Modifying(
+            clearAutomatically = true,
+            flushAutomatically = true
+    )
+    @Query(value = """
+        UPDATE objects
+        SET status = 'DELETING',
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = :objectId
+          AND status = 'UPLOADING'
+          AND storage_mode = 'LOCAL'
+          AND created_at <= :cutoff
+        """, nativeQuery = true)
+    int markStaleLocalUploadForDeletion(
+            @Param("objectId") UUID objectId,
+            @Param("cutoff") Instant cutoff
+    );
+
+    /**
+     * Marks an ordinary failed upload as FAILED without overwriting
+     * a newer lifecycle state such as ACTIVE or DELETING.
+     */
+    @Transactional
+    @Modifying(
+            clearAutomatically = true,
+            flushAutomatically = true
+    )
+    @Query(value = """
+        UPDATE objects
+        SET status = 'FAILED',
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = :objectId
+          AND status = 'UPLOADING'
+        """, nativeQuery = true)
+    int markFailedIfStillUploading(
+            @Param("objectId") UUID objectId
+    );
     // ============================================================
     // OWNER-SCOPED BATCH OBJECT LOOKUP FOR IMAGE SEARCH
     // ============================================================
