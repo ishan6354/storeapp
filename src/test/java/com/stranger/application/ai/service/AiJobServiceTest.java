@@ -3,6 +3,7 @@ package com.stranger.application.ai.service;
 import com.stranger.application.ai.domain.AiJob;
 import com.stranger.application.ai.domain.AiJobStatus;
 import com.stranger.application.ai.domain.AiJobType;
+import com.stranger.application.ai.rag.client.RagClient;
 import com.stranger.application.ai.rag.domain.DocumentIndexStatus;
 import com.stranger.application.ai.rag.domain.DocumentIndexVersion;
 import com.stranger.application.ai.rag.domain.DocumentSourceType;
@@ -36,6 +37,7 @@ import org.springframework.data.domain.PageRequest;
 import org.mockito.ArgumentMatchers;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.time.Instant;
@@ -89,6 +91,9 @@ class AiJobServiceTest {
     @Mock
     private UserRepository userRepository;
 
+    @Mock
+    private RagClient ragClient;
+
 
     // Service being tested.
     private AiJobService aiJobService;
@@ -115,14 +120,18 @@ class AiJobServiceTest {
                 anyList()
         )).thenReturn(0L);
 
+        // Existing indexing tests run with RAG configured.
+        lenient().when(ragClient.isConfigured()).thenReturn(true);
+
         // Construct the service with its dependencies.
         aiJobService = new AiJobService(
                 aiJobRepository,
                 objectRepository,
                 documentIndexVersionRepository,
-                mock(ApplicationEventPublisher.class),
+                eventPublisher,
                 new DocumentIndexingValidator(),
-                userRepository
+                userRepository,
+                ragClient
         );
     }
 
@@ -1536,6 +1545,66 @@ class AiJobServiceTest {
         assertEquals(checksum, manifest.getDocumentChecksum());
     }
 
+    @Test
+    void shouldCompleteVlmWithoutQueueingImageIndexingWhenRagIsUnavailable() {
+
+        UUID leaseToken = UUID.randomUUID();
+
+        AiJob parentJob = createRunningJobWithLease(
+                AiJobType.IMAGE_ANALYSIS,
+                leaseToken
+        );
+
+        String description = "A cat sitting beside a window.";
+
+        StoredObject image = mock(StoredObject.class);
+
+        when(image.getStatus())
+                .thenReturn(ObjectStatus.ACTIVE);
+
+        when(image.getContentType())
+                .thenReturn("image/png");
+
+        when(image.getChecksumSha256())
+                .thenReturn("c".repeat(64));
+
+        when(aiJobRepository.findById(parentJob.getId()))
+                .thenReturn(Optional.of(parentJob));
+
+        when(objectRepository.findForAiJobCreation(
+                objectId,
+                ownerId
+        )).thenReturn(Optional.of(image));
+
+        when(aiJobRepository.findByIdForUpdate(parentJob.getId()))
+                .thenReturn(Optional.of(parentJob));
+
+        when(aiJobRepository.save(any(AiJob.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+
+        // Simulate RAG being unavailable.
+        when(ragClient.isConfigured()).thenReturn(false);
+
+        AiJob result =
+                aiJobService.completeImageAnalysisAndQueueIndexing(
+                        parentJob.getId(),
+                        leaseToken,
+                        description
+                );
+
+        // VLM completion must still succeed.
+        assertEquals(AiJobStatus.COMPLETED, result.getStatus());
+        assertEquals(description, result.getResultPayload());
+
+        // Only the parent VLM job should have been saved.
+        verify(aiJobRepository, times(1))
+                .save(any(AiJob.class));
+
+        // No IMAGE_INDEXING child or manifest should be created.
+        verify(documentIndexVersionRepository, never())
+                .save(any(DocumentIndexVersion.class));
+    }
+
 
     @Test
     void shouldRejectVlmCompletionWhenLeaseIsInvalid() {
@@ -1994,6 +2063,59 @@ class AiJobServiceTest {
         assertEquals(
                 AiJobStatus.QUEUED,
                 createdJob.getStatus()
+        );
+    }
+
+    @Test
+    void shouldRejectDocumentIndexingWhenRagIsNotConfigured() {
+
+        when(ragClient.isConfigured()).thenReturn(false);
+
+        ResponseStatusException exception = assertThrows(
+                ResponseStatusException.class,
+                () -> aiJobService.createJob(
+                        ownerId,
+                        AiJobType.DOCUMENT_INDEXING,
+                        objectId,
+                        "{}"
+                )
+        );
+
+        assertEquals(503, exception.getStatusCode().value());
+
+        // Rejection must happen before object lookup or persistence.
+        verifyNoInteractions(
+                aiJobRepository,
+                documentIndexVersionRepository,
+                objectRepository
+        );
+    }
+    @Test
+    void shouldRejectDocumentIndexingWhenQdrantCleanupIsDisabled() {
+
+        // RAG itself is configured, but cleanup is disabled.
+        ReflectionTestUtils.setField(
+                aiJobService,
+                "ragCleanupEnabled",
+                false
+        );
+
+        ResponseStatusException exception = assertThrows(
+                ResponseStatusException.class,
+                () -> aiJobService.createJob(
+                        ownerId,
+                        AiJobType.DOCUMENT_INDEXING,
+                        objectId,
+                        "{}"
+                )
+        );
+
+        assertEquals(503, exception.getStatusCode().value());
+
+        verifyNoInteractions(
+                aiJobRepository,
+                documentIndexVersionRepository,
+                objectRepository
         );
     }
 

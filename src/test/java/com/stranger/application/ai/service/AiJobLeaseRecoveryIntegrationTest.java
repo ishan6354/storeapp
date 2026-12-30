@@ -4,6 +4,7 @@ import com.stranger.application.ai.domain.AiJob;
 import com.stranger.application.ai.domain.AiJobStatus;
 import com.stranger.application.ai.domain.AiJobType;
 
+import com.stranger.application.ai.rag.client.RagClient;
 import com.stranger.application.ai.rag.domain.DocumentIndexStatus;
 import com.stranger.application.ai.rag.domain.DocumentIndexVersion;
 import com.stranger.application.ai.rag.domain.DocumentSourceType;
@@ -222,7 +223,8 @@ class AiJobLeaseRecoveryIntegrationTest {
                 documentIndexVersionRepository,
                 mock(ApplicationEventPublisher.class),
                 new DocumentIndexingValidator(),
-                userRepository
+                userRepository,
+                configuredRagClient()
         );
 
         // Allows tests to create independent database transactions.
@@ -1187,5 +1189,15 @@ class AiJobLeaseRecoveryIntegrationTest {
                                 "AI job not found: " + jobId
                         )
                 );
+    }
+
+    private static RagClient configuredRagClient() {
+
+        RagClient ragClient = org.mockito.Mockito.mock(RagClient.class);
+
+        org.mockito.Mockito.when(ragClient.isConfigured())
+                .thenReturn(true);
+
+        return ragClient;
     }
 }

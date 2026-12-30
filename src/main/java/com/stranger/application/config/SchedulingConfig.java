@@ -98,12 +98,11 @@ public class SchedulingConfig {
 
         scheduler.setPoolSize(1);
 
-        scheduler.setThreadNamePrefix("storeapp-vlm-");
+        scheduler.setThreadNamePrefix("storeapp-ai-inference-");
 
         scheduler.setWaitForTasksToCompleteOnShutdown(true);
-
-        // FastAPI read timeout is configured to 180 seconds.
-        scheduler.setAwaitTerminationSeconds(240);
+        // Stable Diffusion HTTP requests can take up to 300 seconds.
+        scheduler.setAwaitTerminationSeconds(360);
 
         return scheduler;
     }

@@ -65,3 +65,7 @@ databaseChangeLog:
   - include:
       file: changes/017-add-ai-usage-redis-initialization-state.sql
       relativeToChangelogFile: true
+
+  - include:
+      file: changes/018-create-ai-image-previews.sql
+      relativeToChangelogFile: true

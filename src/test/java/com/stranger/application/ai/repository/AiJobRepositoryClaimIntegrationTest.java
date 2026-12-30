@@ -3,6 +3,7 @@ package com.stranger.application.ai.repository;
 import com.stranger.application.ai.domain.AiJob;
 import com.stranger.application.ai.domain.AiJobStatus;
 import com.stranger.application.ai.domain.AiJobType;
+import com.stranger.application.ai.rag.client.RagClient;
 import com.stranger.application.ai.service.AiJobService;
 import com.stranger.application.authentication.repository.UserRepository;
 import com.stranger.application.domain.ObjectStatus;
@@ -167,9 +168,8 @@ class AiJobRepositoryClaimIntegrationTest {
                 documentIndexVersionRepository,
                 mock(ApplicationEventPublisher.class),
                 new DocumentIndexingValidator(),
-                userRepository
-
-
+                userRepository,
+                configuredRagClient()
         );
 
         // Allows tests to create independent database transactions.
@@ -1044,13 +1044,14 @@ void shouldRollbackAiJobWhenManifestPersistenceFails() {
             )
     );
 
-    AiJobService failingService = new AiJobService(
+    AiJobService failingService =  new AiJobService(
             aiJobRepository,
             storedObjectRepository,
             failingRepository,
             mock(ApplicationEventPublisher.class),
             new DocumentIndexingValidator(),
-            userRepository
+            userRepository,
+            configuredRagClient()
     );
 
     assertThrows(
@@ -1562,5 +1563,15 @@ private static class ManifestPersistenceFailure
         );
 
         return jobId;
+    }
+
+    private static RagClient configuredRagClient() {
+
+        RagClient ragClient = org.mockito.Mockito.mock(RagClient.class);
+
+        org.mockito.Mockito.when(ragClient.isConfigured())
+                .thenReturn(true);
+
+        return ragClient;
     }
 }

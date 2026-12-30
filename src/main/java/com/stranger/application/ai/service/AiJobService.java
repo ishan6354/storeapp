@@ -1,5 +1,6 @@
 package com.stranger.application.ai.service;
 
+import com.stranger.application.ai.rag.client.RagClient;
 import com.stranger.application.authentication.repository.UserRepository;
 import com.stranger.application.service.FileSignatureDetector;
 import com.stranger.application.ai.domain.AiJob;
@@ -124,6 +125,9 @@ public class AiJobService {
     // Locks user rows to serialize AI job admission across coordinators.
     private final UserRepository userRepository;
 
+    // Checks whether the RAG API has its required shared-token configuration.
+    private final RagClient ragClient;
+
     /**
      * Maximum time a worker can hold a job without renewing its lease.
      */
@@ -138,6 +142,9 @@ public class AiJobService {
 
     @Value("${storeapp.ai.jobs.admission.max-active-public-jobs:5}")
     private int maxActivePublicJobs = 5;
+
+    @Value("${storeapp.rag.cleanup.enabled:true}")
+    private boolean ragCleanupEnabled = true;
 
     // Maximum number of abandoned jobs recovered in one transaction.
     private static final int MAX_AI_JOB_RECOVERY_BATCH_SIZE = 100;
@@ -358,6 +365,14 @@ public class AiJobService {
             throw new InvalidRequestException(
                     "Internal pipeline creation requires an internal job type."
             );
+        }
+
+        // Indexing must not be accepted unless both indexing and cleanup
+// can be processed safely.
+        if (jobType == AiJobType.DOCUMENT_INDEXING
+                || jobType == AiJobType.IMAGE_INDEXING) {
+
+            requireRagIndexingAvailable();
         }
 
 
@@ -1390,21 +1405,26 @@ public class AiJobService {
                 completedJob,
                 AiJobProgressEventType.JOB_COMPLETED
         );
-
         // --------------------------------------------------------
-        // STEP 5: CREATE THE INTERNAL IMAGE-INDEXING JOB
-        // --------------------------------------------------------
+// STEP 5: CREATE THE INTERNAL IMAGE-INDEXING JOB
+// --------------------------------------------------------
 
-        String childRequestPayload =
-                "{\"sourceAnalysisJobId\":\"" + jobId + "\"}";
+// VLM analysis is independent of RAG availability.
+// Only create the indexing job when the complete RAG lifecycle
+// (including Qdrant cleanup) is configured and enabled.
+        if (isRagIndexingAvailable()) {
 
-        createJob(
-                ownerId,
-                AiJobType.IMAGE_INDEXING,
-                inputObjectId,
-                childRequestPayload,
-                true
-        );
+            String childRequestPayload =
+                    "{\"sourceAnalysisJobId\":\"" + jobId + "\"}";
+
+            createJob(
+                    ownerId,
+                    AiJobType.IMAGE_INDEXING,
+                    inputObjectId,
+                    childRequestPayload,
+                    true
+            );
+        }
 
         return completedJob;
     }
@@ -2441,6 +2461,38 @@ public class AiJobService {
         manifest.markFailed(errorCode, errorMessage);
 
         documentIndexVersionRepository.save(manifest);
+    }
+
+    /**
+     * RAG indexing is available only when the API is configured
+     * and Qdrant cleanup is enabled.
+     *
+     * Cleanup must remain available so object deletion cannot become
+     * permanently blocked by indexing operations.
+     */
+    private boolean isRagIndexingAvailable() {
+        return ragCleanupEnabled && ragClient.isConfigured();
+    }
+
+    /**
+     * Rejects indexing requests when the required RAG lifecycle
+     * operations are unavailable.
+     */
+    private void requireRagIndexingAvailable() {
+
+        if (!ragCleanupEnabled) {
+            throw new ResponseStatusException(
+                    HttpStatus.SERVICE_UNAVAILABLE,
+                    "RAG indexing is unavailable because Qdrant cleanup is disabled."
+            );
+        }
+
+        if (!ragClient.isConfigured()) {
+            throw new ResponseStatusException(
+                    HttpStatus.SERVICE_UNAVAILABLE,
+                    "RAG indexing is not configured."
+            );
+        }
     }
 
 }

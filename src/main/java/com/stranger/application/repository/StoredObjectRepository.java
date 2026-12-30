@@ -88,7 +88,15 @@ public interface StoredObjectRepository
             UUID ownerId
     );
 
-    // Find an ACTIVE object belonging to a particular user.
+    
+    /**
+     * Finds the permanent object created from a generated preview.
+     *
+     * The unique database constraint on source_preview_id ensures
+     * that only one permanent object can originate from a preview.
+     */
+    Optional<StoredObject> findBySourcePreviewId(UUID sourcePreviewId);
+// Find an ACTIVE object belonging to a particular user.
     Optional<StoredObject> findByIdAndOwnerIdAndStatus(
             UUID objectId,
             UUID ownerId,

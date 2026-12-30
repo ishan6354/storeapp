@@ -62,11 +62,7 @@ public class QdrantCleanupWorker {
         this.retryBaseSeconds = retryBaseSeconds;
         this.retryMaximumSeconds = retryMaximumSeconds;
 
-        if (!ragClient.isConfigured()) {
-            throw new IllegalStateException(
-                    "RAG cleanup is enabled but its shared token is missing."
-            );
-        }
+
 
         if (batchSize <= 0
                 || leaseSeconds <= 0
@@ -89,6 +85,13 @@ public class QdrantCleanupWorker {
             scheduler = "taskScheduler"
     )
     public void processAvailableTasks() {
+
+        if (!ragClient.isConfigured()) {
+            log.debug(
+                    "Skipping Qdrant cleanup because the RAG client is not configured."
+            );
+            return;
+        }
 
         // Claim each task immediately before processing it.
         // This prevents later tasks from losing their leases

@@ -20,6 +20,10 @@ public class StoredObject {
 
     @Column(name = "owner_id")
     private UUID ownerId;
+    // Preview from which this permanent object was saved.
+    // NULL for ordinary uploads.
+    @Column(name = "source_preview_id", updatable = false)
+    private UUID sourcePreviewId;
 
     @Column(name = "original_filename", nullable = false)
     private String originalFilename;
@@ -101,6 +105,52 @@ public class StoredObject {
         this.status = ObjectStatus.UPLOADING;
     }
 
+
+    /**
+     * Creates a LOCAL object from a generated image preview.
+     *
+     * Unlike ordinary uploads, this constructor accepts a
+     * preallocated object ID so that Save retries reuse the
+     * same permanent object identifier.
+     *
+     * @param objectId reserved permanent object ID
+     * @param originalFilename sanitized filename
+     * @param contentType resolved content type
+     * @param sizeBytes image size
+     * @param ownerId authenticated object owner
+     * @param sourcePreviewId originating preview ID
+     */
+    public StoredObject(
+            UUID objectId,
+            String originalFilename,
+            String contentType,
+            long sizeBytes,
+            UUID ownerId,
+            UUID sourcePreviewId
+    ) {
+
+        this.id = java.util.Objects.requireNonNull(
+                objectId,
+                "Object ID cannot be null."
+        );
+
+        this.originalFilename = originalFilename;
+        this.contentType = contentType;
+        this.sizeBytes = sizeBytes;
+
+        this.ownerId = java.util.Objects.requireNonNull(
+                ownerId,
+                "Object owner cannot be null."
+        );
+
+        this.sourcePreviewId = java.util.Objects.requireNonNull(
+                sourcePreviewId,
+                "Source preview ID cannot be null."
+        );
+
+        this.storageMode = StorageMode.LOCAL;
+        this.status = ObjectStatus.UPLOADING;
+    }
     @PrePersist
     protected void onCreate() {
 

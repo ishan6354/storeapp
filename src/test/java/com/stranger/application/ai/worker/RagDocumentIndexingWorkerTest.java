@@ -33,6 +33,7 @@ import org.mockito.junit.jupiter.MockitoExtension;
 
 import org.springframework.core.io.ByteArrayResource;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -100,6 +101,9 @@ class RagDocumentIndexingWorkerTest {
         heartbeatService = new AiJobLeaseHeartbeatService(
                 aiJobService
         );
+
+        // Existing indexing tests run with RAG configured.
+        lenient().when(ragClient.isConfigured()).thenReturn(true);
 
         worker = new RagDocumentIndexingWorker(
                 aiJobService,
@@ -266,10 +270,12 @@ class RagDocumentIndexingWorkerTest {
 
         verifyNoInteractions(
                 objectService,
-                ragClient,
                 indexVersionRepository,
                 publicationService
         );
+
+        verify(ragClient).isConfigured();
+        verifyNoMoreInteractions(ragClient);
     }
 
 
@@ -376,7 +382,11 @@ class RagDocumentIndexingWorkerTest {
                 isNull()
         );
 
-        verifyNoInteractions(ragClient, publicationService);
+        verifyNoInteractions(
+            publicationService
+        );
+        verify(ragClient).isConfigured();
+        verifyNoMoreInteractions(ragClient);
 
         verify(objectService, never()).download(
                 any(UUID.class),
@@ -429,7 +439,11 @@ class RagDocumentIndexingWorkerTest {
         );
 
         // Oversized documents must never reach Python or publication.
-        verifyNoInteractions(ragClient, publicationService);
+        verifyNoInteractions(
+            publicationService
+        );
+        verify(ragClient).isConfigured();
+        verifyNoMoreInteractions(ragClient);
 
         assertEquals(
                 QdrantCleanupStatus.NOT_REQUIRED,
@@ -639,6 +653,35 @@ class RagDocumentIndexingWorkerTest {
         assertEquals(
                 QdrantCleanupStatus.NOT_REQUIRED,
                 manifest.getQdrantCleanupStatus()
+        );
+    }
+
+    @Test
+    void shouldNotClaimDocumentJobWhenRagIsNotConfigured() throws IOException {
+
+        when(ragClient.isConfigured()).thenReturn(false);
+
+        worker.processNextJob();
+
+        verify(aiJobService, never()).claimNextQueuedJob(
+                AiJobType.DOCUMENT_INDEXING
+        );
+
+        verify(objectService, never()).download(
+                any(UUID.class),
+                any(UUID.class)
+        );
+
+        verify(ragClient, never()).indexDocument(
+                any(),
+                anyString(),
+                any(UUID.class),
+                any(UUID.class),
+                any(UUID.class),
+                any(UUID.class),
+                anyInt(),
+                anyString(),
+                anyLong()
         );
     }
 }

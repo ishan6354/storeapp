@@ -95,6 +95,9 @@ class ImageIndexingWorkerTest {
                 aiJobService
         );
 
+        // Existing indexing tests run with RAG configured.
+        lenient().when(ragClient.isConfigured()).thenReturn(true);
+
         worker = new ImageIndexingWorker(
                 aiJobService,
                 ragClient,
@@ -249,10 +252,11 @@ class ImageIndexingWorkerTest {
         );
 
         verifyNoInteractions(
-                ragClient,
-                indexVersionRepository,
-                publicationService
+            indexVersionRepository,
+            publicationService
         );
+        verify(ragClient).isConfigured();
+        verifyNoMoreInteractions(ragClient);
     }
 
 
@@ -377,10 +381,11 @@ class ImageIndexingWorkerTest {
         );
 
         verifyNoInteractions(
-                ragClient,
-                indexVersionRepository,
-                publicationService
+            indexVersionRepository,
+            publicationService
         );
+        verify(ragClient).isConfigured();
+        verifyNoMoreInteractions(ragClient);
 
         verify(aiJobService, never())
                 .getImageDescriptionForIndexing(
@@ -419,9 +424,10 @@ class ImageIndexingWorkerTest {
         );
 
         verifyNoInteractions(
-                ragClient,
-                publicationService
+            publicationService
         );
+        verify(ragClient).isConfigured();
+        verifyNoMoreInteractions(ragClient);
 
         verify(aiJobService, never())
                 .getActiveImageForIndexing(
@@ -462,9 +468,10 @@ class ImageIndexingWorkerTest {
         );
 
         verifyNoInteractions(
-                ragClient,
-                publicationService
+            publicationService
         );
+        verify(ragClient).isConfigured();
+        verifyNoMoreInteractions(ragClient);
 
         verify(aiJobService, never())
                 .getImageDescriptionForIndexing(
@@ -526,6 +533,28 @@ class ImageIndexingWorkerTest {
                 eq("The image description could not be indexed."),
                 any(Instant.class)
         );
+
+        verify(publicationService, never()).publish(
+                any(UUID.class),
+                any(UUID.class),
+                anyInt(),
+                anyInt()
+        );
+    }
+
+    @Test
+    void shouldNotClaimImageJobWhenRagIsNotConfigured() {
+
+        when(ragClient.isConfigured()).thenReturn(false);
+
+        worker.processNextJob();
+
+        verify(aiJobService, never()).claimNextQueuedJob(
+                AiJobType.IMAGE_INDEXING
+        );
+
+        verify(indexVersionRepository, never())
+                .findByAiJobId(any(UUID.class));
 
         verify(publicationService, never()).publish(
                 any(UUID.class),

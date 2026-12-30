@@ -91,6 +91,9 @@ public class RagDocumentIndexingWorker {
     private long maximumDocumentSizeBytes =
             DEFAULT_MAX_DOCUMENT_SIZE_BYTES;
 
+    @Value("${storeapp.rag.cleanup.enabled:true}")
+    private boolean ragCleanupEnabled = true;
+
 
     public RagDocumentIndexingWorker(
             AiJobService aiJobService,
@@ -126,6 +129,10 @@ public class RagDocumentIndexingWorker {
             scheduler = "taskScheduler"
     )
     public void processNextJob() {
+
+        if (!ragCleanupEnabled || !ragClient.isConfigured()) {
+            return;
+        }
 
         try {
 

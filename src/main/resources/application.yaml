@@ -65,8 +65,8 @@ storeapp:
       renewal-interval: 20s
 
     cleanup:
-      # Enable when the Python RAG API and shared token are configured.
-      enabled: ${STOREAPP_RAG_CLEANUP_ENABLED:false}
+      # Enabled by default; the worker remains idle until RAG is configured.
+      enabled: ${STOREAPP_RAG_CLEANUP_ENABLED:true}
 
       interval-ms: 10000
       batch-size: 20
@@ -107,6 +107,21 @@ storeapp:
         enabled: true
         poll-delay-ms: 2000
 
+    stable-diffusion:
+      # Stable Diffusion FastAPI service.
+      base-url: ${STOREAPP_STABLE_DIFFUSION_BASE_URL:http://localhost:8002}
+
+      connect-timeout: 5s
+
+      # Image generation can take several minutes.
+      read-timeout: 300s
+
+      # Temporary previews remain available for 24 hours.
+      preview-ttl: 24h
+
+      worker:
+        enabled: true
+        poll-delay-ms: 2000
   tinylink:
     short-code-length: 10
 
@@ -139,6 +154,11 @@ storeapp:
     # Shared filesystem directory for resumable upload parts.
     # Every coordinator must use the same shared directory.
     upload-root: ${STOREAPP_SHARED_UPLOADS_PATH:./data/uploads}
+
+    # Shared filesystem directory for temporary generated image previews.
+    # Every coordinator must use the same directory.
+    preview-root: ${STOREAPP_SHARED_PREVIEWS_PATH:./data/previews}
+
 
   node-monitor:
     interval-ms: 10000

@@ -24,6 +24,7 @@ import com.stranger.application.domain.StoredObject;
 
 import lombok.extern.slf4j.Slf4j;
 
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
@@ -89,6 +90,9 @@ public class ImageIndexingWorker {
 
     private final ObjectMapper objectMapper;
 
+    @Value("${storeapp.rag.cleanup.enabled:true}")
+    private boolean ragCleanupEnabled = true;
+
 
     public ImageIndexingWorker(
             AiJobService aiJobService,
@@ -124,6 +128,10 @@ public class ImageIndexingWorker {
             scheduler = "taskScheduler"
     )
     public void processNextJob() {
+
+        if (!ragCleanupEnabled || !ragClient.isConfigured()) {
+            return;
+        }
 
         try {
 

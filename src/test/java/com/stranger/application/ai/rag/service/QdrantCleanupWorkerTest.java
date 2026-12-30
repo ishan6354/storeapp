@@ -207,25 +207,35 @@ class QdrantCleanupWorkerTest {
                 any()
         );
     }
-
     @Test
-    void shouldRejectMissingSharedToken() {
+    void shouldRemainIdleWhenSharedTokenIsMissing() {
 
         when(ragClient.isConfigured()).thenReturn(false);
 
-        assertThrows(
-                IllegalStateException.class,
-                () -> new QdrantCleanupWorker(
-                        stateService,
-                        ragClient,
-                        5,
-                        120,
-                        10,
-                        3600
-                )
+        // Construction must succeed even without the shared token.
+        worker = new QdrantCleanupWorker(
+                stateService,
+                ragClient,
+                5,
+                120,
+                10,
+                3600
+        );
+
+        worker.processAvailableTasks();
+
+        // No database claims should happen.
+        verify(stateService, never())
+                .claimAvailable(1, LEASE_DURATION);
+
+        // No Python API calls should happen.
+        verify(ragClient, never()).deleteIndexVersion(
+                any(),
+                any(),
+                any(),
+                any()
         );
     }
-
     @Test
     void shouldRejectInvalidWorkerConfiguration() {
 
