@@ -8,3 +8,5 @@ ReadMe*
 .vscode/
 test_image/
 test_image*
+
+!/tests/test_image_preprocessing.py

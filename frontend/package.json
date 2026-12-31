@@ -12,6 +12,7 @@
   "dependencies": {
     "@stomp/stompjs": "^7.5.0",
     "@tanstack/react-query": "^5.109.0",
+    "lucide-react": "^1.97.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "react-router": "^8.5.5"
@@ -22,9 +23,6 @@
     "@types/node": "^26.6.12",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
-    "@vitejs/devtools": "^0.9.2",
-    "@vitejs/devtools-rolldown": "^0.9.2",
-    "@vitejs/devtools-vite": "^0.9.2",
     "@vitejs/plugin-react": "^6.3.1",
     "eslint": "^10.17.0",
     "eslint-plugin-react-hooks": "^7.1.1",

@@ -3,7 +3,6 @@ import os
 import threading
 
 from contextlib import asynccontextmanager
-from io import BytesIO
 from pathlib import Path
 
 from fastapi import (
@@ -15,6 +14,7 @@ from fastapi import (
 )
 
 from PIL import Image, UnidentifiedImageError
+from image_preprocessing import prepare_image
 
 from inference import PaliGemmaInference
 
@@ -332,11 +332,7 @@ def analyze_image(
     # --------------------------------------------------------
 
     try:
-        with Image.open(BytesIO(image_bytes)) as uploaded_image:
-
-            uploaded_image.load()
-
-            prepared_image = uploaded_image.convert("RGB")
+        prepared_image = prepare_image(image_bytes)
 
     except (
         UnidentifiedImageError,
