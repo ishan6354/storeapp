@@ -39,15 +39,13 @@ export default function LoginPage() {
 
   return (
     <AuthLayout
-      eyebrow="WELCOME BACK"
       title="Sign in to StoreApp"
-      description="Enter your account details to continue."
       footer={
         <>
           Don't have an account?{' '}
           <Link
             to="/register"
-            className="font-medium text-indigo-400 transition hover:text-indigo-300"
+            className="font-medium text-indigo-300 underline-offset-4 transition-colors hover:text-indigo-200 hover:underline"
           >
             Create account
           </Link>
@@ -61,7 +59,7 @@ export default function LoginPage() {
         </div>
       )}
 
-      <form onSubmit={handleSubmit} className="space-y-5">
+      <form onSubmit={handleSubmit} className="space-y-6">
 
         <AuthField
           id="email"
@@ -97,7 +95,7 @@ export default function LoginPage() {
         <button
           type="submit"
           disabled={loginMutation.isPending}
-          className="h-11 w-full rounded-lg bg-gradient-to-r from-indigo-600 to-violet-600 text-sm font-semibold text-white shadow-lg shadow-indigo-950/30 transition duration-200 hover:from-indigo-500 hover:to-violet-500 disabled:cursor-not-allowed disabled:opacity-50"
+          className="h-12 w-full rounded-xl bg-gradient-to-r from-indigo-500 to-violet-600 text-sm font-semibold text-white shadow-[0_10px_30px_rgba(79,70,229,0.22)] transition-all duration-200 hover:-translate-y-0.5 hover:from-indigo-400 hover:to-violet-500 hover:shadow-[0_12px_34px_rgba(79,70,229,0.30)] active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50"
         >
           {loginMutation.isPending ? 'Signing in...' : 'Sign in'}
         </button>

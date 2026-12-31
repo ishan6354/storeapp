@@ -1,6 +1,5 @@
 import Snowfall from '../../components/Snowfall'
-import { Route, Routes } from 'react-router'
-
+import { Route, Routes, useLocation } from 'react-router'
 import ProtectedRoute from '../../features/auth/components/ProtectedRoute'
 
 import LoginPage from '../../features/auth/pages/LoginPage'
@@ -16,11 +15,13 @@ import AiToolsPage from '../../features/ai/pages/AiToolsPage'
 import NotFoundPage from '../../features/not-found/NotFoundPage'
 
 export function AppRouter() {
+  const location = useLocation()
   return (
     <div className="relative min-h-screen">
       <Snowfall />
 
-      <Routes>
+      <div key={location.pathname} className="storeapp-page-transition">
+<Routes>
       <Route path="/login" element={<LoginPage />} />
 
       <Route path="/register" element={<RegisterPage />} />
@@ -72,6 +73,7 @@ export function AppRouter() {
       />
       <Route path="*" element={<NotFoundPage />} />
     </Routes>
+      </div>
     </div>
   )
 }

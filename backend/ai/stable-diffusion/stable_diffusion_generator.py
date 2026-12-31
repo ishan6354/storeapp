@@ -9,6 +9,9 @@ import model_loader
 import pipeline
 
 
+class GenerationBusyError(RuntimeError):
+    """Raised when another inference currently owns the generator."""
+
 class StableDiffusionGenerator:
     """
     Persistent Stable Diffusion 1.5 text-to-image generator.
@@ -143,8 +146,13 @@ class StableDiffusionGenerator:
                 "A non-empty text prompt is required."
             )
 
-        with self._lock:
+        # Never queue another request behind an active GPU inference.
+        if not self._lock.acquire(blocking=False):
+            raise GenerationBusyError(
+                "Stable Diffusion is already processing another generation."
+            )
 
+        try:
             self._ensure_open()
 
             result = pipeline.generate(
@@ -163,6 +171,10 @@ class StableDiffusionGenerator:
             )
 
             return result
+
+        finally:
+            # Release the lock even when inference raises an exception.
+            self._lock.release()
 
     def close(self):
         """

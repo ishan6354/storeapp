@@ -269,6 +269,7 @@ public class AiJob {
      * Background workers should use the overload that assigns
      * a lease token and expiration timestamp.
      */
+
     public void markRunning() {
 
         markRunning(null, null);
@@ -286,6 +287,7 @@ public class AiJob {
      * @param leaseToken unique worker ownership token
      * @param leaseExpiresAt lease expiration timestamp
      */
+
     public void markRunning(
             UUID leaseToken,
             Instant leaseExpiresAt
@@ -732,4 +734,49 @@ public class AiJob {
 
         this.updatedAt = Instant.now();
     }
+    /**
+     * Returns a claimed job to the queue when inference has not started
+     * because the generator is temporarily occupied.
+     *
+     * Restore the consumed attempt because no inference took place.
+     */
+    public void deferBeforeInference(
+            Instant availableAt,
+            String statusMessage
+    ) {
+
+        requireStatus(AiJobStatus.RUNNING);
+
+        if (availableAt == null || !availableAt.isAfter(Instant.now())) {
+            throw new IllegalArgumentException(
+                    "availableAt must be a future timestamp."
+            );
+        }
+
+        if (statusMessage == null || statusMessage.isBlank()) {
+            throw new IllegalArgumentException(
+                    "statusMessage must not be blank."
+            );
+        }
+
+        if (attemptCount <= 0) {
+            throw new IllegalStateException(
+                    "Cannot defer a job without a claimed attempt."
+            );
+        }
+
+        // Restore the attempt because inference never began.
+        attemptCount--;
+
+        status = AiJobStatus.QUEUED;
+        this.availableAt = availableAt;
+
+        clearLease();
+
+        progressPercent = 0;
+        errorCode = null;
+        errorMessage = null;
+        this.statusMessage = statusMessage;
+    }
+
 }

@@ -13,8 +13,16 @@ import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
 import org.springframework.web.client.RestClientResponseException;
 
+import java.io.InterruptedIOException;
+
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+
+import java.net.ConnectException;
+import java.net.NoRouteToHostException;
+import java.net.UnknownHostException;
+import java.net.http.HttpConnectTimeoutException;
+import java.net.http.HttpTimeoutException;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -214,8 +222,22 @@ public class StableDiffusionClient {
 
             int statusCode = exception.getStatusCode().value();
 
-            boolean retryable =
-                    exception.getStatusCode().is5xxServerError();
+            String errorCode = exception.getResponseHeaders()
+                    .getFirst("X-StoreApp-Error-Code");
+
+            if ("GENERATOR_BUSY".equals(errorCode)) {
+
+                log.info(
+                        "Stable Diffusion is busy. The generation job will be deferred."
+                );
+
+                throw new StableDiffusionGeneratorBusyException(
+                        "Stable Diffusion generator is busy.",
+                        exception
+                );
+            }
+
+            boolean retryable = exception.getStatusCode().value() == 503;
 
             log.error(
                     "Stable Diffusion returned HTTP {}. Response: {}",
@@ -231,19 +253,64 @@ public class StableDiffusionClient {
 
         } catch (RestClientException exception) {
 
+            boolean retryable =
+                    isRetryableTransportFailure(exception);
+
             log.error(
-                    "Could not communicate with Stable Diffusion.",
+                    "Could not communicate with Stable Diffusion. Retryable: {}.",
+                    retryable,
                     exception
             );
 
             throw new StableDiffusionClientException(
                     "Stable Diffusion service is temporarily unavailable.",
                     exception,
-                    true
+                    retryable
             );
         }
     }
 
+
+    /**
+     * Determines whether a transport failure occurred while establishing
+     * a connection, before generation could be accepted by the service.
+     *
+     * Read timeouts are deliberately non-retryable because the remote
+     * generation may still be running after the caller stops waiting.
+     */
+    private boolean isRetryableTransportFailure(Throwable exception) {
+
+        // Check connection-specific failures first.
+        // HttpConnectTimeoutException extends HttpTimeoutException.
+        for (Throwable cause = exception;
+             cause != null;
+             cause = cause.getCause()) {
+
+            if (cause instanceof HttpConnectTimeoutException
+                    || cause instanceof ConnectException
+                    || cause instanceof NoRouteToHostException
+                    || cause instanceof UnknownHostException) {
+
+                return true;
+            }
+        }
+
+        // A response/read timeout does not establish whether the
+        // remote generation completed or is still executing.
+        for (Throwable cause = exception;
+             cause != null;
+             cause = cause.getCause()) {
+
+            if (cause instanceof HttpTimeoutException
+                    || cause instanceof InterruptedIOException) {
+
+                return false;
+            }
+        }
+
+        // Unknown transport failures are not automatically retried.
+        return false;
+    }
 
     /**
      * Validates request parameters against the Python API contract.

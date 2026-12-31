@@ -1993,6 +1993,81 @@ class AiJobServiceTest {
     }
 
     @Test
+    void shouldDeferImageGenerationWhenGeneratorIsBusy() {
+
+        UUID token = UUID.randomUUID();
+
+        AiJob job = createRunningJobWithLease(
+                AiJobType.IMAGE_GENERATION,
+                token
+        );
+
+        job.updateProgress(35, "Generating image");
+
+        when(aiJobRepository.findByIdForUpdate(job.getId()))
+                .thenReturn(Optional.of(job));
+
+        when(aiJobRepository.save(job))
+                .thenReturn(job);
+
+        Instant availableAt = Instant.now().plusSeconds(10);
+
+        AiJob result =
+                aiJobService.deferImageGenerationForGeneratorBusy(
+                        job.getId(),
+                        token,
+                        availableAt
+                );
+
+        assertEquals(AiJobStatus.QUEUED, result.getStatus());
+        assertEquals(0, result.getAttemptCount());
+
+        assertNull(result.getLeaseToken());
+        assertNull(result.getLeaseExpiresAt());
+
+        assertEquals(availableAt, result.getAvailableAt());
+        assertEquals(0, result.getProgressPercent());
+
+        assertEquals(
+                "Waiting for Stable Diffusion capacity.",
+                result.getStatusMessage()
+        );
+
+        verify(aiJobRepository).findByIdForUpdate(job.getId());
+        verify(aiJobRepository).save(job);
+    }
+
+
+    @Test
+    void shouldRejectGeneratorBusyDeferralForNonImageGenerationJob() {
+
+        UUID token = UUID.randomUUID();
+
+        AiJob job = createRunningJobWithLease(
+                AiJobType.DOCUMENT_INDEXING,
+                token
+        );
+
+        when(aiJobRepository.findByIdForUpdate(job.getId()))
+                .thenReturn(Optional.of(job));
+
+        assertThrows(
+                ObjectStateConflictException.class,
+                () -> aiJobService.deferImageGenerationForGeneratorBusy(
+                        job.getId(),
+                        token,
+                        Instant.now().plusSeconds(10)
+                )
+        );
+
+        assertEquals(AiJobStatus.RUNNING, job.getStatus());
+        assertEquals(1, job.getAttemptCount());
+        assertEquals(token, job.getLeaseToken());
+
+        verify(aiJobRepository, never()).save(any(AiJob.class));
+    }
+
+    @Test
     void shouldCreateIndexingManifestAlongsideDocumentIndexingJob() {
 
         String checksum = "a".repeat(64);

@@ -14,7 +14,7 @@ from fastapi.responses import Response
 
 from PIL import Image
 
-from stable_diffusion_generator import StableDiffusionGenerator
+from stable_diffusion_generator import GenerationBusyError, StableDiffusionGenerator
 
 from schemas import (
     HealthResponse,
@@ -342,6 +342,20 @@ def generate_image(request: ImageGenerationRequest):
                 "X-Generation-Seed": str(seed),
                 "X-Image-Width": "512",
                 "X-Image-Height": "512",
+            },
+        )
+
+    except GenerationBusyError as exception:
+
+        logger.info(
+            "Rejecting generation request because the generator is busy."
+        )
+
+        raise HTTPException(
+            status_code=503,
+            detail=str(exception),
+            headers={
+                "X-StoreApp-Error-Code": "GENERATOR_BUSY",
             },
         )
 

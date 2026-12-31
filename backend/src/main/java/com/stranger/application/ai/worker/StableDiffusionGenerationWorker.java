@@ -2,6 +2,7 @@ package com.stranger.application.ai.worker;
 
 import com.stranger.application.ai.client.StableDiffusionClient;
 import com.stranger.application.ai.client.StableDiffusionClientException;
+import com.stranger.application.ai.client.StableDiffusionGeneratorBusyException;
 import com.stranger.application.ai.domain.AiJob;
 import com.stranger.application.ai.domain.AiJobStatus;
 import com.stranger.application.ai.domain.AiJobType;
@@ -70,6 +71,8 @@ public class StableDiffusionGenerationWorker {
     private static final int MAX_PROMPT_LENGTH = 2000;
 
     private static final int MAX_RETRY_DELAY_SECONDS = 60;
+
+    private static final int GENERATOR_BUSY_DEFERRAL_SECONDS = 5;
 
     @Value("${storeapp.ai.stable-diffusion.preview-ttl:24h}")
     private Duration previewTtl = Duration.ofHours(24);
@@ -334,6 +337,42 @@ public class StableDiffusionGenerationWorker {
                     exception
             );
 
+        } catch (StableDiffusionGeneratorBusyException exception) {
+
+            if (stopIfNotRunning(job)) {
+                return;
+            }
+
+            try {
+
+                // Confirm ownership before changing the job's lifecycle.
+                lease.assertOwned();
+
+                Instant availableAt = Instant.now().plusSeconds(
+                        GENERATOR_BUSY_DEFERRAL_SECONDS
+                );
+
+                aiJobService.deferImageGenerationForGeneratorBusy(
+                        jobId,
+                        leaseToken,
+                        availableAt
+                );
+
+                log.info(
+                        "Deferred Stable Diffusion job {} until {} because the generator is busy.",
+                        jobId,
+                        availableAt
+                );
+
+            } catch (AiJobLeaseLostException leaseException) {
+
+                // A worker that lost ownership must never defer the job.
+                log.warn(
+                        "Skipping generator-busy deferral for job {} because its lease was lost.",
+                        jobId,
+                        leaseException
+                );
+            }
         } catch (StableDiffusionClientException exception) {
 
             if (stopIfNotRunning(job)) {

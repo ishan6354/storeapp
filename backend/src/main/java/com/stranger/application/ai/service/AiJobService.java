@@ -1595,6 +1595,61 @@ public class AiJobService {
      * @param leaseToken worker ownership token
      * @return locked job belonging to the current lease owner
      */
+    /**
+     * Defers image generation when the Stable Diffusion generator
+     * is temporarily occupied.
+     *
+     * This is not a failed inference attempt. The consumed attempt
+     * is restored by the domain operation.
+     *
+     * The active lease is validated under a database row lock.
+     */
+    @Transactional
+    public AiJob deferImageGenerationForGeneratorBusy(
+            UUID jobId,
+            UUID leaseToken,
+            Instant availableAt
+    ) {
+
+        AiJob job = getJobWithActiveLease(jobId, leaseToken);
+
+        if (job.getJobType() != AiJobType.IMAGE_GENERATION) {
+            throw new ObjectStateConflictException(
+                    "Only image generation jobs can be deferred for generator capacity."
+            );
+        }
+
+        try {
+
+            job.deferBeforeInference(
+                    availableAt,
+                    "Waiting for Stable Diffusion capacity."
+            );
+
+        } catch (IllegalStateException exception) {
+
+            throw new ObjectStateConflictException(
+                    "AI job cannot be deferred in its current state."
+            );
+
+        } catch (IllegalArgumentException exception) {
+
+            throw new InvalidRequestException(
+                    exception.getMessage()
+            );
+        }
+
+        AiJob updatedJob = aiJobRepository.save(job);
+
+        // Reuse the existing queue notification contract.
+        publishProgressEvent(
+                updatedJob,
+                AiJobProgressEventType.RETRY_SCHEDULED
+        );
+
+        return updatedJob;
+    }
+
     private AiJob getJobWithActiveLease(
             UUID jobId,
             UUID leaseToken
