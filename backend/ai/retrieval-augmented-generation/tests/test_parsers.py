@@ -288,6 +288,25 @@ class DocumentParserTests(unittest.TestCase):
             sections[1].text,
         )
 
+
+    def test_invalid_pdf_releases_file_handle_for_immediate_cleanup(self):
+
+        path = self.test_directory / "invalid-cleanup.pdf"
+
+        path.write_bytes(
+            b"This is not a valid PDF document."
+        )
+
+        parser = PdfDocumentParser()
+
+        with self.assertRaises(DocumentParseError):
+            list(parser.parse(path))
+
+        # No garbage collection or delay should be necessary.
+        path.unlink()
+
+        self.assertFalse(path.exists())
+
     def test_pdf_parser_rejects_invalid_pdf(self):
 
         path = self.test_directory / "invalid.pdf"

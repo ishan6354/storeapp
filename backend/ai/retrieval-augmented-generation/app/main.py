@@ -472,7 +472,7 @@ def index_document(
 
         with tempfile.NamedTemporaryFile(
                 prefix="storeapp-rag-",
-                suffix=".upload",
+                suffix=extension,
                 delete=False,
         ) as temporary_file:
 

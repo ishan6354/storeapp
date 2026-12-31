@@ -88,6 +88,43 @@ class PdfDocumentParser:
             ValueError,
         ) as exception:
 
+            # PyMuPDF can retain references to a partially opened
+            # document through nested exception tracebacks.
+            #
+            # On Windows, these references can keep the uploaded
+            # temporary PDF locked while the API attempts cleanup.
+            #
+            # Clear traceback references throughout the exception
+            # chain before propagating DocumentParseError.
+            pending_exceptions = [exception]
+            visited_exceptions = set()
+
+            while pending_exceptions:
+
+                current_exception = pending_exceptions.pop()
+
+                if current_exception is None:
+                    continue
+
+                exception_id = id(current_exception)
+
+                if exception_id in visited_exceptions:
+                    continue
+
+                visited_exceptions.add(exception_id)
+
+                current_exception.__traceback__ = None
+
+                if current_exception.__cause__ is not None:
+                    pending_exceptions.append(
+                        current_exception.__cause__
+                    )
+
+                if current_exception.__context__ is not None:
+                    pending_exceptions.append(
+                        current_exception.__context__
+                    )
+
             raise DocumentParseError(
                 "Unable to extract text from the PDF document."
             ) from exception

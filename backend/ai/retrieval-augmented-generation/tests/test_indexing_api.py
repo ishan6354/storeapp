@@ -1,5 +1,8 @@
 import tempfile
 import unittest
+import hashlib
+
+import pymupdf
 
 from contextlib import contextmanager, nullcontext
 
@@ -9,15 +12,18 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
+from qdrant_client import QdrantClient
 
 from app.auth import require_internal_service
 from app.main import MAX_INDEXING_UPLOAD_BYTES, app
 from config.config import get_settings
 
 from parsers.base import DocumentParseError
+from parsers.registry import DocumentParserRegistry
 
 from services.ingestion_service import (
     DocumentChecksumMismatchError,
+    IngestionService,
     IngestionServiceError,
 )
 
@@ -26,7 +32,8 @@ from services.indexing_lifecycle import (
     IndexingLifecycleUnavailable,
     IndexingVersionTerminal,
 )
-from services.vector_store import VectorStoreError
+from services.vector_store import VectorStore, VectorStoreError
+from utils.chunking import DocumentChunker
 
 
 class IndexingApiTests(unittest.TestCase):
@@ -174,6 +181,198 @@ class IndexingApiTests(unittest.TestCase):
             bytes_indexed=len(self.document_bytes),
             source_type=kwargs["source_type"],
         )
+
+
+
+    def create_real_pdf_ingestion_pipeline(self):
+        """
+        Construct the actual PDF ingestion pipeline.
+
+        Only the embedding provider is replaced with deterministic
+        vectors. PDF parsing, chunking, ingestion and Qdrant are real.
+        """
+
+        qdrant_client = QdrantClient(":memory:")
+
+        vector_store = VectorStore(
+            collection_name=f"test_pdf_indexing_{uuid4().hex}",
+            vector_size=3,
+            upsert_batch_size=2,
+            client=qdrant_client,
+        )
+
+        class DeterministicEmbeddingService:
+
+            batch_size = 2
+
+            def iter_embeddings(self, texts):
+
+                for index, _text in enumerate(texts):
+                    yield index, [0.1, 0.2, 0.3]
+
+        ingestion_service = IngestionService(
+            parser_registry=DocumentParserRegistry(),
+            chunker=DocumentChunker(
+                chunk_size_tokens=128,
+                overlap_tokens=16,
+            ),
+            embedding_service=DeterministicEmbeddingService(),
+            vector_store=vector_store,
+        )
+
+        app.state.ingestion_service = ingestion_service
+        app.state.vector_store = vector_store
+
+        self.ingestion_service = ingestion_service
+
+        return qdrant_client, vector_store
+
+    def test_successfully_indexes_real_pdf_through_complete_pipeline(self):
+
+        qdrant_client, vector_store = (
+            self.create_real_pdf_ingestion_pipeline()
+        )
+
+        pdf_document = pymupdf.open()
+
+        try:
+            page = pdf_document.new_page()
+
+            page.insert_text(
+                (72, 72),
+                "StoreApp PDF indexing integration regression content.",
+            )
+
+            pdf_bytes = pdf_document.tobytes()
+
+        finally:
+            pdf_document.close()
+
+        checksum = hashlib.sha256(pdf_bytes).hexdigest()
+
+        original_ingest = self.ingestion_service.ingest_document
+
+        def capture_temporary_path(**kwargs):
+            self.temporary_path = Path(kwargs["file_path"])
+            return original_ingest(**kwargs)
+
+        self.ingestion_service.ingest_document = capture_temporary_path
+
+        data = self.request_data()
+        data["document_checksum"] = checksum
+
+        try:
+            response = self.client.post(
+                "/api/v1/rag/documents/index",
+                data=data,
+                files=self.upload(content=pdf_bytes),
+                headers=self.request_headers(),
+            )
+
+            self.assertEqual(response.status_code, 200, response.text)
+
+            body = response.json()
+
+            self.assertEqual(body["status"], "COMPLETED")
+            self.assertEqual(body["filename"], "report.pdf")
+            self.assertGreater(body["chunks_indexed"], 0)
+            self.assertEqual(body["document_checksum"], checksum)
+
+            # Verify the actual temporary file extension.
+            self.assertIsNotNone(self.temporary_path)
+            self.assertEqual(self.temporary_path.suffix, ".pdf")
+
+            # Verify actual Qdrant points were written.
+            stored_count = qdrant_client.count(
+                collection_name=vector_store.collection_name,
+                exact=True,
+            ).count
+
+            self.assertEqual(
+                stored_count,
+                body["chunks_indexed"],
+            )
+
+            points, _ = qdrant_client.scroll(
+                collection_name=vector_store.collection_name,
+                limit=10,
+                with_payload=True,
+                with_vectors=False,
+            )
+
+            self.assertTrue(points)
+
+            indexed_text = "\n".join(
+                point.payload["text"] for point in points
+            )
+
+            self.assertIn(
+                "StoreApp PDF indexing integration regression content.",
+                indexed_text,
+            )
+
+            source_locations = [
+                location
+                for point in points
+                for location in point.payload["source_locations"]
+            ]
+
+            self.assertTrue(
+                any(
+                    location.get("page_number") == 1
+                    for location in source_locations
+                )
+            )
+
+            self.assertFalse(self.temporary_path.exists())
+
+        finally:
+            qdrant_client.close()
+
+    def test_corrupt_pdf_returns_unprocessable_entity_not_service_unavailable(self):
+
+        qdrant_client, vector_store = (
+            self.create_real_pdf_ingestion_pipeline()
+        )
+
+        corrupt_pdf = b"This is not a valid PDF document."
+
+        checksum = hashlib.sha256(corrupt_pdf).hexdigest()
+
+        original_ingest = self.ingestion_service.ingest_document
+
+        def capture_temporary_path(**kwargs):
+            self.temporary_path = Path(kwargs["file_path"])
+            return original_ingest(**kwargs)
+
+        self.ingestion_service.ingest_document = capture_temporary_path
+
+        data = self.request_data()
+        data["document_checksum"] = checksum
+
+        try:
+            response = self.client.post(
+                "/api/v1/rag/documents/index",
+                data=data,
+                files=self.upload(content=corrupt_pdf),
+                headers=self.request_headers(),
+            )
+
+            self.assertEqual(response.status_code, 422, response.text)
+
+            self.assertIsNotNone(self.temporary_path)
+            self.assertEqual(self.temporary_path.suffix, ".pdf")
+            self.assertFalse(self.temporary_path.exists())
+
+            stored_count = qdrant_client.count(
+                collection_name=vector_store.collection_name,
+                exact=True,
+            ).count
+
+            self.assertEqual(stored_count, 0)
+
+        finally:
+            qdrant_client.close()
 
     def test_successfully_indexes_document(self):
 

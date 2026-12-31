@@ -7,6 +7,8 @@ from uuid import UUID
 
 from qdrant_client import QdrantClient, models
 
+from parsers.base import DocumentParseError
+
 from config.config import get_settings
 from utils.chunking import DocumentChunk
 
@@ -358,6 +360,8 @@ class VectorStore:
         except ValueError:
             raise
 
+        except DocumentParseError:
+            raise
         except Exception as exception:
 
             raise VectorStoreError(

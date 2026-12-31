@@ -6,6 +6,8 @@ from uuid import uuid4
 
 from qdrant_client import QdrantClient, models
 
+from parsers.base import DocumentParseError
+
 from services.vector_store import VectorStore, VectorStoreError
 
 from utils.chunking import DocumentChunk
@@ -106,6 +108,26 @@ class VectorStoreTests(unittest.TestCase):
     # ============================================================
     # COLLECTION INITIALIZATION
     # ============================================================
+
+
+    def test_upsert_propagates_document_parse_error(self):
+
+        def failing_chunks():
+            raise DocumentParseError("PDF parsing failed.")
+            yield
+
+        with self.assertRaisesRegex(
+            DocumentParseError,
+            "PDF parsing failed",
+        ):
+            self.store.upsert_chunks(
+                owner_id=self.owner_id,
+                object_id=self.object_id,
+                index_version_id=self.index_version_id,
+                document_checksum="a" * 64,
+                filename="report.pdf",
+                chunks_with_embeddings=failing_chunks(),
+            )
 
     def test_creates_qdrant_collection(self):
 
