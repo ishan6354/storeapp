@@ -244,6 +244,7 @@ local function append_reservation_event(
         'actual_total_tokens', values[16] or '',
         'provider_request_id', values[17] or '',
         'expires_at_ms', values[18],
+        'created_at_ms', redis.call('HGET', reservation_key, 'created_at_ms') or '',
         'occurred_at_ms', tostring(now_ms)
     )
 end

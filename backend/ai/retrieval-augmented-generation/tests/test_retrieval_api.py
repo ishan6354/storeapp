@@ -9,6 +9,10 @@ from fastapi.testclient import TestClient
 from app.auth import require_internal_service
 from app.main import app
 from config.config import get_settings
+from services.ai_usage_models import (
+    UsageCallSequence,
+    UsageOperationContext,
+)
 from services.vector_store import VectorStoreError
 
 
@@ -128,18 +132,61 @@ class RetrievalApiTests(unittest.TestCase):
             1,
         )
 
-        self.retrieval_service.retrieve.assert_called_once_with(
-            query="What is in the report?",
-            owner_id=str(self.owner_id),
-            published_versions=[
+        self.retrieval_service.retrieve.assert_called_once()
+
+        retrieval_call = (
+            self.retrieval_service.retrieve.call_args.kwargs
+        )
+
+        self.assertEqual(
+            retrieval_call["query"],
+            "What is in the report?",
+        )
+
+        self.assertEqual(
+            retrieval_call["owner_id"],
+            str(self.owner_id),
+        )
+
+        self.assertEqual(
+            retrieval_call["published_versions"],
+            [
                 {
                     "index_version_id": str(self.version_id),
                     "attempt_number": 1,
                 }
             ],
-            object_ids=[str(self.object_id)],
-            top_k=5,
-            source_type="document",
+        )
+
+        self.assertEqual(
+            retrieval_call["object_ids"],
+            [str(self.object_id)],
+        )
+
+        self.assertEqual(retrieval_call["top_k"], 5)
+        self.assertEqual(retrieval_call["source_type"], "document")
+
+        usage_context = retrieval_call["usage_context"]
+        usage_sequence = retrieval_call["usage_sequence"]
+
+        self.assertIsInstance(
+            usage_context,
+            UsageOperationContext,
+        )
+
+        self.assertIsInstance(
+            usage_sequence,
+            UsageCallSequence,
+        )
+
+        self.assertEqual(
+            usage_context.owner_id,
+            str(self.owner_id),
+        )
+
+        self.assertEqual(
+            usage_context.operation_type,
+            "DOCUMENT_RETRIEVAL",
         )
 
     def test_retrieval_endpoint_accepts_more_than_500_published_versions(self):

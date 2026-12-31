@@ -11,6 +11,10 @@ from app.main import app
 from config.config import get_settings
 
 from services.answer_generation_service import AnswerGenerationError
+from services.ai_usage_models import (
+    UsageCallSequence,
+    UsageOperationContext,
+)
 from services.vector_store import VectorStoreError
 
 
@@ -131,6 +135,62 @@ class AnswerApiTests(unittest.TestCase):
             "source_type": "document",
         }
 
+    def assert_answer_generation_called(self, expected_chunks):
+
+        self.answer_service.generate.assert_called_once()
+
+        answer_kwargs = (
+            self.answer_service.generate.call_args.kwargs
+        )
+
+        self.assertEqual(
+            answer_kwargs["query"],
+            "When did the project start?",
+        )
+
+        self.assertEqual(
+            answer_kwargs["retrieved_chunks"],
+            expected_chunks,
+        )
+
+        usage_context = answer_kwargs["usage_context"]
+        usage_sequence = answer_kwargs["usage_sequence"]
+
+        self.assertIsInstance(
+            usage_context,
+            UsageOperationContext,
+        )
+
+        self.assertIsInstance(
+            usage_sequence,
+            UsageCallSequence,
+        )
+
+        self.assertEqual(
+            usage_context.owner_id,
+            str(self.owner_id),
+        )
+
+        self.assertEqual(
+            usage_context.operation_type,
+            "RAG_ANSWER",
+        )
+
+        retrieval_kwargs = (
+            self.retrieval_service.retrieve.call_args.kwargs
+        )
+
+        # Retrieval and answer generation use the same logical
+        # operation context and physical-call sequence.
+        self.assertIs(
+            retrieval_kwargs["usage_context"],
+            usage_context,
+        )
+
+        self.assertIs(
+            retrieval_kwargs["usage_sequence"],
+            usage_sequence,
+        )
     def test_returns_grounded_answer_and_verified_sources(self):
 
         response = self.client.post(
@@ -155,10 +215,7 @@ class AnswerApiTests(unittest.TestCase):
         self.assertEqual(body["sources"][0]["source_id"], "S1")
         self.assertEqual(body["sources"][0]["filename"], "report.pdf")
 
-        self.answer_service.generate.assert_called_once_with(
-            query="When did the project start?",
-            retrieved_chunks=self.retrieved_chunks,
-        )
+        self.assert_answer_generation_called(self.retrieved_chunks)
 
     def test_returns_insufficient_evidence_answer(self):
 
@@ -183,10 +240,7 @@ class AnswerApiTests(unittest.TestCase):
         self.assertFalse(body["has_sufficient_evidence"])
         self.assertEqual(body["sources"], [])
 
-        self.answer_service.generate.assert_called_once_with(
-            query="When did the project start?",
-            retrieved_chunks=[],
-        )
+        self.assert_answer_generation_called([])
 
     def test_requires_internal_authentication(self):
 

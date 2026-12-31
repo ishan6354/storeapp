@@ -21,6 +21,11 @@ from config.config import get_settings
 from parsers.base import DocumentParseError
 from parsers.registry import DocumentParserRegistry
 
+from services.ai_usage_models import (
+    UsageCallSequence,
+    UsageOperationContext,
+)
+
 from services.ingestion_service import (
     DocumentChecksumMismatchError,
     IngestionService,
@@ -205,7 +210,29 @@ class IndexingApiTests(unittest.TestCase):
 
             batch_size = 2
 
-            def iter_embeddings(self, texts):
+            def iter_embeddings(
+                self,
+                texts,
+                *,
+                usage_context=None,
+                usage_sequence=None,
+            ):
+
+                if not isinstance(
+                    usage_context,
+                    UsageOperationContext,
+                ):
+                    raise AssertionError(
+                        "PDF ingestion did not forward its usage context."
+                    )
+
+                if not isinstance(
+                    usage_sequence,
+                    UsageCallSequence,
+                ):
+                    raise AssertionError(
+                        "PDF ingestion did not forward its usage sequence."
+                    )
 
                 for index, _text in enumerate(texts):
                     yield index, [0.1, 0.2, 0.3]
@@ -835,14 +862,80 @@ class IndexingApiTests(unittest.TestCase):
         self.assertNotIn(body["description"], response.text)
         self.assertNotIn("description", result)
 
-        self.ingestion_service.ingest_image_description.assert_called_once_with(
-            owner_id=str(self.owner_id),
-            object_id=str(self.object_id),
-            index_version_id=str(self.version_id),
-            filename="cat.png",
-            description=body["description"],
-            expected_checksum=self.checksum,
-            attempt_number=2,
+        self.ingestion_service.ingest_image_description.assert_called_once()
+
+        image_call = (
+            self.ingestion_service
+            .ingest_image_description.call_args.kwargs
+        )
+
+        self.assertEqual(
+            image_call["owner_id"],
+            str(self.owner_id),
+        )
+
+        self.assertEqual(
+            image_call["object_id"],
+            str(self.object_id),
+        )
+
+        self.assertEqual(
+            image_call["index_version_id"],
+            str(self.version_id),
+        )
+
+        self.assertEqual(image_call["filename"], "cat.png")
+        self.assertEqual(
+            image_call["description"],
+            body["description"],
+        )
+        self.assertEqual(
+            image_call["expected_checksum"],
+            self.checksum,
+        )
+        self.assertEqual(image_call["attempt_number"], 2)
+
+        usage_context = image_call["usage_context"]
+        usage_sequence = image_call["usage_sequence"]
+
+        self.assertIsInstance(
+            usage_context,
+            UsageOperationContext,
+        )
+
+        self.assertIsInstance(
+            usage_sequence,
+            UsageCallSequence,
+        )
+
+        self.assertEqual(
+            usage_context.owner_id,
+            str(self.owner_id),
+        )
+
+        self.assertEqual(
+            usage_context.operation_type,
+            "IMAGE_INDEXING",
+        )
+
+        self.assertEqual(
+            usage_context.ai_job_id,
+            body["ai_job_id"],
+        )
+
+        self.assertEqual(
+            usage_context.operation_id,
+            body["ai_job_id"],
+        )
+
+        self.assertEqual(
+            usage_context.index_version_id,
+            body["index_version_id"],
+        )
+
+        self.assertEqual(
+            usage_context.job_attempt_number,
+            body["attempt_number"],
         )
 
         self.indexing_lifecycle.indexing.assert_called_once_with(

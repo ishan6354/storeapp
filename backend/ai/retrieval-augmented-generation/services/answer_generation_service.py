@@ -1,9 +1,17 @@
 import json
 import logging
+import math
 import re
 
 from collections.abc import Sequence
 from typing import Any
+
+import tiktoken
+
+from services.ai_usage_models import (
+    UsageCallSequence,
+    UsageOperationContext,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -67,6 +75,7 @@ Do not wrap the JSON in Markdown.
         model: str,
         max_output_tokens: int = 1200,
         max_context_chars: int = 30000,
+        usage_accounting: Any | None = None,
     ):
         if client is None:
             raise ValueError("OpenAI client is required.")
@@ -84,11 +93,14 @@ Do not wrap the JSON in Markdown.
         self.model = model.strip()
         self.max_output_tokens = max_output_tokens
         self.max_context_chars = max_context_chars
+        self.usage_accounting = usage_accounting
 
     def generate(
         self,
         query: str,
         retrieved_chunks: Sequence[dict[str, Any]],
+        usage_context: UsageOperationContext | None = None,
+        usage_sequence: UsageCallSequence | None = None,
     ) -> dict[str, Any]:
         """Generate one grounded answer from retrieved chunks."""
 
@@ -126,6 +138,12 @@ Do not wrap the JSON in Markdown.
             allow_nan=False,
         )
 
+        reservation = self._reserve_usage(
+            request_input,
+            usage_context,
+            usage_sequence,
+        )
+
         try:
             response = self.client.responses.create(
                 model=self.model,
@@ -141,11 +159,19 @@ Do not wrap the JSON in Markdown.
             )
 
         except Exception as exception:
+
+            # A timeout does not prove that OpenAI never accepted
+            # the request. Retain the reservation for recovery.
+            self._mark_usage_uncertain(reservation)
+
             logger.exception("OpenAI answer generation failed.")
 
             raise AnswerGenerationError(
                 "Unable to generate an answer at this time."
             ) from exception
+
+        # Settle actual usage before validating the generated answer.
+        self._settle_usage(reservation, response)
 
         output_text = getattr(response, "output_text", None)
 
@@ -154,6 +180,186 @@ Do not wrap the JSON in Markdown.
             source_metadata=source_metadata,
         )
 
+
+    def _estimate_reserved_tokens(
+        self,
+        request_input: str,
+    ) -> int:
+        """
+        Estimate input tokens and reserve the configured output budget.
+        """
+
+        try:
+            encoding = tiktoken.encoding_for_model(self.model)
+            safety_multiplier = 1.20
+
+        except KeyError:
+            # Use a conservative fallback for models that tiktoken
+            # does not recognize.
+            encoding = tiktoken.get_encoding("o200k_base")
+            safety_multiplier = 1.50
+
+        try:
+            token_count = len(
+                encoding.encode(
+                    self.SYSTEM_INSTRUCTIONS + "\n" + request_input,
+                    disallowed_special=(),
+                )
+            )
+
+        except Exception as exception:
+            raise AnswerGenerationError(
+                "Unable to estimate the answer-generation token budget."
+            ) from exception
+
+        estimated_input_tokens = math.ceil(
+            (token_count + 32) * safety_multiplier
+        )
+
+        return estimated_input_tokens + self.max_output_tokens
+
+    def _reserve_usage(
+        self,
+        request_input: str,
+        usage_context: UsageOperationContext | None,
+        usage_sequence: UsageCallSequence | None,
+    ):
+        """Reserve tokens before one physical Responses API request."""
+
+        if self.usage_accounting is None:
+            return None
+
+        if not isinstance(usage_context, UsageOperationContext):
+            raise AnswerGenerationError(
+                "AI usage operation context is required."
+            )
+
+        if not isinstance(usage_sequence, UsageCallSequence):
+            raise AnswerGenerationError(
+                "AI usage call sequence is required."
+            )
+
+        reserved_tokens = self._estimate_reserved_tokens(
+            request_input
+        )
+
+        idempotency_key = usage_sequence.next_idempotency_key(
+            usage_context,
+            provider="OPENAI",
+            model=self.model,
+            usage_family="LLM",
+            provider_attempt_number=1,
+        )
+
+        try:
+            reservation = self.usage_accounting.reserve(
+                usage_context,
+                provider="OPENAI",
+                model=self.model,
+                usage_family="LLM",
+                reserved_tokens=reserved_tokens,
+                idempotency_key=idempotency_key,
+                provider_attempt_number=1,
+            )
+
+        except Exception as exception:
+            raise AnswerGenerationError(
+                "Unable to reserve tokens for answer generation."
+            ) from exception
+
+        if not getattr(reservation, "created", False):
+            raise AnswerGenerationError(
+                "This answer-generation provider call was already "
+                "reserved. A duplicate provider request was prevented."
+            )
+
+        return reservation
+
+    def _mark_usage_uncertain(self, reservation) -> None:
+        """Retain reserved tokens when provider usage is uncertain."""
+
+        if reservation is None or self.usage_accounting is None:
+            return
+
+        try:
+            self.usage_accounting.mark_uncertain(reservation)
+
+        except Exception:
+            logger.exception(
+                "Unable to mark answer-generation reservation uncertain. "
+                "Reservation ID: %s",
+                getattr(reservation, "reservation_id", "unknown"),
+            )
+
+    def _settle_usage(self, reservation, response) -> None:
+        """Settle the reservation using actual provider-reported usage."""
+
+        if reservation is None or self.usage_accounting is None:
+            return
+
+        try:
+            usage = getattr(response, "usage", None)
+
+            actual_input_tokens = getattr(
+                usage,
+                "input_tokens",
+                None,
+            )
+
+            actual_output_tokens = getattr(
+                usage,
+                "output_tokens",
+                None,
+            )
+
+            if (
+                isinstance(actual_input_tokens, bool)
+                or not isinstance(actual_input_tokens, int)
+                or actual_input_tokens < 0
+            ):
+                raise ValueError(
+                    "OpenAI returned invalid answer input usage."
+                )
+
+            if (
+                isinstance(actual_output_tokens, bool)
+                or not isinstance(actual_output_tokens, int)
+                or actual_output_tokens < 0
+            ):
+                raise ValueError(
+                    "OpenAI returned invalid answer output usage."
+                )
+
+            if actual_input_tokens + actual_output_tokens < 1:
+                raise ValueError(
+                    "OpenAI returned an empty answer usage record."
+                )
+
+            provider_request_id = getattr(response, "id", None)
+
+            if not isinstance(provider_request_id, str):
+                provider_request_id = None
+
+            self.usage_accounting.settle(
+                reservation,
+                actual_input_tokens=actual_input_tokens,
+                actual_output_tokens=actual_output_tokens,
+                provider_request_id=provider_request_id,
+            )
+
+        except Exception as exception:
+
+            # Never refund tokens when actual provider usage could
+            # not be durably reconciled.
+            self._mark_usage_uncertain(reservation)
+
+            logger.exception(
+                "Unable to reconcile answer-generation usage."
+            )
+
+            raise AnswerGenerationError(
+                "Unable to confirm answer-generation usage."
+            ) from exception
     def _prepare_sources(
         self,
         retrieved_chunks: Sequence[dict[str, Any]],

@@ -6,7 +6,8 @@ They do not perform Redis operations or contact AI providers.
 """
 
 from dataclasses import dataclass
-from uuid import UUID
+from threading import Lock
+from uuid import UUID, uuid5
 
 
 VALID_OPERATION_TYPES = frozenset({
@@ -106,3 +107,72 @@ class UsageOperationContext:
                 raise ValueError(
                     "Job attempt number must be a positive integer."
                 )
+
+class UsageCallSequence:
+    """
+    Generates deterministic idempotency keys for physical provider calls.
+    """
+
+    def __init__(self) -> None:
+        self._counters: dict[tuple[str, str, str], int] = {}
+        self._lock = Lock()
+
+    def next_idempotency_key(
+        self,
+        context: UsageOperationContext,
+        *,
+        provider: str,
+        usage_family: str,
+        model: str,
+        provider_attempt_number: int = 1,
+    ) -> str:
+
+        if not isinstance(context, UsageOperationContext):
+            raise ValueError("Usage operation context is required.")
+
+        if not isinstance(provider, str) or not provider.strip():
+            raise ValueError("Provider is required.")
+
+        if usage_family not in {"EMBEDDING", "LLM"}:
+            raise ValueError("Invalid AI usage family.")
+
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError("Model is required.")
+
+        if (
+            isinstance(provider_attempt_number, bool)
+            or not isinstance(provider_attempt_number, int)
+            or provider_attempt_number < 1
+        ):
+            raise ValueError("Provider attempt number must be positive.")
+
+        normalized_provider = provider.strip().upper()
+        normalized_model = model.strip()
+
+        counter_key = (
+            normalized_provider,
+            usage_family,
+            normalized_model,
+        )
+
+        with self._lock:
+            call_number = self._counters.get(counter_key, 0)
+            self._counters[counter_key] = call_number + 1
+
+        operation_identity = (
+            f"{context.ai_job_id or ''}:"
+            f"{context.job_attempt_number or ''}:"
+            f"{context.index_version_id or ''}:"
+            f"{normalized_provider}:"
+            f"{usage_family}:"
+            f"{normalized_model}:"
+            f"{call_number}:"
+            f"{provider_attempt_number}"
+        )
+
+        return str(
+            uuid5(
+                UUID(context.operation_id),
+                operation_identity,
+            )
+        )

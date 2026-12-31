@@ -11,6 +11,10 @@ from typing import Iterable, Iterator
 from parsers.base import ExtractedSection
 from parsers.registry import DocumentParserRegistry
 from services.embedding_service import EmbeddingService
+from services.ai_usage_models import (
+    UsageCallSequence,
+    UsageOperationContext,
+)
 from services.vector_store import VectorStore
 from utils.chunking import DocumentChunk, DocumentChunker
 
@@ -120,6 +124,8 @@ class IngestionService:
             expected_checksum: str,
             source_type: str = "document",
             attempt_number: int = 1,
+            usage_context: UsageOperationContext | None = None,
+            usage_sequence: UsageCallSequence | None = None,
     ) -> IngestionResult:
         """
         Index one document belonging to a StoreApp object.
@@ -238,7 +244,9 @@ class IngestionService:
         # bounded while connecting chunks to their corresponding
         # embedding vectors.
         chunks_with_embeddings = self._iter_chunks_with_embeddings(
-            chunks
+            chunks,
+            usage_context=usage_context,
+            usage_sequence=usage_sequence,
         )
 
         indexed_count = self.vector_store.upsert_chunks(
@@ -304,6 +312,8 @@ class IngestionService:
             description: str,
             expected_checksum: str,
             attempt_number: int = 1,
+            usage_context: UsageOperationContext | None = None,
+            usage_sequence: UsageCallSequence | None = None,
     ) -> IngestionResult:
         """
         Index an internally generated VLM image description.
@@ -418,7 +428,9 @@ class IngestionService:
         # --------------------------------------------------------
 
         chunks_with_embeddings = self._iter_chunks_with_embeddings(
-            chunks
+            chunks,
+            usage_context=usage_context,
+            usage_sequence=usage_sequence,
         )
 
         indexed_count = self.vector_store.upsert_chunks(
@@ -463,6 +475,8 @@ class IngestionService:
     def _iter_chunks_with_embeddings(
             self,
             chunks: Iterable[DocumentChunk],
+            usage_context: UsageOperationContext | None = None,
+            usage_sequence: UsageCallSequence | None = None,
     ) -> Iterator[tuple[DocumentChunk, list[float]]]:
         """
         Pair document chunks with their corresponding embeddings.
@@ -492,12 +506,38 @@ class IngestionService:
             #
             # iter_embeddings() may internally divide it further
             # according to its token budget.
-            embedding_results = list(
-                self.embedding_service.iter_embeddings(
-                    chunk.text
-                    for chunk in chunk_batch
-                )
+            embedding_inputs = (
+                chunk.text
+                for chunk in chunk_batch
             )
+
+            if usage_context is None and usage_sequence is None:
+
+                embedding_results = list(
+                    self.embedding_service.iter_embeddings(
+                        embedding_inputs
+                    )
+                )
+
+            else:
+
+                if not isinstance(usage_context, UsageOperationContext):
+                    raise IngestionServiceError(
+                        "AI usage operation context is required."
+                    )
+
+                if not isinstance(usage_sequence, UsageCallSequence):
+                    raise IngestionServiceError(
+                        "AI usage call sequence is required."
+                    )
+
+                embedding_results = list(
+                    self.embedding_service.iter_embeddings(
+                        embedding_inputs,
+                        usage_context=usage_context,
+                        usage_sequence=usage_sequence,
+                    )
+                )
 
             if len(embedding_results) != len(chunk_batch):
 

@@ -6,7 +6,12 @@ from typing import Iterable, Iterator
 import tiktoken
 
 from openai import OpenAI
-from openai import OpenAIError
+
+from services.ai_usage_accounting import AiUsageAccountingService
+from services.ai_usage_models import (
+    UsageCallSequence,
+    UsageOperationContext,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -69,6 +74,7 @@ class EmbeddingService:
             timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
             max_retries: int = DEFAULT_MAX_RETRIES,
             client: OpenAI | None = None,
+            usage_accounting: AiUsageAccountingService | None = None,
     ):
 
         if not model:
@@ -102,6 +108,7 @@ class EmbeddingService:
         self.batch_size = batch_size
         self.max_batch_tokens = max_batch_tokens
         self.max_input_tokens = max_input_tokens
+        self.usage_accounting = usage_accounting
 
         # OpenAI's embedding models use the cl100k_base tokenizer.
         self.tokenizer = tiktoken.get_encoding("cl100k_base")
@@ -119,7 +126,10 @@ class EmbeddingService:
             self.client = OpenAI(
                 api_key=api_key,
                 timeout=timeout_seconds,
-                max_retries=max_retries,
+                # SDK retries would bypass per-request accounting.
+                max_retries=(
+                    0 if usage_accounting is not None else max_retries
+                ),
             )
 
         logger.info(
@@ -146,6 +156,8 @@ class EmbeddingService:
     def iter_embeddings(
             self,
             texts: Iterable[str],
+            usage_context: UsageOperationContext | None = None,
+            usage_sequence: UsageCallSequence | None = None,
     ) -> Iterator[tuple[int, list[float]]]:
         """
         Generate embeddings incrementally.
@@ -160,6 +172,18 @@ class EmbeddingService:
 
         This is important when indexing large StoreApp objects.
         """
+
+        if self.usage_accounting is not None:
+
+            if not isinstance(usage_context, UsageOperationContext):
+                raise EmbeddingServiceError(
+                    "An AI usage operation context is required."
+                )
+
+            if not isinstance(usage_sequence, UsageCallSequence):
+                raise EmbeddingServiceError(
+                    "An AI usage call sequence is required."
+                )
 
         batch: list[tuple[int, str, int]] = []
 
@@ -207,7 +231,11 @@ class EmbeddingService:
             if batch and batch_is_full:
 
                 # Finish the existing batch before adding another input.
-                yield from self._embed_batch(batch)
+                yield from self._embed_batch(
+                    batch,
+                    usage_context,
+                    usage_sequence,
+                )
 
                 batch = []
                 batch_token_count = 0
@@ -225,11 +253,156 @@ class EmbeddingService:
 
         # Send the remaining inputs.
         if batch:
-            yield from self._embed_batch(batch)
+            yield from self._embed_batch(
+                batch,
+                usage_context,
+                usage_sequence,
+            )
 
+    def _reserve_usage(
+            self,
+            batch: list[tuple[int, str, int]],
+            usage_context: UsageOperationContext | None,
+            usage_sequence: UsageCallSequence | None,
+    ):
+        """Reserve tokens before one physical embedding request."""
+
+        if self.usage_accounting is None:
+            return None
+
+        if usage_context is None or usage_sequence is None:
+            raise EmbeddingServiceError(
+                "AI usage accounting context is missing."
+            )
+
+        reserved_tokens = sum(item[2] for item in batch)
+
+        idempotency_key = usage_sequence.next_idempotency_key(
+            usage_context,
+            provider="OPENAI",
+            model=self.model,
+            usage_family="EMBEDDING",
+            provider_attempt_number=1,
+        )
+
+        try:
+            reservation = self.usage_accounting.reserve(
+                usage_context,
+                provider="OPENAI",
+                model=self.model,
+                usage_family="EMBEDDING",
+                reserved_tokens=reserved_tokens,
+                idempotency_key=idempotency_key,
+                provider_attempt_number=1,
+            )
+
+        except Exception as exception:
+            raise EmbeddingServiceError(
+                "Unable to reserve tokens for the embedding request."
+            ) from exception
+
+        if not reservation.created:
+            raise EmbeddingServiceError(
+                "This embedding provider-call attempt was already reserved. "
+                "A duplicate provider request was prevented."
+            )
+
+        return reservation
+
+    def _mark_usage_uncertain(self, reservation) -> None:
+        """Retain reserved tokens when provider usage is uncertain."""
+
+        if reservation is None or self.usage_accounting is None:
+            return
+
+        try:
+            self.usage_accounting.mark_uncertain(reservation)
+
+        except Exception:
+            logger.exception(
+                "Unable to mark embedding reservation uncertain. "
+                "Reservation ID: %s",
+                getattr(reservation, "reservation_id", "unknown"),
+            )
+
+    def _settle_usage(self, reservation, response) -> None:
+        """Settle the reservation using provider-reported usage."""
+
+        if reservation is None or self.usage_accounting is None:
+            return
+
+        try:
+            usage = getattr(response, "usage", None)
+
+            actual_input_tokens = getattr(
+                usage,
+                "prompt_tokens",
+                None,
+            )
+
+            if actual_input_tokens is None:
+                actual_input_tokens = getattr(
+                    usage,
+                    "input_tokens",
+                    None,
+                )
+
+            actual_total_tokens = getattr(
+                usage,
+                "total_tokens",
+                None,
+            )
+
+            if (
+                isinstance(actual_input_tokens, bool)
+                or not isinstance(actual_input_tokens, int)
+                or actual_input_tokens < 0
+            ):
+                raise ValueError(
+                    "OpenAI returned invalid embedding input usage."
+                )
+
+            if (
+                isinstance(actual_total_tokens, bool)
+                or not isinstance(actual_total_tokens, int)
+                or actual_total_tokens < 1
+            ):
+                raise ValueError(
+                    "OpenAI returned invalid embedding total usage."
+                )
+
+            actual_output_tokens = (
+                actual_total_tokens - actual_input_tokens
+            )
+
+            if actual_output_tokens < 0:
+                raise ValueError(
+                    "OpenAI embedding usage totals are inconsistent."
+                )
+
+            provider_request_id = getattr(response, "id", None)
+
+            if not isinstance(provider_request_id, str):
+                provider_request_id = None
+
+            self.usage_accounting.settle(
+                reservation,
+                actual_input_tokens=actual_input_tokens,
+                actual_output_tokens=actual_output_tokens,
+                provider_request_id=provider_request_id,
+            )
+
+        except Exception as exception:
+            self._mark_usage_uncertain(reservation)
+
+            raise EmbeddingServiceError(
+                "Unable to reconcile actual embedding provider usage."
+            ) from exception
     def _embed_batch(
             self,
             batch: list[tuple[int, str, int]],
+            usage_context: UsageOperationContext | None = None,
+            usage_sequence: UsageCallSequence | None = None,
     ) -> Iterator[tuple[int, list[float]]]:
         """
         Submit one bounded batch to OpenAI.
@@ -243,6 +416,12 @@ class EmbeddingService:
             for item in batch
         ]
 
+        reservation = self._reserve_usage(
+            batch,
+            usage_context,
+            usage_sequence,
+        )
+
         try:
 
             response = self.client.embeddings.create(
@@ -252,7 +431,10 @@ class EmbeddingService:
                 encoding_format="float",
             )
 
-        except OpenAIError as exception:
+        except Exception as exception:
+
+            # A timeout does not prove that OpenAI never received the request.
+            self._mark_usage_uncertain(reservation)
 
             logger.error(
                 "OpenAI embedding request failed. Error type: %s",
@@ -262,6 +444,9 @@ class EmbeddingService:
             raise EmbeddingServiceError(
                 "The embedding provider request failed."
             ) from exception
+
+        # Reconcile actual provider usage before validating vectors.
+        self._settle_usage(reservation, response)
 
         if response is None or response.data is None:
 
@@ -337,7 +522,12 @@ class EmbeddingService:
                 vectors_by_index[batch_index],
             )
 
-    def embed_query(self, text: str) -> list[float]:
+    def embed_query(
+            self,
+            text: str,
+            usage_context: UsageOperationContext | None = None,
+            usage_sequence: UsageCallSequence | None = None,
+    ) -> list[float]:
         """
         Generate the vector for one user question.
 
@@ -346,7 +536,11 @@ class EmbeddingService:
         """
 
         results = list(
-            self.iter_embeddings([text])
+            self.iter_embeddings(
+                [text],
+                usage_context=usage_context,
+                usage_sequence=usage_sequence,
+            )
         )
 
         if len(results) != 1:
@@ -359,6 +553,8 @@ class EmbeddingService:
     def embed_texts(
             self,
             texts: Iterable[str],
+            usage_context: UsageOperationContext | None = None,
+            usage_sequence: UsageCallSequence | None = None,
     ) -> list[list[float]]:
         """
         Convenience method for relatively small collections of text.
@@ -369,5 +565,9 @@ class EmbeddingService:
 
         return [
             vector
-            for _, vector in self.iter_embeddings(texts)
+            for _, vector in self.iter_embeddings(
+                texts,
+                usage_context=usage_context,
+                usage_sequence=usage_sequence,
+            )
         ]

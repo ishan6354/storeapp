@@ -1,4 +1,4 @@
-﻿import json
+import json
 import logging
 
 from collections.abc import Sequence
@@ -6,6 +6,10 @@ from typing import Any
 
 from app.cache import ResponseCache
 from services.embedding_service import EmbeddingService
+from services.ai_usage_models import (
+    UsageCallSequence,
+    UsageOperationContext,
+)
 from services.vector_store import VectorStore
 
 
@@ -168,6 +172,8 @@ class RetrievalService:
         object_ids: Sequence[str] | None = None,
         top_k: int = 5,
         source_type: str | None = None,
+        usage_context: UsageOperationContext | None = None,
+        usage_sequence: UsageCallSequence | None = None,
     ) -> tuple[list[dict[str, Any]], bool]:
         """
         Retrieve relevant chunks.
@@ -262,9 +268,29 @@ class RetrievalService:
         # 2. GENERATE QUERY EMBEDDING
         # --------------------------------------------------------
 
-        query_vector = self.embedding_service.embed_query(
-            normalized_query
-        )
+        if usage_context is None and usage_sequence is None:
+
+            query_vector = self.embedding_service.embed_query(
+                normalized_query
+            )
+
+        else:
+
+            if not isinstance(usage_context, UsageOperationContext):
+                raise ValueError(
+                    "AI usage operation context is required."
+                )
+
+            if not isinstance(usage_sequence, UsageCallSequence):
+                raise ValueError(
+                    "AI usage call sequence is required."
+                )
+
+            query_vector = self.embedding_service.embed_query(
+                normalized_query,
+                usage_context=usage_context,
+                usage_sequence=usage_sequence,
+            )
 
         # --------------------------------------------------------
         # 3. SEARCH QDRANT

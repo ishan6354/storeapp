@@ -1,4 +1,5 @@
 import logging
+import uuid
 import tempfile
 
 from pathlib import Path
@@ -56,6 +57,10 @@ from services.indexing_lifecycle import (
 )
 from services.vector_store import VectorStore, VectorStoreError
 from services.ai_usage_accounting import AiUsageAccountingService
+from services.ai_usage_models import (
+    UsageCallSequence,
+    UsageOperationContext,
+)
 from services.ai_usage_recovery_worker import AiUsageRecoveryWorker
 from utils.chunking import DocumentChunker
 
@@ -132,6 +137,16 @@ async def lifespan(app: FastAPI):
             )
 
         # --------------------------------------------------------
+        # AI USAGE ACCOUNTING
+        # --------------------------------------------------------
+
+        ai_usage_accounting = AiUsageAccountingService(
+            redis_url=settings.redis_url,
+        )
+
+        ai_usage_accounting.ping()
+
+        # --------------------------------------------------------
         # EMBEDDING SERVICE
         # --------------------------------------------------------
 
@@ -144,6 +159,7 @@ async def lifespan(app: FastAPI):
             max_input_tokens=settings.embedding_max_input_tokens,
             timeout_seconds=settings.embedding_timeout_seconds,
             max_retries=settings.embedding_max_retries,
+            usage_accounting=ai_usage_accounting,
         )
 
         # --------------------------------------------------------
@@ -170,6 +186,7 @@ async def lifespan(app: FastAPI):
         answer_generation_service = AnswerGenerationService(
             client=embedding_service.client,
             model=settings.model,
+            usage_accounting=ai_usage_accounting,
         )
 
         # --------------------------------------------------------
@@ -190,11 +207,6 @@ async def lifespan(app: FastAPI):
         # AI USAGE RESERVATION RECOVERY
         # --------------------------------------------------------
 
-        ai_usage_accounting = AiUsageAccountingService(
-            redis_url=settings.redis_url,
-        )
-
-        ai_usage_accounting.ping()
 
         ai_usage_recovery_worker = AiUsageRecoveryWorker(
             accounting_service=ai_usage_accounting,
@@ -514,6 +526,17 @@ def index_document(
                 attempt_number,
             ):
 
+                usage_context = UsageOperationContext(
+                    owner_id=str(owner_id),
+                    operation_id=str(ai_job_id),
+                    operation_type="DOCUMENT_INDEXING",
+                    ai_job_id=str(ai_job_id),
+                    index_version_id=str(index_version_id),
+                    job_attempt_number=attempt_number,
+                )
+
+                usage_sequence = UsageCallSequence()
+
                 result = request.app.state.ingestion_service.ingest_document(
                     owner_id=str(owner_id),
                     object_id=str(object_id),
@@ -523,6 +546,8 @@ def index_document(
                     expected_checksum=document_checksum,
                     source_type=source_type,
                     attempt_number=attempt_number,
+                    usage_context=usage_context,
+                    usage_sequence=usage_sequence,
                 )
 
         except IndexingVersionTerminal as exception:
@@ -650,6 +675,17 @@ def index_image_description(
             body.attempt_number,
         ):
 
+            usage_context = UsageOperationContext(
+                owner_id=str(body.owner_id),
+                operation_id=str(body.ai_job_id),
+                operation_type="IMAGE_INDEXING",
+                ai_job_id=str(body.ai_job_id),
+                index_version_id=str(body.index_version_id),
+                job_attempt_number=body.attempt_number,
+            )
+
+            usage_sequence = UsageCallSequence()
+
             result = (
                 request.app.state.ingestion_service
                 .ingest_image_description(
@@ -660,6 +696,8 @@ def index_image_description(
                     description=body.description,
                     expected_checksum=body.document_checksum,
                     attempt_number=body.attempt_number,
+                    usage_context=usage_context,
+                    usage_sequence=usage_sequence,
                 )
             )
 
@@ -756,6 +794,18 @@ def retrieve_documents(
 
     try:
 
+        usage_context = UsageOperationContext(
+            owner_id=str(body.owner_id),
+            operation_id=str(uuid.uuid4()),
+            operation_type=(
+                "IMAGE_SEARCH"
+                if body.source_type == "image"
+                else "DOCUMENT_RETRIEVAL"
+            ),
+        )
+
+        usage_sequence = UsageCallSequence()
+
         results, cache_hit = retrieval_service.retrieve(
             query=body.query,
             owner_id=str(body.owner_id),
@@ -776,6 +826,8 @@ def retrieve_documents(
             ),
             top_k=body.top_k,
             source_type=body.source_type,
+            usage_context=usage_context,
+            usage_sequence=usage_sequence,
         )
 
         return RetrievalResponse(
@@ -837,6 +889,14 @@ def answer_question(
 
     try:
 
+        usage_context = UsageOperationContext(
+            owner_id=str(body.owner_id),
+            operation_id=str(uuid.uuid4()),
+            operation_type="RAG_ANSWER",
+        )
+
+        usage_sequence = UsageCallSequence()
+
         retrieved_chunks, cache_hit = retrieval_service.retrieve(
             query=body.query,
             owner_id=str(body.owner_id),
@@ -857,11 +917,15 @@ def answer_question(
             ),
             top_k=body.top_k,
             source_type=body.source_type,
+            usage_context=usage_context,
+            usage_sequence=usage_sequence,
         )
 
         generated = answer_service.generate(
             query=body.query,
             retrieved_chunks=retrieved_chunks,
+            usage_context=usage_context,
+            usage_sequence=usage_sequence,
         )
 
         return AnswerResponse(
