@@ -4,6 +4,28 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field
 
 
+class ReconcileAiUsageReservationRequest(BaseModel):
+    """Internal request to reconcile an uncertain AI usage reservation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    idempotency_key: UUID
+    actual_input_tokens: int = Field(ge=0, strict=True)
+    actual_output_tokens: int = Field(ge=0, strict=True)
+
+    provider_request_id: str | None = Field(
+        default=None,
+        max_length=255,
+    )
+
+
+class ReconcileAiUsageReservationResponse(BaseModel):
+    """Result of an internal AI usage reconciliation request."""
+
+    reservation_id: UUID
+    status: Literal["SETTLED", "ALREADY_SETTLED"]
+
+
 class DeleteIndexVersionRequest(BaseModel):
     """Request to delete one specific Qdrant indexing version."""
 

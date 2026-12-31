@@ -36,6 +36,8 @@ from app.schemas import (
     RetrievalResponse,
     AnswerRequest,
     AnswerResponse,
+    ReconcileAiUsageReservationRequest,
+    ReconcileAiUsageReservationResponse,
 )
 
 from config.config import get_settings
@@ -56,7 +58,12 @@ from services.indexing_lifecycle import (
     IndexingVersionTerminal,
 )
 from services.vector_store import VectorStore, VectorStoreError
-from services.ai_usage_accounting import AiUsageAccountingService
+from services.ai_usage_accounting import (
+    AiUsageAccountingService,
+    UsageAccountingUnavailable,
+    UsageIdempotencyConflict,
+    UsageReservationStateError,
+)
 from services.ai_usage_models import (
     UsageCallSequence,
     UsageOperationContext,
@@ -970,3 +977,60 @@ def answer_question(
             status_code=503,
             detail="RAG question answering is temporarily unavailable.",
         )
+
+
+# ================================================================
+# INTERNAL AI USAGE RESERVATION RECONCILIATION
+# ================================================================
+
+@app.post(
+    "/api/v1/internal/ai-usage/reservations/{reservation_id}/settle",
+    response_model=ReconcileAiUsageReservationResponse,
+)
+def reconcile_ai_usage_reservation(
+        reservation_id: UUID,
+        body: ReconcileAiUsageReservationRequest,
+        request: Request,
+        _: None = Depends(require_internal_service),
+):
+    """Reconcile one uncertain reservation through trusted StoreApp services."""
+
+    accounting_service = request.app.state.ai_usage_accounting
+
+    try:
+        result = accounting_service.reconcile_uncertain_reservation(
+            reservation_id=str(reservation_id),
+            idempotency_key=str(body.idempotency_key),
+            actual_input_tokens=body.actual_input_tokens,
+            actual_output_tokens=body.actual_output_tokens,
+            provider_request_id=body.provider_request_id,
+        )
+
+        return ReconcileAiUsageReservationResponse(
+            reservation_id=reservation_id,
+            status=result,
+        )
+
+    except (
+        UsageIdempotencyConflict,
+        UsageReservationStateError,
+    ) as exception:
+        raise HTTPException(
+            status_code=409,
+            detail=str(exception),
+        ) from exception
+
+    except UsageAccountingUnavailable as exception:
+        logger.exception(
+            "AI usage reservation reconciliation is unavailable."
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="AI usage accounting is temporarily unavailable.",
+        ) from exception
+
+    except ValueError as exception:
+        raise HTTPException(
+            status_code=422,
+            detail=str(exception),
+        ) from exception

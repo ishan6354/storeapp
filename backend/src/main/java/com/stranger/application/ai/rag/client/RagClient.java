@@ -680,6 +680,114 @@ public class RagClient {
     }
 
     /**
+     * Reconcile an uncertain AI provider usage reservation through Python RAG.
+     *
+     * The Python service verifies the reservation in Redis and performs
+     * the token-balance adjustment atomically.
+     */
+    public String reconcileAiUsageReservation(
+            UUID reservationId,
+            UUID idempotencyKey,
+            long actualInputTokens,
+            long actualOutputTokens,
+            String providerRequestId
+    ) {
+
+        if (!isConfigured()) {
+            throw new IllegalStateException(
+                    "STOREAPP_RAG_SHARED_TOKEN is not configured."
+            );
+        }
+
+        Objects.requireNonNull(
+                reservationId,
+                "Reservation ID is required."
+        );
+
+        Objects.requireNonNull(
+                idempotencyKey,
+                "Reservation idempotency key is required."
+        );
+
+        if (actualInputTokens < 0
+                || actualOutputTokens < 0
+                || (actualInputTokens == 0 && actualOutputTokens == 0)) {
+
+            throw new IllegalArgumentException(
+                    "Actual token usage must be non-negative and non-zero."
+            );
+        }
+
+        if (providerRequestId != null
+                && providerRequestId.length() > 255) {
+
+            throw new IllegalArgumentException(
+                    "Provider request ID cannot exceed 255 characters."
+            );
+        }
+
+        Map<String, Object> requestBody = new LinkedHashMap<>();
+
+        requestBody.put(
+                "idempotency_key",
+                idempotencyKey.toString()
+        );
+
+        requestBody.put("actual_input_tokens", actualInputTokens);
+        requestBody.put("actual_output_tokens", actualOutputTokens);
+
+        if (providerRequestId != null && !providerRequestId.isBlank()) {
+            requestBody.put("provider_request_id", providerRequestId);
+        }
+
+        try {
+
+            JsonNode response = restClient.post()
+                    .uri(
+                            "/api/v1/internal/ai-usage/reservations/{reservationId}/settle",
+                            reservationId
+                    )
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .header(
+                            "Authorization",
+                            "Bearer " + sharedToken
+                    )
+                    .body(requestBody)
+                    .retrieve()
+                    .body(JsonNode.class);
+
+            if (response == null
+                    || !reservationId.toString().equals(
+                            response.path("reservation_id").asText()
+                    )) {
+
+                throw new IllegalStateException(
+                        "Python RAG returned an invalid reconciliation response."
+                );
+            }
+
+            String status = response.path("status").asText();
+
+            if (!"SETTLED".equals(status)
+                    && !"ALREADY_SETTLED".equals(status)) {
+
+                throw new IllegalStateException(
+                        "Python RAG returned an unexpected reconciliation status."
+                );
+            }
+
+            return status;
+
+        } catch (RestClientException exception) {
+
+            throw new IllegalStateException(
+                    "Unable to reconcile AI usage through Python RAG.",
+                    exception
+            );
+        }
+    }
+
+    /**
      * Delete exactly one indexing version from Qdrant.
      *
      * Safe to retry because an already deleted version

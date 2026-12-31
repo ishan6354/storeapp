@@ -86,6 +86,9 @@ public class SecurityConfig {
                         ).permitAll()
 
                         // Everything else requires an authenticated session.
+                        // AI usage reporting is restricted to administrators.
+                        .requestMatchers("/api/v1/admin/**").hasRole("ADMIN")
+
                         .anyRequest().authenticated()
                 )
 

@@ -76,3 +76,11 @@ databaseChangeLog:
   - include:
       file: changes/020-add-excess-replica-cleanup-check-timestamp.sql
       relativeToChangelogFile: true
+
+  - include:
+      file: changes/021-index-uncertain-ai-usage-reservations.sql
+      relativeToChangelogFile: true
+
+  - include:
+      file: changes/022-create-ai-usage-reconciliation-audit.sql
+      relativeToChangelogFile: true

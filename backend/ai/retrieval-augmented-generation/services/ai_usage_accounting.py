@@ -462,21 +462,94 @@ local actual_total = actual_input + actual_output
 
 if status == 'SETTLED' then
 
-    local existing = redis.call(
-        'HGET',
-        KEYS[3],
-        'actual_total_tokens'
+    local existing_input = tonumber(
+        redis.call('HGET', KEYS[3], 'actual_input_tokens')
     )
 
-    if tonumber(existing) == actual_total then
+    local existing_output = tonumber(
+        redis.call('HGET', KEYS[3], 'actual_output_tokens')
+    )
+
+    if existing_input == actual_input
+        and existing_output == actual_output then
+
+        local existing_request_id = redis.call(
+            'HGET',
+            KEYS[3],
+            'provider_request_id'
+        )
+
+        if existing_request_id
+            and existing_request_id ~= ''
+            and ARGV[3] ~= ''
+            and existing_request_id ~= ARGV[3] then
+
+            return {'TERMINAL_CONFLICT'}
+        end
+
+        -- A later verified response may provide the request ID
+        -- that was unavailable during the original settlement.
+        if (not existing_request_id or existing_request_id == '')
+            and ARGV[3] ~= '' then
+
+            if redis.call('TYPE', KEYS[4]).ok ~= 'none'
+                and redis.call('TYPE', KEYS[4]).ok ~= 'stream' then
+
+                return {'INVALID_STREAM_TYPE'}
+            end
+
+            local now_ms = redis_time_ms()
+
+            redis.call(
+                'HSET',
+                KEYS[3],
+                'provider_request_id', ARGV[3],
+                'updated_at_ms', tostring(now_ms)
+            )
+
+            append_reservation_event(
+                KEYS[4],
+                KEYS[3],
+                'SETTLED',
+                now_ms
+            )
+        end
+
         return {'ALREADY_SETTLED'}
     end
 
     return {'TERMINAL_CONFLICT'}
 end
 
+-- Administrative reconciliation must not initiate settlement
+-- while a reservation is still RESERVED.
+if ARGV[4] == '1' and status ~= 'UNCERTAIN' then
+    return {'RESERVATION_NOT_UNCERTAIN'}
+end
+
 if status ~= 'RESERVED' and status ~= 'UNCERTAIN' then
     return {'TERMINAL_CONFLICT'}
+end
+
+-- Preserve an existing provider request ID and reject conflicts.
+local existing_request_id = redis.call(
+    'HGET',
+    KEYS[3],
+    'provider_request_id'
+)
+
+if existing_request_id
+    and existing_request_id ~= ''
+    and ARGV[3] ~= ''
+    and existing_request_id ~= ARGV[3] then
+
+    return {'TERMINAL_CONFLICT'}
+end
+
+local effective_request_id = ARGV[3]
+
+if effective_request_id == '' then
+    effective_request_id = existing_request_id or ''
 end
 
 if redis.call('TYPE', KEYS[4]).ok ~= 'none'
@@ -539,7 +612,7 @@ redis.call(
     'actual_input_tokens', tostring(actual_input),
     'actual_output_tokens', tostring(actual_output),
     'actual_total_tokens', tostring(actual_total),
-    'provider_request_id', ARGV[3],
+    'provider_request_id', effective_request_id,
     'status', 'SETTLED',
     'settled_at_ms', tostring(now_ms),
     'updated_at_ms', tostring(now_ms)
@@ -1154,6 +1227,149 @@ class AiUsageAccountingService:
             created=created,
         )
 
+    def reconcile_uncertain_reservation(
+            self,
+            *,
+            reservation_id: str,
+            idempotency_key: str,
+            actual_input_tokens: int,
+            actual_output_tokens: int,
+            provider_request_id: str | None = None,
+    ) -> str:
+        """
+        Reconstruct and settle one uncertain reservation.
+
+        Redis remains the authority for reservation state and
+        performs the balance adjustment atomically.
+
+        An identical retry is safe after a successful settlement.
+        Different token counts or provider request IDs are rejected.
+        """
+
+        reservation_id = self._check_uuid(
+            reservation_id,
+            "Reservation ID",
+        )
+
+        idempotency_key = self._check_uuid(
+            idempotency_key,
+            "Idempotency key",
+        )
+
+        reservation_key = self._reservation_key(idempotency_key)
+
+        try:
+            metadata = self._redis.hgetall(reservation_key)
+
+        except RedisError as exception:
+            raise UsageAccountingUnavailable(
+                "Unable to read the AI usage reservation."
+            ) from exception
+
+        if not metadata:
+            raise UsageReservationStateError(
+                "AI usage reservation was not found."
+            )
+
+        if (
+            metadata.get("reservation_id") != reservation_id
+            or metadata.get("idempotency_key") != idempotency_key
+        ):
+            raise UsageIdempotencyConflict(
+                "Reservation identity does not match the supplied identifiers."
+            )
+
+        status = metadata.get("status")
+
+        # SETTLED is allowed here only to support an identical retry
+        # after Redis committed but the caller did not receive the response.
+        if status not in {"UNCERTAIN", "SETTLED"}:
+            raise UsageReservationStateError(
+                "Only uncertain reservations can be administratively reconciled."
+            )
+
+        required_fields = (
+            "owner_id",
+            "operation_id",
+            "operation_type",
+            "provider",
+            "model",
+            "usage_family",
+            "provider_attempt_number",
+            "reserved_tokens",
+            "expires_at_ms",
+        )
+
+        if any(not metadata.get(field) for field in required_fields):
+            raise UsageReservationStateError(
+                "Stored reservation metadata is incomplete."
+            )
+
+        try:
+            owner_id = self._check_uuid(
+                metadata["owner_id"],
+                "Stored owner ID",
+            )
+
+            operation_id = self._check_uuid(
+                metadata["operation_id"],
+                "Stored operation ID",
+            )
+
+            ai_job_id = (
+                self._check_uuid(metadata["ai_job_id"], "Stored AI job ID")
+                if metadata.get("ai_job_id")
+                else None
+            )
+
+            index_version_id = (
+                self._check_uuid(
+                    metadata["index_version_id"],
+                    "Stored index version ID",
+                )
+                if metadata.get("index_version_id")
+                else None
+            )
+
+            job_attempt_number = (
+                int(metadata["job_attempt_number"])
+                if metadata.get("job_attempt_number")
+                else None
+            )
+
+            reservation = UsageReservation(
+                reservation_id=reservation_id,
+                idempotency_key=idempotency_key,
+                owner_id=owner_id,
+                operation_id=operation_id,
+                operation_type=metadata["operation_type"],
+                ai_job_id=ai_job_id,
+                index_version_id=index_version_id,
+                job_attempt_number=job_attempt_number,
+                provider=metadata["provider"],
+                model=metadata["model"],
+                usage_family=metadata["usage_family"],
+                provider_attempt_number=int(
+                    metadata["provider_attempt_number"]
+                ),
+                reserved_tokens=int(metadata["reserved_tokens"]),
+                expires_at_ms=int(metadata["expires_at_ms"]),
+                created=False,
+            )
+
+        except (ValueError, TypeError, KeyError) as exception:
+            raise UsageReservationStateError(
+                "Stored reservation metadata is invalid."
+            ) from exception
+
+        return self.settle(
+            reservation,
+            actual_input_tokens=actual_input_tokens,
+            actual_output_tokens=actual_output_tokens,
+            provider_request_id=provider_request_id,
+            _require_uncertain=True,
+        )
+
     def settle(
             self,
             reservation: UsageReservation,
@@ -1161,7 +1377,8 @@ class AiUsageAccountingService:
             actual_input_tokens: int,
             actual_output_tokens: int,
             provider_request_id: str | None = None,
-    ) -> None:
+            _require_uncertain: bool = False,
+    ) -> str:
         """
         Reconcile the reservation with actual provider usage.
 
@@ -1207,6 +1424,7 @@ class AiUsageAccountingService:
                 str(actual_input_tokens),
                 str(actual_output_tokens),
                 provider_request_id,
+                "1" if _require_uncertain else "0",
             ],
         )
 
@@ -1214,6 +1432,8 @@ class AiUsageAccountingService:
             raise UsageReservationStateError(
                 f"Unable to settle provider usage: {result}."
             )
+
+        return result
 
     def release(
             self,

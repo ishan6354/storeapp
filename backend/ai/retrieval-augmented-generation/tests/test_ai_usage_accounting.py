@@ -323,6 +323,134 @@ class AiUsageAccountingRedisTests(unittest.TestCase):
             960,
         )
 
+    def test_admin_reconciliation_reconstructs_and_settles_uncertain_reservation(self):
+
+        reservation = self.reserve(40)
+        self.expire_reservation(reservation)
+
+        self.assertEqual(
+            self.service.recover_expired_reservations(),
+            1,
+        )
+
+        result = self.service.reconcile_uncertain_reservation(
+            reservation_id=reservation.reservation_id,
+            idempotency_key=reservation.idempotency_key,
+            actual_input_tokens=25,
+            actual_output_tokens=0,
+            provider_request_id="admin-reconciliation-request",
+        )
+
+        self.assertEqual(result, "SETTLED")
+
+        reservation_key = self.service._reservation_key(
+            reservation.idempotency_key
+        )
+
+        self.assertEqual(
+            self.redis.hget(reservation_key, "status"),
+            "SETTLED",
+        )
+
+        self.assertEqual(
+            self.redis.hget(reservation_key, "actual_input_tokens"),
+            "25",
+        )
+
+        self.assertEqual(
+            self.redis.hget(reservation_key, "actual_output_tokens"),
+            "0",
+        )
+
+        self.assertEqual(
+            self.redis.hget(reservation_key, "provider_request_id"),
+            "admin-reconciliation-request",
+        )
+
+        self.assertEqual(
+            self.available_tokens(self.global_key),
+            975,
+        )
+
+    def test_admin_reconciliation_identical_retry_does_not_charge_twice(self):
+
+        reservation = self.reserve(40)
+        self.expire_reservation(reservation)
+        self.service.recover_expired_reservations()
+
+        arguments = {
+            "reservation_id": reservation.reservation_id,
+            "idempotency_key": reservation.idempotency_key,
+            "actual_input_tokens": 25,
+            "actual_output_tokens": 0,
+            "provider_request_id": "admin-retry-request",
+        }
+
+        first = self.service.reconcile_uncertain_reservation(**arguments)
+        second = self.service.reconcile_uncertain_reservation(**arguments)
+
+        self.assertEqual(first, "SETTLED")
+        self.assertEqual(second, "ALREADY_SETTLED")
+
+        self.assertEqual(
+            self.available_tokens(self.global_key),
+            975,
+        )
+
+    def test_admin_reconciliation_rejects_same_total_with_different_breakdown(self):
+
+        reservation = self.reserve(40)
+        self.expire_reservation(reservation)
+        self.service.recover_expired_reservations()
+
+        self.service.reconcile_uncertain_reservation(
+            reservation_id=reservation.reservation_id,
+            idempotency_key=reservation.idempotency_key,
+            actual_input_tokens=25,
+            actual_output_tokens=0,
+            provider_request_id="same-total-request",
+        )
+
+        with self.assertRaises(UsageReservationStateError):
+            self.service.reconcile_uncertain_reservation(
+                reservation_id=reservation.reservation_id,
+                idempotency_key=reservation.idempotency_key,
+                actual_input_tokens=20,
+                actual_output_tokens=5,
+                provider_request_id="same-total-request",
+            )
+
+        self.assertEqual(
+            self.available_tokens(self.global_key),
+            975,
+        )
+
+    def test_admin_reconciliation_rejects_wrong_reservation_id(self):
+
+        reservation = self.reserve(40)
+        self.expire_reservation(reservation)
+        self.service.recover_expired_reservations()
+
+        with self.assertRaises(UsageIdempotencyConflict):
+            self.service.reconcile_uncertain_reservation(
+                reservation_id=str(uuid4()),
+                idempotency_key=reservation.idempotency_key,
+                actual_input_tokens=25,
+                actual_output_tokens=0,
+            )
+
+    def test_admin_reconciliation_rejects_reserved_reservation(self):
+
+        reservation = self.reserve(40)
+
+        with self.assertRaises(UsageReservationStateError):
+            self.service.reconcile_uncertain_reservation(
+                reservation_id=reservation.reservation_id,
+                idempotency_key=reservation.idempotency_key,
+                actual_input_tokens=25,
+                actual_output_tokens=0,
+            )
+
     def test_late_settlement_reconciles_uncertain_reservation(self):
 
         reservation = self.reserve(40)
@@ -538,6 +666,80 @@ class AiUsageAccountingRedisTests(unittest.TestCase):
         self.assertEqual(
             self.redis.hget(reservation_key, "provider_request_id"),
             "late-request-id-123",
+        )
+
+    def test_uncertain_reconciliation_rejects_conflicting_provider_request_id(self):
+
+        reservation = self.reserve(40)
+
+        self.service.mark_uncertain(
+            reservation,
+            provider_request_id="original-provider-request",
+        )
+
+        reservation_key = self.service._reservation_key(
+            reservation.idempotency_key
+        )
+
+        with self.assertRaises(UsageReservationStateError):
+            self.service.reconcile_uncertain_reservation(
+                reservation_id=reservation.reservation_id,
+                idempotency_key=reservation.idempotency_key,
+                actual_input_tokens=25,
+                actual_output_tokens=0,
+                provider_request_id="different-provider-request",
+            )
+
+        self.assertEqual(
+            self.redis.hget(reservation_key, "provider_request_id"),
+            "original-provider-request",
+        )
+
+        self.assertEqual(
+            self.redis.hget(reservation_key, "status"),
+            "UNCERTAIN",
+        )
+
+        self.assertEqual(
+            self.available_tokens(self.global_key),
+            960,
+        )
+
+    def test_uncertain_reconciliation_preserves_existing_provider_request_id_when_omitted(self):
+
+        reservation = self.reserve(40)
+
+        self.service.mark_uncertain(
+            reservation,
+            provider_request_id="original-provider-request",
+        )
+
+        result = self.service.reconcile_uncertain_reservation(
+            reservation_id=reservation.reservation_id,
+            idempotency_key=reservation.idempotency_key,
+            actual_input_tokens=25,
+            actual_output_tokens=0,
+        )
+
+        reservation_key = self.service._reservation_key(
+            reservation.idempotency_key
+        )
+
+        self.assertEqual(result, "SETTLED")
+
+        self.assertEqual(
+            self.redis.hget(reservation_key, "provider_request_id"),
+            "original-provider-request",
+        )
+
+        self.assertEqual(
+            self.redis.hget(reservation_key, "status"),
+            "SETTLED",
+        )
+
+        self.assertEqual(
+            self.available_tokens(self.global_key),
+            975,
         )
 
     def test_uncertain_outcome_does_not_refund_tokens(self):

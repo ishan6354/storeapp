@@ -1097,4 +1097,228 @@ class RagClientTest {
         server.verify();
     }
 
+
+
+    @Test
+    void shouldReconcileUncertainAiUsageReservation() {
+
+        UUID reservationId = UUID.randomUUID();
+        UUID idempotencyKey = UUID.randomUUID();
+
+        server.expect(
+                        once(),
+                        requestTo(
+                                BASE_URL
+                                        + "/api/v1/internal/ai-usage/reservations/"
+                                        + reservationId
+                                        + "/settle"
+                        )
+                )
+                .andExpect(method(HttpMethod.POST))
+                .andExpect(header(
+                        "Authorization",
+                        "Bearer " + TOKEN
+                ))
+                .andExpect(content().contentTypeCompatibleWith(
+                        MediaType.APPLICATION_JSON
+                ))
+                .andExpect(content().json(
+                        """
+                        {
+                            "idempotency_key": "%s",
+                            "actual_input_tokens": 25,
+                            "actual_output_tokens": 5,
+                            "provider_request_id": "verified-provider-request"
+                        }
+                        """.formatted(idempotencyKey)
+                ))
+                .andRespond(withSuccess(
+                        """
+                        {
+                            "reservation_id": "%s",
+                            "status": "SETTLED"
+                        }
+                        """.formatted(reservationId),
+                        MediaType.APPLICATION_JSON
+                ));
+
+        String status = ragClient.reconcileAiUsageReservation(
+                reservationId,
+                idempotencyKey,
+                25,
+                5,
+                "verified-provider-request"
+        );
+
+        assertEquals("SETTLED", status);
+
+        server.verify();
+    }
+
+    @Test
+    void shouldAcceptAlreadySettledReconciliationResponse() {
+
+        UUID reservationId = UUID.randomUUID();
+        UUID idempotencyKey = UUID.randomUUID();
+
+        server.expect(
+                        once(),
+                        requestTo(
+                                BASE_URL
+                                        + "/api/v1/internal/ai-usage/reservations/"
+                                        + reservationId
+                                        + "/settle"
+                        )
+                )
+                .andExpect(method(HttpMethod.POST))
+                .andExpect(header(
+                        "Authorization",
+                        "Bearer " + TOKEN
+                ))
+                .andExpect(content().json(
+                        """
+                        {
+                            "idempotency_key": "%s",
+                            "actual_input_tokens": 25,
+                            "actual_output_tokens": 5
+                        }
+                        """.formatted(idempotencyKey)
+                ))
+                .andRespond(withSuccess(
+                        """
+                        {
+                            "reservation_id": "%s",
+                            "status": "ALREADY_SETTLED"
+                        }
+                        """.formatted(reservationId),
+                        MediaType.APPLICATION_JSON
+                ));
+
+        String status = ragClient.reconcileAiUsageReservation(
+                reservationId,
+                idempotencyKey,
+                25,
+                5,
+                null
+        );
+
+        assertEquals("ALREADY_SETTLED", status);
+
+        server.verify();
+    }
+
+    @Test
+    void shouldRejectMismatchedReconciliationResponse() {
+
+        UUID reservationId = UUID.randomUUID();
+        UUID idempotencyKey = UUID.randomUUID();
+
+        server.expect(
+                        once(),
+                        requestTo(
+                                BASE_URL
+                                        + "/api/v1/internal/ai-usage/reservations/"
+                                        + reservationId
+                                        + "/settle"
+                        )
+                )
+                .andRespond(withSuccess(
+                        """
+                        {
+                            "reservation_id": "%s",
+                            "status": "SETTLED"
+                        }
+                        """.formatted(UUID.randomUUID()),
+                        MediaType.APPLICATION_JSON
+                ));
+
+        assertThrows(
+                IllegalStateException.class,
+                () -> ragClient.reconcileAiUsageReservation(
+                        reservationId,
+                        idempotencyKey,
+                        25,
+                        5,
+                        null
+                )
+        );
+
+        server.verify();
+    }
+
+    @Test
+    void shouldRejectInvalidReconciliationStatus() {
+
+        UUID reservationId = UUID.randomUUID();
+        UUID idempotencyKey = UUID.randomUUID();
+
+        server.expect(
+                        once(),
+                        requestTo(
+                                BASE_URL
+                                        + "/api/v1/internal/ai-usage/reservations/"
+                                        + reservationId
+                                        + "/settle"
+                        )
+                )
+                .andRespond(withSuccess(
+                        """
+                        {
+                            "reservation_id": "%s",
+                            "status": "FAILED"
+                        }
+                        """.formatted(reservationId),
+                        MediaType.APPLICATION_JSON
+                ));
+
+        assertThrows(
+                IllegalStateException.class,
+                () -> ragClient.reconcileAiUsageReservation(
+                        reservationId,
+                        idempotencyKey,
+                        25,
+                        5,
+                        null
+                )
+        );
+
+        server.verify();
+    }
+
+    @Test
+    void shouldRejectReconciliationWithoutSharedToken() {
+
+        RagClient unconfiguredClient = new RagClient(
+                RestClient.builder(),
+                BASE_URL,
+                ""
+        );
+
+        assertThrows(
+                IllegalStateException.class,
+                () -> unconfiguredClient.reconcileAiUsageReservation(
+                        UUID.randomUUID(),
+                        UUID.randomUUID(),
+                        25,
+                        5,
+                        null
+                )
+        );
+    }
+
+    @Test
+    void shouldRejectZeroTotalReconciliationUsage() {
+
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> ragClient.reconcileAiUsageReservation(
+                        UUID.randomUUID(),
+                        UUID.randomUUID(),
+                        0,
+                        0,
+                        null
+                )
+        );
+    }
+
 }
