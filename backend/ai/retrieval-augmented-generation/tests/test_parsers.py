@@ -1,5 +1,6 @@
 import json
 import tempfile
+from unittest.mock import Mock, patch
 import unittest
 
 from pathlib import Path
@@ -8,8 +9,11 @@ from zipfile import ZipFile
 import fitz
 
 from parsers.base import (
+    READ_BUFFER_SIZE,
     DocumentParseError,
+    detect_text_encoding,
     iter_string_sections,
+    open_text_file,
 )
 
 from parsers.text_parser import TextDocumentParser
@@ -122,6 +126,118 @@ class DocumentParserTests(unittest.TestCase):
     # ---------------------------------------------------------
     # PDF
     # ---------------------------------------------------------
+
+
+    def test_txt_parser_preserves_utf8_after_ascii_prefix(self):
+
+        path = self.test_directory / "unicode-after-ascii.txt"
+
+        unicode_suffix = (
+            "crème brûlée — “quoted text” — "
+            "東京 — Ελληνικά — हिन्दी"
+        )
+
+        expected_text = (
+            "A" * (READ_BUFFER_SIZE + 32)
+            + "\n"
+            + unicode_suffix
+        )
+
+        path.write_bytes(expected_text.encode("utf-8"))
+
+        parser = TextDocumentParser()
+
+        # Valid UTF-8 should never invoke charset-normalizer.
+        with patch("parsers.base.from_path") as normalizer:
+
+            sections = list(parser.parse(path))
+
+            normalizer.assert_not_called()
+
+        extracted_text = "\n".join(
+            section.text for section in sections
+        )
+
+        self.assertIn(unicode_suffix, extracted_text)
+        self.assertNotIn("\ufffd", extracted_text)
+
+    def test_utf8_character_crossing_read_boundary_is_decoded_correctly(self):
+
+        path = self.test_directory / "boundary.txt"
+
+        # The first four bytes are read for BOM detection.
+        # The following 64 KB read ends halfway through "é".
+        expected_text = (
+            "A" * (READ_BUFFER_SIZE + 3)
+            + "é — 東京"
+        )
+
+        path.write_bytes(expected_text.encode("utf-8"))
+
+        self.assertEqual(
+            detect_text_encoding(path),
+            "utf-8",
+        )
+
+        with open_text_file(path) as stream:
+            extracted_text = stream.read()
+
+        self.assertEqual(extracted_text, expected_text)
+
+    def test_utf8_and_utf16_bom_detection_is_preserved(self):
+
+        utf8_path = self.test_directory / "bom-utf8.txt"
+        utf16_path = self.test_directory / "bom-utf16.txt"
+
+        utf8_text = "café — 東京"
+        utf16_text = "crème brûlée — हिन्दी"
+
+        utf8_path.write_bytes(
+            b"\xef\xbb\xbf" + utf8_text.encode("utf-8")
+        )
+
+        utf16_path.write_bytes(
+            utf16_text.encode("utf-16")
+        )
+
+        self.assertEqual(
+            detect_text_encoding(utf8_path),
+            "utf-8-sig",
+        )
+
+        self.assertEqual(
+            detect_text_encoding(utf16_path),
+            "utf-16",
+        )
+
+        with open_text_file(utf8_path) as stream:
+            self.assertEqual(stream.read(), utf8_text)
+
+        with open_text_file(utf16_path) as stream:
+            self.assertEqual(stream.read(), utf16_text)
+
+    def test_invalid_utf8_uses_charset_normalizer_fallback(self):
+
+        path = self.test_directory / "legacy-encoding.txt"
+
+        path.write_bytes(b"caf\xe9")
+
+        fallback_match = Mock()
+        fallback_match.encoding = "cp1252"
+
+        with patch("parsers.base.from_path") as normalizer:
+
+            normalizer.return_value.best.return_value = fallback_match
+
+            self.assertEqual(
+                detect_text_encoding(path),
+                "cp1252",
+            )
+
+            normalizer.assert_called_once_with(path)
+
+            with open_text_file(path) as stream:
+                self.assertEqual(stream.read(), "café")
 
     def test_pdf_parser_extracts_multiple_pages(self):
 

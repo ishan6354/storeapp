@@ -1,8 +1,9 @@
+import codecs
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterator, Protocol, TextIO
 
-from charset_normalizer import from_bytes
+from charset_normalizer import from_path
 
 
 # Read files incrementally instead of loading their entire contents.
@@ -53,43 +54,86 @@ class DocumentParser(Protocol):
 
 def detect_text_encoding(path: Path) -> str:
     """
-    Detect the encoding of a text document.
+    Detect a text document's encoding.
 
-    UTF-8 is preferred when detection is uncertain.
-    Common Unicode byte-order marks are handled explicitly.
+    Strictly validate the complete file as UTF-8 using an
+    incremental decoder before attempting charset detection.
+
+    Incremental decoding preserves multi-byte characters split
+    across read boundaries and prevents ASCII-prefix misdetection.
+
+    charset-normalizer is used only when UTF-8 validation fails.
     """
 
     try:
         with path.open("rb") as file:
-            sample = file.read(READ_BUFFER_SIZE)
+
+            # Read enough bytes to identify common Unicode BOMs.
+            prefix = file.read(4)
+
+            # UTF-8 BOM: validate the entire document using utf-8-sig.
+            utf8_encoding = "utf-8"
+
+            if prefix.startswith(b"\xef\xbb\xbf"):
+                utf8_encoding = "utf-8-sig"
+
+            # Check UTF-32 before UTF-16.
+            elif prefix.startswith((
+                b"\xff\xfe\x00\x00",
+                b"\x00\x00\xfe\xff",
+            )):
+                return "utf-32"
+
+            elif prefix.startswith((
+                b"\xff\xfe",
+                b"\xfe\xff",
+            )):
+                return "utf-16"
+
+            decoder = codecs.getincrementaldecoder(utf8_encoding)(
+                errors="strict"
+            )
+
+            try:
+                # Validate the bytes already read.
+                decoder.decode(prefix, final=False)
+
+                # Validate the entire remaining document.
+                while True:
+                    chunk = file.read(READ_BUFFER_SIZE)
+
+                    if not chunk:
+                        break
+
+                    decoder.decode(chunk, final=False)
+
+                # Reject incomplete multi-byte sequences at EOF.
+                decoder.decode(b"", final=True)
+
+                return utf8_encoding
+
+            except UnicodeDecodeError:
+                # The document is not valid UTF-8.
+                pass
 
     except OSError as exception:
         raise DocumentParseError(
             "Unable to read the input document."
         ) from exception
 
-    if not sample:
-        return "utf-8"
+    # Inspect the complete file instead of a truncated sample.
+    try:
+        match = from_path(path).best()
 
-    # Detect common Unicode byte-order marks.
-    if sample.startswith(b"\xef\xbb\xbf"):
-        return "utf-8-sig"
-
-    if sample.startswith(b"\xff\xfe"):
-        return "utf-16"
-
-    if sample.startswith(b"\xfe\xff"):
-        return "utf-16"
-
-    # Use charset-normalizer for other encodings.
-    match = from_bytes(sample).best()
+    except OSError as exception:
+        raise DocumentParseError(
+            "Unable to detect the input document encoding."
+        ) from exception
 
     if match is None or not match.encoding:
         return "utf-8"
 
     return match.encoding
-
-
 def open_text_file(path: Path) -> TextIO:
     """
     Open a text document using its detected encoding.
