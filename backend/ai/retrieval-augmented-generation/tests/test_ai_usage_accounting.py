@@ -503,6 +503,43 @@ class AiUsageAccountingRedisTests(unittest.TestCase):
             1000,
         )
 
+    def test_uncertain_reservation_persists_provider_request_id(self):
+
+        reservation = self.reserve(40)
+
+        self.service.mark_uncertain(
+            reservation,
+            provider_request_id="uncertain-request-123",
+        )
+
+        reservation_key = self.service._reservation_key(
+            reservation.idempotency_key
+        )
+
+        self.assertEqual(
+            self.redis.hget(reservation_key, "provider_request_id"),
+            "uncertain-request-123",
+        )
+
+    def test_existing_uncertain_reservation_can_be_enriched_with_request_id(self):
+
+        reservation = self.reserve(40)
+
+        self.service.mark_uncertain(reservation)
+        self.service.mark_uncertain(
+            reservation,
+            provider_request_id="late-request-id-123",
+        )
+
+        reservation_key = self.service._reservation_key(
+            reservation.idempotency_key
+        )
+
+        self.assertEqual(
+            self.redis.hget(reservation_key, "provider_request_id"),
+            "late-request-id-123",
+        )
+
     def test_uncertain_outcome_does_not_refund_tokens(self):
 
         reservation = self.reserve(40)

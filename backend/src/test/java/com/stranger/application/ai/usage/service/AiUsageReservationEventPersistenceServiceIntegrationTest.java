@@ -187,6 +187,21 @@ class AiUsageReservationEventPersistenceServiceIntegrationTest {
         );
     }
 
+    private String persistedProviderRequestId(
+            Map<String, String> event
+    ) {
+
+        return jdbcTemplate.queryForObject(
+                """
+                SELECT provider_request_id
+                FROM ai_usage_reservations
+                WHERE id = ?
+                """,
+                String.class,
+                UUID.fromString(event.get("reservation_id"))
+        );
+    }
+
     private int usageEventCount(Map<String, String> event) {
 
         return jdbcTemplate.queryForObject(
@@ -252,6 +267,97 @@ class AiUsageReservationEventPersistenceServiceIntegrationTest {
 
         assertEquals("SETTLED", persistedStatus(reserved));
         assertEquals(1, usageEventCount(reserved));
+    }
+
+    @Test
+    void shouldPersistProviderRequestIdFromUncertainEvent() {
+
+        Map<String, String> reserved = newReservationEvent();
+
+        Map<String, String> uncertain =
+                eventWithStatus(reserved, "UNCERTAIN", 1000);
+
+        uncertain.put(
+                "provider_request_id",
+                "uncertain-provider-request-123"
+        );
+
+        persistenceService.persist(reserved);
+        persistenceService.persist(uncertain);
+
+        assertEquals("UNCERTAIN", persistedStatus(reserved));
+
+        assertEquals(
+                "uncertain-provider-request-123",
+                persistedProviderRequestId(reserved)
+        );
+
+        assertEquals(0, usageEventCount(reserved));
+    }
+
+    @Test
+    void shouldPreserveProviderRequestIdWhenLaterUncertainEventHasNoId() {
+
+        Map<String, String> reserved = newReservationEvent();
+
+        Map<String, String> uncertainWithId =
+                eventWithStatus(reserved, "UNCERTAIN", 1000);
+
+        uncertainWithId.put(
+                "provider_request_id",
+                "uncertain-provider-request-456"
+        );
+
+        Map<String, String> uncertainWithoutId =
+                eventWithStatus(reserved, "UNCERTAIN", 2000);
+
+        persistenceService.persist(reserved);
+        persistenceService.persist(uncertainWithId);
+        persistenceService.persist(uncertainWithoutId);
+
+        assertEquals("UNCERTAIN", persistedStatus(reserved));
+
+        assertEquals(
+                "uncertain-provider-request-456",
+                persistedProviderRequestId(reserved)
+        );
+
+        assertEquals(0, usageEventCount(reserved));
+    }
+
+    @Test
+    void shouldNotOverwriteProviderRequestIdWithConflictingUncertainEvent() {
+
+        Map<String, String> reserved = newReservationEvent();
+
+        Map<String, String> firstUncertain =
+                eventWithStatus(reserved, "UNCERTAIN", 1000);
+
+        firstUncertain.put(
+                "provider_request_id",
+                "original-provider-request-123"
+        );
+
+        Map<String, String> conflictingUncertain =
+                eventWithStatus(reserved, "UNCERTAIN", 2000);
+
+        conflictingUncertain.put(
+                "provider_request_id",
+                "different-provider-request-456"
+        );
+
+        persistenceService.persist(reserved);
+        persistenceService.persist(firstUncertain);
+        persistenceService.persist(conflictingUncertain);
+
+        assertEquals("UNCERTAIN", persistedStatus(reserved));
+
+        assertEquals(
+                "original-provider-request-123",
+                persistedProviderRequestId(reserved)
+        );
+
+        assertEquals(0, usageEventCount(reserved));
     }
 
     @Test

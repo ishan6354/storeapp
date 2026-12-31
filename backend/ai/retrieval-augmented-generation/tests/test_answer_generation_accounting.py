@@ -160,15 +160,18 @@ class AnswerGenerationAccountingTests(unittest.TestCase):
 
     def test_marks_reservation_uncertain_after_provider_failure(self):
 
-        self.client.responses.create.side_effect = TimeoutError(
+        provider_exception = TimeoutError(
             "Simulated provider timeout."
         )
+        provider_exception.request_id = "req_answer_timeout_123"
+        self.client.responses.create.side_effect = provider_exception
 
         with self.assertRaises(AnswerGenerationError):
             self.generate()
 
         self.accounting.mark_uncertain.assert_called_once_with(
-            self.reservation
+            self.reservation,
+            provider_request_id="req_answer_timeout_123",
         )
 
         self.accounting.settle.assert_not_called()
@@ -181,7 +184,8 @@ class AnswerGenerationAccountingTests(unittest.TestCase):
             self.generate()
 
         self.accounting.mark_uncertain.assert_called_once_with(
-            self.reservation
+            self.reservation,
+            provider_request_id="resp_test_123",
         )
 
         self.accounting.settle.assert_not_called()
@@ -198,7 +202,8 @@ class AnswerGenerationAccountingTests(unittest.TestCase):
         self.accounting.settle.assert_called_once()
 
         self.accounting.mark_uncertain.assert_called_once_with(
-            self.reservation
+            self.reservation,
+            provider_request_id="resp_test_123",
         )
 
     def test_does_not_reserve_without_usable_evidence(self):

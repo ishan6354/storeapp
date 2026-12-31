@@ -645,12 +645,63 @@ return {'RELEASED'}
 _UNCERTAIN_SCRIPT = _REFILL_HELPER + r"""
 
 local status = redis.call('HGET', KEYS[1], 'status')
+local requested_provider_request_id = ARGV[1]
+
+if requested_provider_request_id == '' then
+    requested_provider_request_id = nil
+end
 
 if not status then
     return {'RESERVATION_NOT_FOUND'}
 end
 
+local existing_provider_request_id = redis.call(
+    'HGET',
+    KEYS[1],
+    'provider_request_id'
+)
+
+if requested_provider_request_id
+    and existing_provider_request_id
+    and existing_provider_request_id ~= ''
+    and existing_provider_request_id ~= requested_provider_request_id then
+
+    return {'PROVIDER_REQUEST_ID_CONFLICT'}
+end
+
 if status == 'UNCERTAIN' then
+
+    -- A later provider response may supply an ID that was unavailable
+    -- when the reservation was first marked uncertain.
+    if requested_provider_request_id
+        and (
+            not existing_provider_request_id
+            or existing_provider_request_id == ''
+        ) then
+
+        if redis.call('TYPE', KEYS[2]).ok ~= 'none'
+            and redis.call('TYPE', KEYS[2]).ok ~= 'stream' then
+
+            return {'INVALID_STREAM_TYPE'}
+        end
+
+        local now_ms = redis_time_ms()
+
+        redis.call(
+            'HSET',
+            KEYS[1],
+            'provider_request_id', requested_provider_request_id,
+            'updated_at_ms', tostring(now_ms)
+        )
+
+        append_reservation_event(
+            KEYS[2],
+            KEYS[1],
+            'UNCERTAIN',
+            now_ms
+        )
+    end
+
     return {'ALREADY_UNCERTAIN'}
 end
 
@@ -673,6 +724,14 @@ redis.call(
     'uncertain_at_ms', tostring(now_ms),
     'updated_at_ms', tostring(now_ms)
 )
+
+if requested_provider_request_id then
+    redis.call(
+        'HSET',
+        KEYS[1],
+        'provider_request_id', requested_provider_request_id
+    )
+end
 
 append_reservation_event(
     KEYS[2],
@@ -1284,6 +1343,7 @@ class AiUsageAccountingService:
     def mark_uncertain(
             self,
             reservation: UsageReservation,
+            provider_request_id: str | None = None,
     ) -> None:
         """
         Mark an outcome uncertain without refunding reserved tokens.
@@ -1295,6 +1355,13 @@ class AiUsageAccountingService:
         if not isinstance(reservation, UsageReservation):
             raise ValueError("Usage reservation is required.")
 
+        if provider_request_id is not None and (
+            not isinstance(provider_request_id, str)
+            or not provider_request_id.strip()
+            or len(provider_request_id) > 255
+        ):
+            raise ValueError("Provider request ID is invalid.")
+
         reservation_key = self._reservation_key(
             reservation.idempotency_key
         )
@@ -1305,7 +1372,7 @@ class AiUsageAccountingService:
                     reservation_key,
                     USAGE_STREAM_KEY,
                 ],
-                args=[],
+                args=[provider_request_id or ""],
             )
 
         except RedisError as exception:

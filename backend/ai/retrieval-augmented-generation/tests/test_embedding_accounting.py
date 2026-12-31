@@ -163,9 +163,11 @@ class EmbeddingAccountingTests(unittest.TestCase):
     def test_ambiguous_provider_failure_marks_reservation_uncertain(self):
 
         client = Mock()
-        client.embeddings.create.side_effect = TimeoutError(
+        provider_exception = TimeoutError(
             "Provider response timed out."
         )
+        provider_exception.request_id = "req_embedding_timeout_123"
+        client.embeddings.create.side_effect = provider_exception
 
         reservation = SimpleNamespace(
             created=True,
@@ -184,7 +186,10 @@ class EmbeddingAccountingTests(unittest.TestCase):
                 usage_sequence=self.sequence,
             )
 
-        accounting.mark_uncertain.assert_called_once_with(reservation)
+        accounting.mark_uncertain.assert_called_once_with(
+            reservation,
+            provider_request_id="req_embedding_timeout_123",
+        )
         accounting.settle.assert_not_called()
 
     def test_settlement_failure_marks_reservation_uncertain(self):
@@ -211,7 +216,10 @@ class EmbeddingAccountingTests(unittest.TestCase):
                 usage_sequence=self.sequence,
             )
 
-        accounting.mark_uncertain.assert_called_once_with(reservation)
+        accounting.mark_uncertain.assert_called_once_with(
+            reservation,
+            provider_request_id="embedding-response-1",
+        )
 
     def test_call_sequence_generates_distinct_keys(self):
 

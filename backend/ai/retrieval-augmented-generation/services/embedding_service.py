@@ -309,14 +309,24 @@ class EmbeddingService:
 
         return reservation
 
-    def _mark_usage_uncertain(self, reservation) -> None:
+    def _mark_usage_uncertain(
+            self,
+            reservation,
+            provider_request_id=None,
+    ) -> None:
         """Retain reserved tokens when provider usage is uncertain."""
 
         if reservation is None or self.usage_accounting is None:
             return
 
         try:
-            self.usage_accounting.mark_uncertain(reservation)
+            if provider_request_id is None:
+                self.usage_accounting.mark_uncertain(reservation)
+            else:
+                self.usage_accounting.mark_uncertain(
+                    reservation,
+                    provider_request_id=provider_request_id,
+                )
 
         except Exception:
             logger.exception(
@@ -330,6 +340,15 @@ class EmbeddingService:
 
         if reservation is None or self.usage_accounting is None:
             return
+
+        provider_request_id = getattr(response, "id", None)
+
+        if (
+            not isinstance(provider_request_id, str)
+            or not provider_request_id.strip()
+            or len(provider_request_id) > 255
+        ):
+            provider_request_id = None
 
         try:
             usage = getattr(response, "usage", None)
@@ -380,11 +399,6 @@ class EmbeddingService:
                     "OpenAI embedding usage totals are inconsistent."
                 )
 
-            provider_request_id = getattr(response, "id", None)
-
-            if not isinstance(provider_request_id, str):
-                provider_request_id = None
-
             self.usage_accounting.settle(
                 reservation,
                 actual_input_tokens=actual_input_tokens,
@@ -393,7 +407,10 @@ class EmbeddingService:
             )
 
         except Exception as exception:
-            self._mark_usage_uncertain(reservation)
+            self._mark_usage_uncertain(
+                reservation,
+                provider_request_id,
+            )
 
             raise EmbeddingServiceError(
                 "Unable to reconcile actual embedding provider usage."
@@ -434,7 +451,23 @@ class EmbeddingService:
         except Exception as exception:
 
             # A timeout does not prove that OpenAI never received the request.
-            self._mark_usage_uncertain(reservation)
+            provider_request_id = getattr(
+                exception,
+                "request_id",
+                None,
+            )
+
+            if (
+                not isinstance(provider_request_id, str)
+                or not provider_request_id.strip()
+                or len(provider_request_id) > 255
+            ):
+                provider_request_id = None
+
+            self._mark_usage_uncertain(
+                reservation,
+                provider_request_id,
+            )
 
             logger.error(
                 "OpenAI embedding request failed. Error type: %s",

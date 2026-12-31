@@ -10,6 +10,7 @@ import org.springframework.boot.jdbc.test.autoconfigure.AutoConfigureTestDatabas
 import org.springframework.data.redis.connection.RedisStandaloneConfiguration;
 import org.springframework.data.redis.connection.stream.Consumer;
 import org.springframework.data.redis.connection.stream.PendingMessages;
+import org.springframework.data.redis.connection.stream.RecordId;
 import org.springframework.data.domain.Range;
 import org.springframework.data.redis.connection.stream.ReadOffset;
 import org.springframework.data.redis.connection.stream.StreamOffset;
@@ -29,7 +30,9 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.utility.DockerImageName;
 
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
@@ -226,16 +229,22 @@ class AiUsageReservationStreamConsumerIntegrationTest {
             String groupName,
             long claimIdleMillis
     ) {
+        return newConsumer(groupName, 100, claimIdleMillis);
+    }
 
+    private AiUsageReservationStreamConsumer newConsumer(
+            String groupName,
+            int batchSize,
+            long claimIdleMillis
+    ) {
         return new AiUsageReservationStreamConsumer(
                 redisTemplate,
                 persistenceService,
                 groupName,
-                100,
+                batchSize,
                 claimIdleMillis
         );
     }
-
     private String persistedStatus(Map<String, String> event) {
 
         return jdbcTemplate.queryForObject(
@@ -354,4 +363,114 @@ class AiUsageReservationStreamConsumerIntegrationTest {
 
         assertEquals(0, usageEventCount(reserved));
     }
+    @Test
+    void shouldContinueScanningPendingMessagesAfterRepeatedFailuresInFirstPage()
+            throws InterruptedException {
+
+        String group = "usage-pagination-test-" + UUID.randomUUID();
+
+        List<RecordId> createdRecordIds = new ArrayList<>();
+        boolean groupCreated = false;
+
+        try {
+            RecordId sentinelId = redisTemplate.opsForStream().add(
+                    STREAM_KEY,
+                    Map.of("event_type", "SENTINEL")
+            );
+
+            assertNotNull(sentinelId);
+            createdRecordIds.add(sentinelId);
+
+            redisTemplate.opsForStream().createGroup(
+                    STREAM_KEY,
+                    ReadOffset.from(sentinelId.getValue()),
+                    group
+            );
+
+            groupCreated = true;
+
+            for (int index = 0; index < 2; index++) {
+
+                RecordId invalidId = redisTemplate.opsForStream().add(
+                        STREAM_KEY,
+                        Map.of("event_type", "INVALID")
+                );
+
+                assertNotNull(invalidId);
+                createdRecordIds.add(invalidId);
+            }
+
+            Map<String, String> reserved = createReservationEvent();
+
+            RecordId targetRecordId =
+                    redisTemplate.opsForStream().add(STREAM_KEY, reserved);
+
+            assertNotNull(targetRecordId);
+            createdRecordIds.add(targetRecordId);
+
+            var delivered = redisTemplate.opsForStream().read(
+                    Consumer.from(group, "failed-coordinator"),
+                    StreamReadOptions.empty().count(10),
+                    StreamOffset.create(
+                            STREAM_KEY,
+                            ReadOffset.lastConsumed()
+                    )
+            );
+
+            assertNotNull(delivered);
+            assertEquals(3, delivered.size());
+
+            Thread.sleep(50);
+
+            AiUsageReservationStreamConsumer recoveringConsumer =
+                    newConsumer(group, 2, 1);
+
+            recoveringConsumer.poll();
+
+            Thread.sleep(50);
+
+            recoveringConsumer.poll();
+
+            assertEquals(
+                    "RESERVED",
+                    persistedStatus(reserved),
+                    "A later valid message must not be starved."
+            );
+
+            PendingMessages targetPending =
+                    redisTemplate.opsForStream().pending(
+                            STREAM_KEY,
+                            group,
+                            Range.closed(
+                                    targetRecordId.getValue(),
+                                    targetRecordId.getValue()
+                            ),
+                            1
+                    );
+
+            assertFalse(
+                    targetPending.iterator().hasNext(),
+                    "The successfully persisted message must be acknowledged."
+            );
+
+        } finally {
+
+            try {
+                if (groupCreated) {
+                    redisTemplate.opsForStream().destroyGroup(
+                            STREAM_KEY,
+                            group
+                    );
+                }
+            } finally {
+                if (!createdRecordIds.isEmpty()) {
+                    redisTemplate.opsForStream().delete(
+                            STREAM_KEY,
+                            createdRecordIds.toArray(new RecordId[0])
+                    );
+                }
+            }
+        }
+    }
+
 }

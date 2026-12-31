@@ -162,7 +162,23 @@ Do not wrap the JSON in Markdown.
 
             # A timeout does not prove that OpenAI never accepted
             # the request. Retain the reservation for recovery.
-            self._mark_usage_uncertain(reservation)
+            provider_request_id = getattr(
+                exception,
+                "request_id",
+                None,
+            )
+
+            if (
+                not isinstance(provider_request_id, str)
+                or not provider_request_id.strip()
+                or len(provider_request_id) > 255
+            ):
+                provider_request_id = None
+
+            self._mark_usage_uncertain(
+                reservation,
+                provider_request_id,
+            )
 
             logger.exception("OpenAI answer generation failed.")
 
@@ -275,14 +291,24 @@ Do not wrap the JSON in Markdown.
 
         return reservation
 
-    def _mark_usage_uncertain(self, reservation) -> None:
+    def _mark_usage_uncertain(
+            self,
+            reservation,
+            provider_request_id=None,
+    ) -> None:
         """Retain reserved tokens when provider usage is uncertain."""
 
         if reservation is None or self.usage_accounting is None:
             return
 
         try:
-            self.usage_accounting.mark_uncertain(reservation)
+            if provider_request_id is None:
+                self.usage_accounting.mark_uncertain(reservation)
+            else:
+                self.usage_accounting.mark_uncertain(
+                    reservation,
+                    provider_request_id=provider_request_id,
+                )
 
         except Exception:
             logger.exception(
@@ -296,6 +322,15 @@ Do not wrap the JSON in Markdown.
 
         if reservation is None or self.usage_accounting is None:
             return
+
+        provider_request_id = getattr(response, "id", None)
+
+        if (
+            not isinstance(provider_request_id, str)
+            or not provider_request_id.strip()
+            or len(provider_request_id) > 255
+        ):
+            provider_request_id = None
 
         try:
             usage = getattr(response, "usage", None)
@@ -335,11 +370,6 @@ Do not wrap the JSON in Markdown.
                     "OpenAI returned an empty answer usage record."
                 )
 
-            provider_request_id = getattr(response, "id", None)
-
-            if not isinstance(provider_request_id, str):
-                provider_request_id = None
-
             self.usage_accounting.settle(
                 reservation,
                 actual_input_tokens=actual_input_tokens,
@@ -351,7 +381,10 @@ Do not wrap the JSON in Markdown.
 
             # Never refund tokens when actual provider usage could
             # not be durably reconciled.
-            self._mark_usage_uncertain(reservation)
+            self._mark_usage_uncertain(
+                reservation,
+                provider_request_id,
+            )
 
             logger.exception(
                 "Unable to reconcile answer-generation usage."

@@ -139,10 +139,19 @@ public class AiUsageReservationEventPersistenceService {
 
                 provider_request_id = CASE
 
-                    WHEN EXCLUDED.status = 'SETTLED'
+                    WHEN EXCLUDED.status IN ('SETTLED', 'UNCERTAIN')
                         AND ai_usage_reservations.status
                             IN ('RESERVED', 'UNCERTAIN')
-                    THEN EXCLUDED.provider_request_id
+                        AND NULLIF(EXCLUDED.provider_request_id, '') IS NOT NULL
+                        AND (
+                            NULLIF(
+                                ai_usage_reservations.provider_request_id,
+                                ''
+                            ) IS NULL
+                            OR ai_usage_reservations.provider_request_id
+                                = EXCLUDED.provider_request_id
+                        )
+                    THEN NULLIF(EXCLUDED.provider_request_id, '')
 
                     ELSE ai_usage_reservations.provider_request_id
 

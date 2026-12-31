@@ -58,6 +58,7 @@ public class AiUsageReservationStreamConsumer {
     private final int batchSize;
 
     private final Duration claimIdleTime;
+    private volatile String pendingScanCursor = "0-0";
 
     private volatile boolean groupReady;
 
@@ -203,6 +204,10 @@ public class AiUsageReservationStreamConsumer {
     /**
      * Reclaims messages that have remained pending longer than
      * the configured minimum idle duration.
+     *
+     * Scan the pending-entry list in bounded pages. Advancing
+     * the cursor prevents repeatedly failing earlier messages
+     * from starving later pending messages.
      */
     private void reclaimPendingMessages() {
 
@@ -210,11 +215,17 @@ public class AiUsageReservationStreamConsumer {
                 redisTemplate.opsForStream().pending(
                         STREAM_KEY,
                         groupName,
-                        Range.unbounded(),
+                        Range.rightUnbounded(
+                                Range.Bound.exclusive(pendingScanCursor)
+                        ),
                         batchSize
                 );
 
+        String lastScannedId = null;
+
         for (PendingMessage pendingMessage : pendingMessages) {
+
+            lastScannedId = pendingMessage.getId().getValue();
 
             if (pendingMessage.getElapsedTimeSinceLastDelivery()
                     .compareTo(claimIdleTime) < 0) {
@@ -233,8 +244,11 @@ public class AiUsageReservationStreamConsumer {
 
             processRecords(claimed);
         }
-    }
 
+        pendingScanCursor = lastScannedId == null
+                ? "0-0"
+                : lastScannedId;
+    }
     /**
      * Reads messages not yet delivered to any consumer in the group.
      */
